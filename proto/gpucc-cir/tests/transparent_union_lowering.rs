@@ -76,6 +76,32 @@ fn direct_and_checked_calls_choose_identical_members_and_keep_the_variadic_tail(
     );
     let ordinary = a.int_lit(2, T::I32, S);
     let tail = a.int_lit(3, T::I32, S);
+    // An existing union object undergoes only the ordinary lvalue conversion,
+    // never member selection. Check both raw CIR and checker-normalized calls.
+    let existing = var(&mut a, union);
+    for callee in [direct, indirect] {
+        let id = call(&mut a, callee, &[ordinary, existing, tail]);
+        let mut pass = DesugarTransparentUnionPass::new(&mut t);
+        assert_eq!(pass.run_expr(&mut a, id), id);
+        TypeChecker::new(&mut t, false).synth(&mut a, id).unwrap();
+        let before = a.clone();
+        assert_eq!(
+            DesugarTransparentUnionPass::new(&mut t).run_expr(&mut a, id),
+            id
+        );
+        assert_eq!(a, before);
+        let E::Call { args, .. } = a.expr(id).kind else {
+            panic!()
+        };
+        assert_eq!(
+            a.expr(a.get_expr_slice(args)[1]).kind,
+            E::Cast {
+                kind: CastKind::LValueToRValue,
+                src: existing,
+                target_ty: union
+            }
+        );
+    }
     let inputs = [
         (zero, 1, cp),
         (a.int_lit(0, T::I64, S), 1, cp),

@@ -61,7 +61,7 @@ pub struct VarId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StrId(pub u32);
 
-/// Interned byte-array literal index for [`CirArena::get_bytes`].
+/// Literal object index for [`CirArena::get_bytes`]. Distinct objects may have identical bytes.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BytesId(pub u32);

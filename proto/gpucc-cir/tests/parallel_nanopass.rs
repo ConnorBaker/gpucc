@@ -479,3 +479,186 @@ fn empty_bad_roots_and_nonisolated_passes() {
     );
     assert_eq!(t.len(), types);
 }
+
+#[test]
+fn reordered_workers_share_global_and_literal_origins_but_not_temporaries() {
+    let (mut t, mut a, ids) = functions(2);
+    let name = a.intern_str("shared_global");
+    let init = a.int_lit(39, T::I32, S);
+    let global = a.push_decl(CirDecl::GlobalVar {
+        name,
+        ty: T::I32,
+        addr_space: AddrSpace::Global,
+        init: Some(init),
+        is_const: false,
+        is_tls: false,
+        linkage: Linkage::External,
+        align_override: None,
+        span: S,
+    });
+    let g = a.push_untyped_expr(E::GlobalRef(global), S);
+    a.push_bytes(b"dead".to_vec());
+    let shared = a.push_bytes(b"shared\0".to_vec());
+    for (i, &id) in ids.iter().enumerate() {
+        let builtin = a.intern_str(&format!("builtin{i}"));
+        // Preserve one explicit BytesId through distinct ExprIds and workers,
+        // but never conflate another literal merely because its bytes match.
+        let distinct = a.push_bytes(b"shared\0".to_vec());
+        let bytes = a.push_bytes(vec![i as u8, 0xff, 0]);
+        let [x, y, z, w] =
+            [shared, shared, distinct, bytes].map(|b| a.push_untyped_expr(E::StringLit(b), S));
+        let args = a.push_expr_slice(&[g, x, y, z, w, x]);
+        let b = a.push_untyped_expr(E::Builtin(BuiltinId::Custom(builtin), args), S);
+        let stmt = a.push_stmt(St::Expr(b), S);
+        let CirDecl::Function {
+            body: Some(old), ..
+        } = *a.decl(id)
+        else {
+            panic!()
+        };
+        let body = a.push_stmt_slice(&[stmt, old]);
+        let scope = a.push_stmt(
+            St::Scope {
+                body,
+                cleanups: CleanupSlice::EMPTY,
+            },
+            S,
+        );
+        let CirDecl::Function { body, .. } = a.decl_mut(id) else {
+            panic!()
+        };
+        *body = Some(scope);
+    }
+    TypeChecker::new(&mut t, false)
+        .check_module(&mut a)
+        .unwrap();
+    let p = pipeline();
+    let cpu = ParallelCpuBackend::with_threads_and_grain(2, 1);
+    for input in [&[ids[1], global, ids[0]][..], &[ids[1], ids[0]][..]] {
+        let seq = p
+            .run_module_parallel(&t, &a, input, &SequentialBackend)
+            .unwrap();
+        let parallel = p.run_module_parallel(&t, &a, input, &cpu).unwrap();
+        assert_eq!(seq, parallel);
+        let (mut out, roots) = parallel;
+        assert_eq!(out, compact_arena(&out));
+        let gid = DeclId(if roots.len() == 3 { 1 } else { 2 });
+        let CirDecl::GlobalVar { name, init, .. } = *out.decl(gid) else {
+            panic!()
+        };
+        assert_eq!(out.get_str(name), "shared_global");
+        assert_eq!(
+            init.map(|e| out.expr(e).kind),
+            (roots.len() == 3).then_some(E::IntLit(39))
+        );
+        let mut common = None;
+        let mut other = HashSet::new();
+        for (i, id) in [*roots.last().unwrap(), roots[0]].into_iter().enumerate() {
+            let CirDecl::Function {
+                body: Some(scope),
+                name,
+                ..
+            } = *out.decl(id)
+            else {
+                panic!()
+            };
+            assert_eq!(out.get_str(name), format!("f{i}"));
+            let St::Scope { body, .. } = out.stmt(scope).kind else {
+                panic!()
+            };
+            let St::Expr(b) = out.stmt(out.get_stmt_slice(body)[0]).kind else {
+                panic!()
+            };
+            let E::Builtin(BuiltinId::Custom(name), args) = out.expr(b).kind else {
+                panic!()
+            };
+            assert_eq!(out.get_str(name), format!("builtin{i}"));
+            let [g, x, y, z, w, again] = *out.get_expr_slice(args) else {
+                panic!()
+            };
+            assert_eq!(out.expr(g).kind, E::GlobalRef(gid));
+            assert_eq!(again, x);
+            let [x, y, z, w] = [x, y, z, w].map(|e| match out.expr(e).kind {
+                E::StringLit(id) => id,
+                _ => panic!(),
+            });
+            assert_eq!(out.get_bytes(w), &[i as u8, 0xff, 0]);
+            assert_eq!(out.get_bytes(x), b"shared\0");
+            assert_eq!(out.get_bytes(z), b"shared\0");
+            assert_eq!(x, y);
+            assert_eq!(x, *common.get_or_insert(x));
+            assert_ne!(x, z);
+            assert!(other.insert(z));
+        }
+        let mut bound = HashSet::new();
+        let mut used = HashSet::new();
+        let mut calls = 0;
+        for e in &out.exprs {
+            match e.kind {
+                E::Call { callee, .. } => {
+                    let E::Cast {
+                        kind: CastKind::FuncToPtrDecay,
+                        src,
+                        ..
+                    } = out.expr(callee).kind
+                    else {
+                        panic!()
+                    };
+                    let target = if e.span.line == 1 {
+                        roots[0]
+                    } else {
+                        *roots.last().unwrap()
+                    };
+                    assert_eq!(out.expr(src).kind, E::GlobalRef(target));
+                    calls += 1;
+                }
+                E::LetTmp { tmp_var, .. } => {
+                    assert!(bound.insert(tmp_var));
+                    assert_eq!(out.var(tmp_var).span, e.span);
+                }
+                E::VarRef(v) if out.var(v).is_temporary => {
+                    assert_eq!(out.var(v).span, e.span);
+                    used.insert(v);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(calls, 2);
+        assert_eq!(bound, used);
+        assert_eq!(
+            bound.len(),
+            out.vars.iter().filter(|v| v.is_temporary).count()
+        );
+        assert!(bound.len() >= 6);
+        TypeChecker::new(&mut t, false)
+            .check_module(&mut out)
+            .unwrap();
+    }
+}
+
+#[test]
+fn swapping_a_root_and_its_import_is_not_an_isolated_pass() {
+    struct Swap;
+    impl Nanopass for Swap {
+        fn name(&self) -> &'static str {
+            "swap"
+        }
+        fn run_module(&mut self, _: &mut CirArena, _: &mut T) {
+            unreachable!()
+        }
+        fn isolated_runner(&self) -> Option<IsolatedRunner<'_>> {
+            Some(Box::new(|unit, _| unit.decls.swap(0, 1)))
+        }
+    }
+    let (t, a, ids) = functions(2);
+    let mut p = NanopassPipeline::new();
+    p.add_pass(Swap);
+    let cpu = ParallelCpuBackend::with_threads_and_grain(2, 1);
+    assert_eq!(
+        p.run_module_parallel(&t, &a, &ids, &cpu).err(),
+        Some(ParallelPassError::ChangedSymbols {
+            pass: "swap",
+            decl: ids[0]
+        })
+    );
+}

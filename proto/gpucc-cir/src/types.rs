@@ -645,6 +645,9 @@ pub struct BitfieldLayout {
     /// or storage-unit byte width (`1 | 2 | 4 | 8 | 16`) for normal bitfields.
     pub packed_byte_span: u8,
     pub is_packed: bool,
+    /// Whether the full allocation unit stays within this bitfield run and its
+    /// padding, without touching another C11 memory location.
+    pub storage_unit_isolated: bool,
     pub is_signed: bool,
     pub is_bool: bool,
 }
@@ -1731,6 +1734,7 @@ impl CirTypeTable {
             bit_width,
             packed_byte_span,
             is_packed,
+            storage_unit_isolated: true, // union alternatives overlap by design
             is_signed,
             is_bool,
         }))
@@ -1978,6 +1982,21 @@ impl CirTypeTable {
             ordered_bases[index] = Some(placed);
         }
 
+        // C11 3.14: adjacent nonzero-width bitfields form a memory location.
+        // A masked store spanning an ordinary member or a `:0` barrier could
+        // lose a concurrent write. Record the boundaries while `:0` is visible;
+        // it deliberately has no slot in the resulting layout.
+        let mut run_start = 0;
+        let finish_run = |run: &mut [BitfieldLayout], end: u64| {
+            if let Some(first) = run.first() {
+                let start = first.lsb_byte_offset;
+                for bf in run {
+                    bf.storage_unit_isolated = bf.byte_offset >= start
+                        && bf.byte_offset + self.size_of(bf.storage_ty) <= end;
+                }
+            }
+        };
+
         // 3. Data fields, bitfields, and flexible array members.
         for m in &spec.members {
             match m {
@@ -2009,6 +2028,8 @@ impl CirTypeTable {
                     let off = AffineAlign::field_u64(eff_align, 0)
                         .apply_u64(state.bit_cursor.div_ceil(8));
                     let off = self.place_field_empties(&mut state, *ty, off, eff_align, false);
+                    finish_run(&mut bitfields[run_start..], off);
+                    run_start = bitfields.len();
                     let f_unaligned = !off.is_multiple_of(u64::from(leaf_nat))
                         || self.type_has_unaligned_fields(*ty);
                     state.unaligned |= f_unaligned;
@@ -2038,6 +2059,9 @@ impl CirTypeTable {
                         saw_nonempty_data = true;
                         member_order.push(RecordMemberIndex::Bitfield(bitfields.len() as u32));
                         bitfields.push(bf);
+                    } else {
+                        finish_run(&mut bitfields[run_start..], state.bit_cursor.div_ceil(8));
+                        run_start = bitfields.len();
                     }
                 }
             }
@@ -2085,6 +2109,13 @@ impl CirTypeTable {
             data_size.max(state.empty_extent).max(non_virtual_size),
             u64::from(final_align),
         );
+        // C++ bases can reuse tail padding. In C the last run may use it.
+        let end = if spec.kind.is_cxx() {
+            non_virtual_size
+        } else {
+            total_size
+        };
+        finish_run(&mut bitfields[run_start..], end);
         Ok(RecordLayout {
             data_size,
             non_virtual_size,
@@ -2254,6 +2285,7 @@ impl CirTypeTable {
         // Aligned non-packed records can access the full allocation unit.
         // Packed, under-aligned and tail fields must use exact byte accesses.
         let whole = !bf.is_packed
+            && bf.storage_unit_isolated
             && bytes.is_power_of_two()
             && u64::from(self.align_of(pointee)) >= bytes
             && bf.byte_offset.is_multiple_of(bytes)

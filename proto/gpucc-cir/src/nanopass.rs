@@ -28,10 +28,10 @@ use crate::bidir::{
     common_arithmetic_type, convert_arithmetic, object_pointer_type, promoted_expr_type,
 };
 use crate::dialect::{
-    AssignOp, BinOp, BuiltinId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl, CirExpr,
-    CirExprKind, CirStmtKind, CirVar, CleanupAction, CleanupSlice, DeclId, ExprId, ExprSlice,
-    InitElem, InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice, UnaryOp,
-    ValueCat, VarId,
+    AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl,
+    CirExpr, CirExprKind, CirStmtKind, CirVar, CleanupAction, CleanupSlice, DeclId, ExprId,
+    ExprSlice, InitElem, InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice,
+    UnaryOp, ValueCat, VarId,
 };
 use crate::types::{CirType, CirTypeId, CirTypeTable, FloatFormat};
 
@@ -581,12 +581,15 @@ enum Relocate<'a> {
         variables: FxHashMap<VarId, VarId>,
         symbols: FxHashMap<DeclId, DeclId>,
         originals: &'a mut Vec<DeclId>,
+        byte_origins: &'a mut Vec<BytesId>,
     },
     Merge {
         var_offset: u32,
         originals: &'a [DeclId],
         symbols: &'a mut FxHashMap<DeclId, DeclId>,
         imports: &'a mut Vec<DeclId>,
+        byte_origins: &'a [BytesId],
+        literals: &'a mut FxHashMap<BytesId, BytesId>,
     },
 }
 
@@ -602,6 +605,7 @@ fn copy_declarations(
         relocation: Relocate<'a>,
         expr_cache: FxHashMap<ExprId, ExprId>,
         stmt_cache: FxHashMap<StmtId, StmtId>,
+        byte_cache: FxHashMap<BytesId, BytesId>,
     }
 
     impl Compactor<'_> {
@@ -643,6 +647,33 @@ fn copy_declarations(
             }
         }
 
+        // A string literal is an object, not just a sequence of bytes. Keep
+        // shared source IDs shared, but never coalesce distinct objects by
+        // contents or confuse equal worker-private indices during merge.
+        fn literal(&mut self, id: BytesId) -> BytesId {
+            *self.byte_cache.entry(id).or_insert_with(|| {
+                let mut copy = || self.dst.push_bytes(self.src.get_bytes(id).to_vec());
+                match &mut self.relocation {
+                    Relocate::Extract { byte_origins, .. } => {
+                        byte_origins.push(id);
+                        copy()
+                    }
+                    Relocate::Merge {
+                        byte_origins,
+                        literals,
+                        ..
+                    } => {
+                        if let Some(&origin) = byte_origins.get(id.0 as usize) {
+                            *literals.entry(origin).or_insert_with(copy)
+                        } else {
+                            copy()
+                        }
+                    }
+                    Relocate::Identity => copy(),
+                }
+            })
+        }
+
         fn copy_expr(&mut self, id: ExprId) -> ExprId {
             if let Some(&mapped) = self.expr_cache.get(&id) {
                 return mapped;
@@ -653,10 +684,7 @@ fn copy_declarations(
                 CirExprKind::FloatLit(v) => CirExprKind::FloatLit(v),
                 CirExprKind::BoolLit(v) => CirExprKind::BoolLit(v),
                 CirExprKind::NullPtrLit => CirExprKind::NullPtrLit,
-                CirExprKind::StringLit(bid) => {
-                    let b = self.src.get_bytes(bid).to_vec();
-                    CirExprKind::StringLit(self.dst.push_bytes(b))
-                }
+                CirExprKind::StringLit(bid) => CirExprKind::StringLit(self.literal(bid)),
                 CirExprKind::VarRef(v) => CirExprKind::VarRef(self.var(v)),
                 CirExprKind::GlobalRef(d) => CirExprKind::GlobalRef(self.symbol(d)),
                 CirExprKind::Cast {
@@ -959,6 +987,7 @@ fn copy_declarations(
         relocation,
         expr_cache: FxHashMap::default(),
         stmt_cache: FxHashMap::default(),
+        byte_cache: FxHashMap::default(),
     };
 
     for d in decls {

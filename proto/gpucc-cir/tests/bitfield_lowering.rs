@@ -46,11 +46,17 @@ impl<'a> Memory<'a> {
 
     fn location(&mut self, a: &CirArena, t: &T, id: ExprId) -> (usize, usize) {
         let e = a.expr(id);
-        let E::Subscript { base, index } = e.kind else {
-            panic!("not ordinary storage: {e:?}")
-        };
         let size = t.size_of(e.ty) as usize;
-        let offset = self.eval(a, t, base) as usize + self.eval(a, t, index) as usize * size;
+        let offset = match e.kind {
+            E::Subscript { base, index } => {
+                self.eval(a, t, base) as usize + self.eval(a, t, index) as usize * size
+            }
+            E::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.eval(a, t, operand) as usize,
+            _ => panic!("not ordinary storage: {e:?}"),
+        };
         assert_eq!(offset % size, 0);
         assert!(
             offset + size <= self.bytes.len(),
@@ -211,6 +217,7 @@ fn gcc16_assignment_results_compound_post_and_neighbor_bits() {
     for (index, op, input, arg_ty, expected) in [
         (0, AssignOp::Assign, 255, T::I32, 7),
         (1, AssignOp::Assign, 255, T::I32, -1),
+        (2, AssignOp::Assign, 1, T::I32, -1),
         (2, AssignOp::Assign, 255, T::I32, -1),
         (
             3,
@@ -470,5 +477,340 @@ fn underaligned_normal_unit_uses_only_live_bytes_and_unevaluated_reads_stay_unto
         DesugarBitfieldPass::new(&mut t).run_expr(&mut a, query),
         query
     );
+    assert_eq!(a, before);
+}
+
+#[test]
+fn signed_middle_store_masks_before_shifting_into_a_64_bit_unit() {
+    let mut t = T::default();
+    let (record, obj) = t
+        .register_record(RecordSpec::c_struct(
+            None,
+            vec![
+                M::bitfield(Some("a"), T::U64, 3),
+                M::bitfield(Some("b"), T::I64, 5),
+                M::bitfield(Some("c"), T::U64, 56),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(t.size_of(obj), 8);
+    let mut a = CirArena::new();
+    let var = a.fresh_temp_var("s", obj, S);
+    let base = a.push_untyped_expr(E::VarRef(var), S);
+    let lhs = access(&mut a, base, record, 1, false);
+    let rhs = a.int_lit(-7, T::I32, S);
+    let store = a.push_untyped_expr(
+        E::Assign {
+            op: AssignOp::Assign,
+            lhs,
+            rhs,
+        },
+        S,
+    );
+    let store = lower(&mut a, &mut t, store);
+    let reads = [0, 1, 2].map(|index| {
+        let f = access(&mut a, base, record, index, false);
+        lower(&mut a, &mut t, f)
+    });
+    for fill in [0, 0xa5, 0xff] {
+        let mut bytes = [fill; 8];
+        let original = u64::from_le_bytes(bytes);
+        let mut mem = Memory::new(&mut bytes, &a, 0);
+        assert_eq!(mem.eval(&a, &t, store) as i128, -7);
+        assert_eq!(mem.writes, [(0, 8)]);
+        assert_eq!(
+            reads.map(|e| mem.eval(&a, &t, e) as i128),
+            [i128::from(original & 7), -7, i128::from(original >> 8)]
+        );
+        assert_eq!(bytes[0], (fill & 7) | (25 << 3));
+        assert_eq!(bytes[1..], [fill; 7]);
+    }
+}
+
+#[test]
+fn zero_width_separator_and_ordinary_field_are_distinct_memory_locations() {
+    // C11 3.14: masking back the old neighbors is insufficient. A wider
+    // read-modify-write could lose concurrent changes to another location.
+    for (separated, ordinary) in [(true, false), (false, true), (true, true)] {
+        let mut t = T::default();
+        let mut members = vec![M::bitfield(Some("a"), T::U64, 32)];
+        if separated {
+            // Deliberately no padding gap: the zero-width separator still matters.
+            members.push(M::bitfield(None, T::I32, 0));
+        }
+        members.push(M::bitfield(Some("b"), T::I64, 5));
+        if ordinary {
+            members.push(M::field("c", T::U8));
+        }
+        let (record, obj) = t
+            .register_record(RecordSpec::c_struct(None, members))
+            .unwrap();
+        let l = t.record_layout(record).unwrap();
+        assert_eq!((l.bitfields.len(), l.bitfields[1].lsb_byte_offset), (2, 4));
+        assert_eq!(
+            l.fields.first().map(|f| f.byte_offset),
+            ordinary.then_some(5)
+        );
+        let mut a = CirArena::new();
+        let var = a.fresh_temp_var("s", obj, S);
+        let base = a.push_untyped_expr(E::VarRef(var), S);
+        for (index, input) in [(0, 0x1234), (1, -7)] {
+            let lhs = access(&mut a, base, record, index, false);
+            let rhs = a.int_lit(input, T::I32, S);
+            let write = a.push_untyped_expr(
+                E::Assign {
+                    op: AssignOp::Assign,
+                    lhs,
+                    rhs,
+                },
+                S,
+            );
+            let write = lower(&mut a, &mut t, write);
+            let read = lower(&mut a, &mut t, lhs);
+            let mut bytes = [0xa5; 8];
+            let mut mem = Memory::new(&mut bytes, &a, 0);
+            for e in [write, read] {
+                assert_eq!(mem.eval(&a, &t, e) as i128, input);
+            }
+            let live = if !separated {
+                0..5
+            } else if index == 0 {
+                0..4
+            } else if ordinary {
+                4..5
+            } else {
+                4..8
+            };
+            for &(at, n) in mem.reads.iter().chain(&mem.writes) {
+                assert!(
+                    at >= live.start && at + n <= live.end,
+                    "{at}+{n} crosses {live:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn owned_compound_then_bitfield_evaluates_pointer_to_pointer_once_at_bytes_7_to_9() {
+    // gcc 16.2.0 -std=c23 -O2: (*next_ptr())->b += 3, after memset(...,0xa5,...).
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    let head = t.intern_array(T::U8, Some(7));
+    let mut spec = RecordSpec::c_struct(
+        None,
+        vec![
+            M::field("head", head),
+            M::bitfield(Some("a"), T::U32, 5),
+            M::bitfield(Some("b"), T::I32, 14),
+            M::bitfield(Some("c"), T::U32, 5),
+            M::field("tail", T::U8),
+        ],
+    );
+    spec.packed = true;
+    let (record, obj) = t.register_record(spec).unwrap();
+    assert_eq!(t.size_of(obj), 11);
+    let ptr = t.intern_ptr(obj);
+    let ptr_ptr = t.intern_ptr(ptr);
+    let mut a = CirArena::new();
+    let (sig, func_ty) = t.intern_func(FuncSig {
+        ret_ty: ptr_ptr,
+        params: vec![],
+        is_variadic: false,
+    });
+    let name = a.intern_str("next_ptr");
+    let next = a.push_decl(CirDecl::Function {
+        name,
+        sig,
+        func_ty,
+        params: vec![],
+        body: None,
+        exec_space: ExecSpace::Host,
+        linkage: Linkage::External,
+        span: S,
+    });
+    let callee = a.push_untyped_expr(E::GlobalRef(next), S);
+    let operand = a.push_untyped_expr(
+        E::Call {
+            callee,
+            args: ExprSlice::EMPTY,
+        },
+        S,
+    );
+    let base = a.push_untyped_expr(
+        E::Unary {
+            op: UnaryOp::Deref,
+            operand,
+        },
+        S,
+    );
+    let lhs = access(&mut a, base, record, 1, true);
+    let rhs = a.int_lit(3, T::I32, S);
+    let update = a.push_untyped_expr(
+        E::Assign {
+            op: AssignOp::AddAssign,
+            lhs,
+            rhs,
+        },
+        S,
+    );
+    let (sig, func_ty) = t.intern_func(FuncSig {
+        ret_ty: T::I32,
+        params: vec![],
+        is_variadic: false,
+    });
+    let name = a.intern_str("update");
+    let body = a.push_stmt(CirStmtKind::Return(Some(update)), S);
+    let f = a.push_decl(CirDecl::Function {
+        name,
+        sig,
+        func_ty,
+        params: vec![],
+        body: Some(body),
+        exec_space: ExecSpace::Host,
+        linkage: Linkage::Internal,
+        span: S,
+    });
+    TypeChecker::new(&mut t, false)
+        .check_module(&mut a)
+        .unwrap();
+    let mut p = NanopassPipeline::new();
+    p.add_pass(OwnedDesugarCompoundOpPass)
+        .add_pass(OwnedDesugarBitfieldPass);
+    let (a, roots) = p
+        .run_module_parallel(&t, &a, &[f], &gpucc_algebra::SequentialBackend)
+        .unwrap();
+    let CirDecl::Function {
+        body: Some(body), ..
+    } = *a.decl(roots[0])
+    else {
+        panic!()
+    };
+    let CirStmtKind::Return(Some(root)) = a.stmt(body).kind else {
+        panic!()
+    };
+    // next_ptr() returns address zero; the pointer there points just past itself.
+    let mut bytes = [0xa5; 8 + 11];
+    bytes[..8].copy_from_slice(&8u64.to_le_bytes());
+    let mut mem = Memory::new(&mut bytes, &a, 0);
+    assert_eq!(mem.eval(&a, &t, root) as i128, -4816);
+    assert_eq!(mem.calls, [ptr_ptr]);
+    assert_eq!(mem.reads.iter().filter(|&&(at, _)| at == 0).count(), 1);
+    assert_eq!(mem.writes, [(8 + 7, 1), (8 + 8, 1), (8 + 9, 1)]);
+    assert_eq!(
+        bytes[8..],
+        [
+            0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0x05, 0xa6, 0xa5, 0xa5
+        ]
+    );
+}
+
+#[test]
+fn bitfield_queries_diagnose_direct_operands_without_emitting_runtime_code() {
+    let mut t = T::default();
+    let (record, obj) = t
+        .register_record(RecordSpec::c_struct(
+            None,
+            vec![M::bitfield(Some("flag"), T::I32, 1)],
+        ))
+        .unwrap();
+    let mut a = CirArena::new();
+    let var = a.fresh_temp_var("s", obj, S);
+    let base = a.push_untyped_expr(E::VarRef(var), S);
+    let flag = access(&mut a, base, record, 0, false);
+    let size = a.push_untyped_expr(E::SizeOfExpr(flag), S);
+    let align = a.push_untyped_expr(E::AlignOfExpr(flag), S);
+    let nested = a.push_untyped_expr(E::SizeOfExpr(size), S);
+    let addr = a.push_untyped_expr(
+        E::Unary {
+            op: UnaryOp::AddrOf,
+            operand: flag,
+        },
+        S,
+    );
+    let addr_size = a.push_untyped_expr(E::SizeOfExpr(addr), S);
+    let const_obj = t.intern_qualified(obj, TypeQuals::CONST);
+    let const_ptr = a.fresh_temp_var("p", t.intern_ptr(const_obj), S);
+    let p = a.push_untyped_expr(E::VarRef(const_ptr), S);
+    let const_flag = access(&mut a, p, record, 0, true);
+    let update = a.push_untyped_expr(
+        E::Unary {
+            op: UnaryOp::PostInc,
+            operand: const_flag,
+        },
+        S,
+    );
+    let bad_size = a.push_untyped_expr(E::SizeOfExpr(update), S);
+    let mut tc = TypeChecker::new(&mut t, false);
+    let before = a.clone();
+    let error = TypeError::InvalidBitfieldQuery {
+        expr: flag,
+        span: S,
+    };
+    for query in [size, align, nested] {
+        assert_eq!(tc.synth(&mut a, query), Err(error.clone()));
+        assert_eq!(tc.synth_unevaluated(&a, query), Err(error.clone()));
+    }
+    assert_eq!(
+        tc.synth(&mut a, addr_size),
+        Err(TypeError::CannotTakeAddressOfBitfield {
+            expr: flag,
+            span: S
+        })
+    );
+    // C23 typeof and GNU __typeof__ reject the designator itself. Its type
+    // can still be synthesized as a subexpression (e.g. in typeof(+s.flag)).
+    assert_eq!(tc.typeof_expr(&a, flag), Err(error));
+    assert_eq!(
+        tc.synth(&mut a, bad_size),
+        Err(TypeError::AssignToConstLValue {
+            expr: const_flag,
+            span: S
+        })
+    );
+    assert!(!tc.is_var_odr_used(const_ptr));
+    assert_eq!(
+        tc.synth_unevaluated(&a, flag),
+        Ok((T::I32, ValueCat::LValue))
+    );
+    assert_eq!(a, before);
+    let plus = a.push_untyped_expr(
+        E::Unary {
+            op: UnaryOp::Plus,
+            operand: flag,
+        },
+        S,
+    );
+    let inc = a.push_untyped_expr(
+        E::Unary {
+            op: UnaryOp::PostInc,
+            operand: flag,
+        },
+        S,
+    );
+    let size = a.push_untyped_expr(E::SizeOfExpr(inc), S);
+    let align = a.push_untyped_expr(E::AlignOfExpr(plus), S);
+    assert_eq!(tc.typeof_expr(&a, plus), Ok(T::I32));
+    for query in [size, align] {
+        assert_eq!(tc.synth(&mut a, query), Ok(T::U64));
+    }
+    assert!(!tc.is_var_odr_used(var));
+    assert_eq!(tc.eval_mode(), EvalMode::PotentiallyEvaluated);
+    let before = a.clone();
+    // GNU C++ permits the direct type query, still with zero runtime emission.
+    let const_int = t.intern_qualified(T::I32, TypeQuals::CONST);
+    assert_eq!(
+        TypeChecker::new(&mut t, true).typeof_expr(&a, const_flag),
+        Ok(const_int)
+    );
+    for query in [size, align] {
+        assert_eq!(
+            DesugarCompoundOpPass::new(&mut t).run_expr(&mut a, query),
+            query
+        );
+        assert_eq!(
+            DesugarBitfieldPass::new(&mut t).run_expr(&mut a, query),
+            query
+        );
+    }
     assert_eq!(a, before);
 }

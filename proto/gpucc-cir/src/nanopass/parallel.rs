@@ -2,15 +2,17 @@
 //! plus a read-only view of just the symbols that it references.
 
 use super::{NanopassPipeline, Relocate, copy_declarations, copy_header};
-use crate::dialect::{CirArena, CirVar, DeclId};
+use crate::dialect::{BytesId, CirArena, CirDecl, CirVar, DeclId};
 use crate::types::CirTypeTable;
 use gpucc_algebra::ComputeBackend;
 use rustc_hash::FxHashMap;
 
 /// A pass's per-definition entry point. The pipeline builds it once, then
 /// shares the immutable callable across workers. State needed by a pass must
-/// be local to the invocation. Only the definition at `DeclId(0)` may be
-/// rewritten; symbol imports, declaration order and type definitions are fixed.
+/// be local to the invocation. Only the body/initializer of `DeclId(0)` may
+/// be rewritten; symbol imports, signatures, order and type definitions are
+/// fixed. Append new variables and literal objects without renumbering the
+/// existing ones: their original IDs are used during relocation.
 pub type IsolatedRunner<'a> = Box<dyn Fn(&mut CirArena, &mut CirTypeTable) + Sync + 'a>;
 
 /// Violations of the isolated-declaration pipeline contract.
@@ -46,6 +48,8 @@ struct Isolated {
     arena: CirArena,
     // Local DeclId -> source DeclId. The definition is always local slot 0.
     originals: Vec<DeclId>,
+    // Source literals occupy a prefix, followed by any worker-created ones.
+    byte_origins: Vec<BytesId>,
     first_new_var: usize,
 }
 
@@ -54,6 +58,7 @@ impl Isolated {
         let mut arena = CirArena::new();
         arena.next_tmp_id = src.next_tmp_id;
         let mut originals = vec![id];
+        let mut byte_origins = Vec::new();
         let mut symbols = FxHashMap::default();
         symbols.insert(id, DeclId(0));
         copy_declarations(
@@ -64,6 +69,7 @@ impl Isolated {
                 symbols,
                 variables: FxHashMap::default(),
                 originals: &mut originals,
+                byte_origins: &mut byte_origins,
             },
         );
         for &symbol in &originals[1..] {
@@ -74,9 +80,27 @@ impl Isolated {
             first_new_var: arena.vars.len(),
             arena,
             originals,
+            byte_origins,
         }
     }
 
+    // Only the root body/initializer may change. Checking the length alone
+    // lets a pass reorder local IDs and silently redirect cross-references.
+    fn preserves_symbols(&self, expected: &mut [CirDecl]) -> bool {
+        match (&mut expected[0], self.arena.decls.first()) {
+            (CirDecl::Function { body, .. }, Some(CirDecl::Function { body: new, .. })) => {
+                *body = *new;
+            }
+            (CirDecl::GlobalVar { init, .. }, Some(CirDecl::GlobalVar { init: new, .. })) => {
+                *init = *new;
+            }
+            _ => return false,
+        }
+        self.arena.decls == expected
+    }
+
+    // VarIds name only locals (including parameters and LetTmp bindings).
+    // Give each unit a disjoint range; globals instead go through DeclId.
     fn copy_vars(&self, dst: &mut CirArena) -> u32 {
         let offset = dst.vars.len() as u32;
         for (i, v) in self.arena.vars.iter().enumerate() {
@@ -138,13 +162,14 @@ impl NanopassPipeline {
         let results = backend.parallel_map(decls.len(), |i| {
             let decl = decls[i];
             let mut unit = Isolated::extract(arena, decl);
+            let mut expected = unit.arena.decls.clone();
             let mut local_types = types.clone();
             for &(pass, ref run) in &runners {
                 run(&mut unit.arena, &mut local_types);
                 if !types.shares_types_with(&local_types) {
                     return Err(ParallelPassError::ChangedTypes { pass, decl });
                 }
-                if unit.arena.decls.len() != unit.originals.len() {
+                if !unit.preserves_symbols(&mut expected) {
                     return Err(ParallelPassError::ChangedSymbols { pass, decl });
                 }
             }
@@ -163,6 +188,7 @@ impl NanopassPipeline {
             units.push((unit, var_offset));
         }
         let mut imports = Vec::new();
+        let mut literals = FxHashMap::default();
         for (unit, var_offset) in units {
             copy_declarations(
                 &unit.arena,
@@ -173,6 +199,8 @@ impl NanopassPipeline {
                     originals: &unit.originals,
                     symbols: &mut symbols,
                     imports: &mut imports,
+                    byte_origins: &unit.byte_origins,
+                    literals: &mut literals,
                 },
             );
         }
