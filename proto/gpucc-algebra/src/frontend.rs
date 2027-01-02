@@ -206,3 +206,42 @@ pub const fn precedence(k: u16) -> u32 {
         _ => 19,
     }
 }
+
+mod oracle;
+pub use oracle::cpu_parse_tu;
+
+/// Borrowed, TU-local slice of a dense parse wave. Source offsets refer to
+/// physical bytes, including any phase-2 line splices inside a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseTuView<'a> {
+    pub source: &'a [u8],
+    pub tokens: &'a [GpuToken],
+    pub depth: &'a [u32],
+    pub match_idx: &'a [u32],
+    pub parent_open: &'a [u32],
+    pub nodes: &'a [GpuExprNode],
+}
+
+/// Owning counterpart for a single TU on hosts without a GPU. Like the GPU
+/// backend this doesn't retain a private copy of the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuParsedTu {
+    pub tokens: Vec<GpuToken>,
+    pub depth: Vec<u32>,
+    pub match_idx: Vec<u32>,
+    pub parent_open: Vec<u32>,
+    pub nodes: Vec<GpuExprNode>,
+}
+
+impl CpuParsedTu {
+    pub fn as_view<'a>(&'a self, source: &'a [u8]) -> ParseTuView<'a> {
+        ParseTuView {
+            source,
+            tokens: &self.tokens,
+            depth: &self.depth,
+            match_idx: &self.match_idx,
+            parent_open: &self.parent_open,
+            nodes: &self.nodes,
+        }
+    }
+}

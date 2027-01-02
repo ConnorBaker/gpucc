@@ -22,7 +22,7 @@ pub use dyck::{
     Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, DelimKind, DyckMonoid,
     ProductBicyclic, TagSeq,
 };
-pub use frontend::{GpuExprNode, GpuToken, token_kind};
+pub use frontend::{CpuParsedTu, GpuExprNode, GpuToken, ParseTuView, cpu_parse_tu, token_kind};
 pub use hash::{PolyHashEndo64, invert_odd_u64};
 pub use layout::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
 pub use lex::{

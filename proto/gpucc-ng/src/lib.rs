@@ -20,9 +20,11 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+mod parse_wave;
 mod timing;
 pub mod toolchain;
 
+use parse_wave::{WaveInput, WaveTu};
 pub use timing::PhaseTimings;
 use timing::{Phase, PhaseClock};
 
@@ -400,6 +402,7 @@ pub(crate) struct PreprocessedTuEntry {
     pub(crate) path: PathBuf,
     pub(crate) kind: SourceInputKind,
     pub(crate) is_cxx: bool,
+    standard: gpucc_fe::cir_fe::Standard,
     pub(crate) digest: ContentDigest128,
     // Text-only inputs, assembly, or `-E`. Empty for ordinary C/C++/CUDA compilations,
     // including the optional Vulkan prescan.
@@ -450,6 +453,7 @@ impl TuPreprocessor<'_> {
             path: path.to_owned(),
             kind,
             is_cxx,
+            standard: parse_wave::standard(eff_std),
             digest: blob.digest,
             raw_preproc_text: String::new(),
             preproc_tokens: None,
@@ -464,7 +468,7 @@ impl TuPreprocessor<'_> {
             return Ok(tu);
         }
 
-        let (config, mapper) = build_tu_preproc_config_in_cwd(
+        let (mut config, mapper) = build_tu_preproc_config_in_cwd(
             self.inv,
             self.env,
             self.cwd,
@@ -474,9 +478,47 @@ impl TuPreprocessor<'_> {
             self.sm_number,
             self.effective_pic,
         );
-        let mut stream = Preprocessor::new(config, Arc::clone(self.cache))
-            .preprocess_tokens_file(fs_path)
-            .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        // Supply the freestanding C complex macros when there is no libc
+        // include tier. Keep hosted, -nostdinc and user header order intact.
+        if parsed.freestanding
+            && !is_cxx
+            && !config.nostdinc
+            && !config.nobuiltininc
+            && gpucc_preproc::lookup_builtin_header("complex.h").is_none()
+        {
+            let dir = Path::new("/__gpucc_builtin__/freestanding");
+            let header = dir.join("complex.h");
+            if !self.cache.file_exists(&header) {
+                self.cache
+                    .insert_virtual_file(header, include_bytes!("complex.h"));
+            }
+            config.builtin_system_dirs.push(dir.to_owned());
+        }
+        let preproc = Preprocessor::new(config, Arc::clone(self.cache));
+        let mut stream = if !is_cxx
+            && !kind.is_assembly()
+            && let Some(text) = parse_wave::phase_one(&blob.bytes, tu.standard)?
+        {
+            preproc.preprocess_tokens_str(&text, fs_path)
+        } else {
+            preproc.preprocess_tokens_file(fs_path)
+        }
+        .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        // The preprocessing lexer stores UTF-8 spellings. Do not silently
+        // emit replacement bytes for a non-UTF-8 source literal.
+        if !is_cxx
+            && !kind.is_assembly()
+            && std::str::from_utf8(&blob.bytes).is_err()
+            && stream
+                .as_slice()
+                .iter()
+                .any(|t| t.spelling().contains('\u{fffd}'))
+        {
+            return Err(format!(
+                "input `{}` contains a non-UTF-8 token",
+                path.display()
+            ));
+        }
         tu.expanded_tokens = stream.len() as u64;
         if !stream.warnings.is_empty() {
             use std::fmt::Write;
@@ -737,6 +779,7 @@ fn assemble_object(
 pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     tu: &PreprocessedTuEntry,
     tu_idx: usize,
+    lane: Option<WaveTu<'_>>,
     ir_arch: IrTargetArch,
     host_elf_arch: HostElfArch,
     fe_opts: &FrontendOptions,
@@ -753,22 +796,35 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     }
 
     let real_name = tu.path.to_string_lossy();
-    let (mut pipe, norm) = tu
-        .compile(ir_arch, fe_opts, backend, clock)
-        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
+    let (mut pipe, asm_module) = if let Some(input) = lane {
+        let mut pipe = input
+            .compile(tu, ir_arch, fe_opts, backend, clock)
+            .map_err(|e| format!("compile error in `{real_name}`: {e}"))?;
+        // Traps and SysV x87 operations create real inline-assembly stubs.
+        // Assemble them here rather than charging them to Codegen+ELF.
+        let _assembly = clock.start(Phase::InlineAsm);
+        let assembly = lower_tu_host_asm_module(&mut pipe.split.host, &[], ir_arch, "gpucc_ir")?;
+        (pipe, assembly)
+    } else {
+        let (mut pipe, norm) = tu
+            .compile(ir_arch, fe_opts, backend, clock)
+            .map_err(|e| format!("compile error in `{real_name}`: {e}"))?;
+        let _assembly = clock.start(Phase::InlineAsm);
+        let asm_seed = format!("{real_name}#{tu_idx}");
+        let asm_module = lower_tu_host_asm_module(
+            &mut pipe.split.host,
+            &norm.top_level_asms,
+            ir_arch,
+            &asm_seed,
+        )?;
+        apply_asm_symbol_renames(
+            &mut pipe.split.host,
+            &norm.asm_symbol_renames,
+            &norm.cxx_asm_symbol_renames,
+        )?;
+        (pipe, asm_module)
+    };
     let assembly = clock.start(Phase::InlineAsm);
-    let asm_seed = format!("{real_name}#{tu_idx}");
-    let asm_module = lower_tu_host_asm_module(
-        &mut pipe.split.host,
-        &norm.top_level_asms,
-        ir_arch,
-        &asm_seed,
-    )?;
-    apply_asm_symbol_renames(
-        &mut pipe.split.host,
-        &norm.asm_symbol_renames,
-        &norm.cxx_asm_symbol_renames,
-    )?;
     prune_unreferenced_host_externs(&mut pipe.split.host);
     drop(assembly);
 
@@ -1119,10 +1175,33 @@ fn execute_timed(
         }
         let mut total_fatbin_imgs = 0usize;
         let mut last_written_out = PathBuf::from(".");
+        // Match daemon -c byte-for-byte. A single bulk submission also covers
+        // standalone multi-input -c; no implicit retry on a submission failure.
+        let parse_c = tus.iter().any(|tu| !tu.is_cxx && !tu.kind.is_assembly());
+        let mut inputs = Vec::new();
+        let wave = if parse_c {
+            inputs = tus
+                .iter()
+                .map(|tu| WaveInput::prepare(tu, clock))
+                .collect::<Result<_, _>>()?;
+            let _parse = clock.start(Phase::FrontendMir);
+            let sources: Vec<_> = inputs.iter().map(|src| src.source.as_bytes()).collect();
+            Some(gpucc_hal::select_backend().gpu_parse_frontend_wave(&sources)?)
+        } else {
+            None
+        };
         for (idx, tu) in tus.iter().enumerate() {
+            let lane = if let Some(wave) = &wave {
+                let _parse = clock.start(Phase::FrontendMir);
+                let lane = inputs[idx].lane(wave, idx)?;
+                lane.uses_cir(tu).then_some(lane)
+            } else {
+                None
+            };
             let (out_bytes, fb_imgs) = compile_single_tu_object(
                 tu,
                 idx,
+                lane,
                 ir_arch,
                 host_elf_arch,
                 &fe_opts,
@@ -1896,6 +1975,7 @@ mod tests {
                 path: path.to_owned(),
                 kind: SourceInputKind::C,
                 is_cxx: false,
+                standard: gpucc_fe::cir_fe::Standard::Gnu17,
                 digest: ContentDigest128::default(),
                 raw_preproc_text: String::new(),
                 preproc_tokens: None,

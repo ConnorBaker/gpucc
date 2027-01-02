@@ -220,7 +220,7 @@ pub(super) fn artifact_key(
     }
     let (ir_arch, _) = map_host_targets(parsed.target).ok()?;
     let mut h = Blake3Hasher128::new();
-    h.update_len_prefixed(b"gpucc-ng.daemon.artifact.v3");
+    h.update_len_prefixed(b"gpucc-ng.daemon.artifact.v4.parse-wave-cir");
     h.update_len_prefixed(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(&compiler_digest()?.0);
     // Covers target, freestanding, RDC, all explicit gencode specs, codegen
