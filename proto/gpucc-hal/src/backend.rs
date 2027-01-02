@@ -1,6 +1,6 @@
-//! [`HybridBackend`]: `ComputeBackend` over one shared Vulkan 1.4 engine with zero-copy
+//! [`HybridBackend`]: `ComputeBackend` over one shared Vulkan 1.4 engine with UMA or staged
 //! `UnifiedBuffer` transfers for canonical `gpucc-algebra` `#[repr(C)]` monoids, deterministic
-//! multi-threaded CPU fallback, fused single-submit zero-copy multi-TU frontend wave execution,
+//! multi-threaded CPU fallback, fused single-submit multi-TU frontend wave execution,
 //! and [`select_backend`].
 
 use crate::codec::{KernelDispatch, SumTally, affine_slice_in_domain, bicyclic_slice_in_domain};
@@ -9,14 +9,15 @@ use gpucc_algebra::{
     AffineAlign, BicyclicDyck, ComputeBackend, CopyMonoid, EulerMonoid, LexEndo16, Monoid,
     ParallelCpuBackend, PolyHashEndo64, ProductBicyclic,
 };
-use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
+use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe};
 use gpucc_vk::engine::FusedFrontendOptions;
 use gpucc_vk::wave_batch::{
     AdaptiveWaveEngine, DEFAULT_GPU_MIN_GRAIN, DEFAULT_MAX_POOLED_BUFFERS,
     FusedMultiTuFrontendWave, WaveBackend, WaveDevicePreference, WaveEngineConfig,
-    rank_wave_devices,
 };
-use gpucc_vk::{GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
+use gpucc_vk::{
+    GpuMonoid, MemoryTransport, MemoryTransportPolicy, UnifiedBuffer, VulkanComputeEngine,
+};
 #[cfg(test)]
 use rayon::prelude::*;
 use std::any::Any;
@@ -49,13 +50,26 @@ impl GrainTable {
     /// `cargo test --release -p gpucc-hal --test parse_frontend calibrate -- --ignored --nocapture`).
     /// The Vec-returning ComputeBackend compatibility API additionally pays for
     /// upload and readback. Explicit resident calls always dispatch on Vulkan.
-    pub const MEASURED_GB10: Self = Self {
+    pub const MEASURED_UMA_GB10: Self = Self {
         lex_endo16: DEFAULT_GPU_MIN_GRAIN,
         affine_align: 131_072,
         bicyclic: 262_144,
         product_bicyclic: 65_536,
         poly_hash: 65_536,
         euler: 131_072,
+    };
+
+    pub const MEASURED_GB10: Self = Self::MEASURED_UMA_GB10;
+
+    /// Initial discrete-device estimate for Vec-returning scans: allow twice
+    /// the UMA grain for the additional one-shot PCIe upload and readback.
+    pub const MEASURED_DISCRETE_STAGED: Self = Self {
+        lex_endo16: 32_768,
+        affine_align: 262_144,
+        bicyclic: 524_288,
+        product_bicyclic: 131_072,
+        poly_hash: 131_072,
+        euler: 262_144,
     };
 
     /// Software ICDs (Mesa lavapipe): CPU is faster at every measured length.
@@ -79,10 +93,16 @@ impl GrainTable {
         }
     }
 
+    /// Original UMA table for callers without a resolved transport.
     pub const fn measured_for(kind: DeviceKind) -> Self {
-        match kind {
-            DeviceKind::Cpu => Self::MEASURED_SOFTWARE_ICD,
-            _ => Self::MEASURED_GB10,
+        Self::measured_for_transport(kind, MemoryTransport::ZeroCopyUma)
+    }
+
+    pub const fn measured_for_transport(kind: DeviceKind, transport: MemoryTransport) -> Self {
+        match (kind, transport) {
+            (DeviceKind::Cpu, _) => Self::MEASURED_SOFTWARE_ICD,
+            (_, MemoryTransport::ZeroCopyUma) => Self::MEASURED_UMA_GB10,
+            (_, MemoryTransport::StagedDeviceLocal) => Self::MEASURED_DISCRETE_STAGED,
         }
     }
 
@@ -103,7 +123,7 @@ impl GrainTable {
 /// How a backend gets its [`GrainTable`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum GrainPolicy {
-    /// [`GrainTable::measured_for`] the kind of the selected device.
+    /// [`GrainTable::measured_for_transport`] for the selected device and transport.
     #[default]
     MeasuredForDevice,
     /// Exactly this table, whatever the device.
@@ -121,6 +141,9 @@ impl GrainPolicy {
 #[derive(Clone, Debug)]
 pub struct HalConfig {
     pub device: WaveDevicePreference,
+    /// `Auto` honors `GPUCC_VK_TRANSPORT`; explicit policies override it.
+    pub transport: MemoryTransportPolicy,
+    /// Opt-in device capability filter. Discrete PCIe GPUs are eligible by default.
     pub require_coherent_unified_memory: bool,
     pub grain: GrainPolicy,
     pub cpu: ParallelCpuBackend,
@@ -133,7 +156,8 @@ impl Default for HalConfig {
     fn default() -> Self {
         Self {
             device: WaveDevicePreference::Auto,
-            require_coherent_unified_memory: true,
+            transport: MemoryTransportPolicy::Auto,
+            require_coherent_unified_memory: false,
             grain: GrainPolicy::default(),
             cpu: ParallelCpuBackend::default(),
             codec_par_grain: DEFAULT_CODEC_PAR_GRAIN,
@@ -368,55 +392,6 @@ where
 }
 
 // ============================================================================
-// Device discovery
-// ============================================================================
-
-fn matches_preference(probe: &PhysicalDeviceProbe, preference: &WaveDevicePreference) -> bool {
-    match preference {
-        WaveDevicePreference::Auto => true,
-        WaveDevicePreference::ForceCpu => false,
-        WaveDevicePreference::Kind(kind) => probe.device_kind == *kind,
-        WaveDevicePreference::NameContains(text) => probe
-            .device_name
-            .to_ascii_lowercase()
-            .contains(&text.to_ascii_lowercase()),
-    }
-}
-
-fn discover_engine(config: &HalConfig) -> Result<VulkanComputeEngine, String> {
-    let instance = VulkanInstance::new()?;
-    let probes = instance.probe_devices()?;
-    let mut rejected = Vec::new();
-    for i in rank_wave_devices(&probes) {
-        let probe = &probes[i];
-        if !matches_preference(probe, &config.device) {
-            continue;
-        }
-        if config.require_coherent_unified_memory && !probe.has_coherent_cached_unified_memory() {
-            rejected.push(format!(
-                "{}: no coherent cached unified memory heap",
-                probe.device_name
-            ));
-            continue;
-        }
-        match VulkanComputeEngine::new(&instance, probe) {
-            Ok(engine) => return Ok(engine),
-            Err(e) => rejected.push(format!("{}: {e}", probe.device_name)),
-        }
-    }
-    let seen: Vec<String> = probes
-        .iter()
-        .map(|p| format!("{} (Vulkan {})", p.device_name, p.api_version_string()))
-        .collect();
-    Err(format!(
-        "no usable Vulkan 1.4 BDA device for {:?}; enumerated: [{}]; rejected: [{}]",
-        config.device,
-        seen.join(", "),
-        rejected.join("; ")
-    ))
-}
-
-// ============================================================================
 // The backend
 // ============================================================================
 
@@ -448,19 +423,20 @@ impl HybridBackend {
         if config.device == WaveDevicePreference::ForceCpu {
             return Self::cpu_only_because(config, "WaveDevicePreference::ForceCpu".to_string());
         }
-        match discover_engine(&config) {
-            Ok(engine) => {
-                let wave_config = WaveEngineConfig {
-                    device: config.device.clone(),
-                    cpu_threads: config.cpu.num_threads,
-                    max_pooled_buffers: config.max_pooled_buffers,
-                    ..WaveEngineConfig::default()
-                };
-                let wave = AdaptiveWaveEngine::with_vulkan_engine(engine, wave_config);
-                Self::assemble(config, Some(Arc::new(wave)), None)
-            }
-            Err(reason) => Self::cpu_only_because(config, reason),
+        // One discovery path for direct waves and HAL scans, including policy
+        // resolution and per-device fallback when a requested tier is absent.
+        let wave = AdaptiveWaveEngine::new(WaveEngineConfig {
+            device: config.device.clone(),
+            transport: config.transport,
+            require_coherent_unified_memory: config.require_coherent_unified_memory,
+            cpu_threads: config.cpu.num_threads,
+            max_pooled_buffers: config.max_pooled_buffers,
+            ..WaveEngineConfig::default()
+        });
+        if let Some(reason) = wave.vulkan_unavailable_reason() {
+            return Self::cpu_only_because(config, reason.to_string());
         }
+        Self::assemble(config, Some(Arc::new(wave)), None)
     }
 
     pub fn cpu_only(cpu: ParallelCpuBackend) -> Self {
@@ -491,13 +467,12 @@ impl HybridBackend {
         wave: Option<Arc<AdaptiveWaveEngine>>,
         cpu_reason: Option<String>,
     ) -> Self {
-        let device_kind = wave
-            .as_ref()
-            .and_then(|engine| engine.vulkan_device())
-            .map(|probe| probe.device_kind);
-        let grain = match (config.grain, device_kind) {
+        let vulkan = wave.as_ref().and_then(|engine| engine.vulkan_engine());
+        let grain = match (config.grain, vulkan) {
             (GrainPolicy::Fixed(table), _) => table,
-            (GrainPolicy::MeasuredForDevice, Some(kind)) => GrainTable::measured_for(kind),
+            (GrainPolicy::MeasuredForDevice, Some(engine)) => {
+                GrainTable::measured_for_transport(engine.probe.device_kind, engine.transport())
+            }
             (GrainPolicy::MeasuredForDevice, None) => GrainTable::NEVER,
         };
         let cpu_wave = AdaptiveWaveEngine::new(WaveEngineConfig {
@@ -539,6 +514,10 @@ impl HybridBackend {
         self.vulkan_engine().map(|engine| &engine.probe)
     }
 
+    pub fn memory_transport(&self) -> Option<MemoryTransport> {
+        self.vulkan_engine().map(VulkanComputeEngine::transport)
+    }
+
     pub fn wave_engine(&self) -> Option<&Arc<AdaptiveWaveEngine>> {
         self.inner.wave.as_ref()
     }
@@ -555,10 +534,11 @@ impl HybridBackend {
         let cpu = self.cpu();
         match self.vulkan_device() {
             Some(probe) => format!(
-                "Vulkan {} '{}' ({}, coherent cached unified {:.2} GiB) + CPU x{} (grain {})",
+                "Vulkan {} '{}' ({}, {:?}, coherent cached unified {:.2} GiB) + CPU x{} (grain {})",
                 probe.api_version_string(),
                 probe.device_name,
                 probe.device_kind.label(),
+                self.memory_transport().unwrap(),
                 (probe.max_coherent_cached_unified_heap_bytes as f64) / (1u64 << 30) as f64,
                 cpu.num_threads,
                 cpu.min_grain,
@@ -680,7 +660,7 @@ impl HybridBackend {
 
     /// GPU-first: no grain, no silent retry on a failed Vulkan submission.
     /// Inputs are uploaded once; use `gpu_parse_frontend_wave_zero_copy` to
-    /// avoid even this upload. Use `ParseWave::tu` for TU-local views and
+    /// avoid the host memcpy. Use `ParseWave::tu` for TU-local views and
     /// `ParseBuffer::unified` to pass the resident columns to other kernels.
     /// The template classifier is syntactic; it cannot resolve C++ lookup.
     pub fn gpu_parse_frontend_wave(&self, tus: &[&[u8]]) -> Result<gpucc_vk::ParseWave, String> {
@@ -696,7 +676,7 @@ impl HybridBackend {
         self.gpu_parse_frontend_wave(&[src])
     }
 
-    /// Start directly from coherent resident source, with no staging copy.
+    /// Start from coherent source mappings, with no host memcpy.
     pub fn gpu_parse_frontend_wave_zero_copy(
         &self,
         tus: &[&UnifiedBuffer<u8>],
@@ -729,7 +709,7 @@ impl HybridBackend {
     }
 
     /// Out-of-place resident scan. Only `output[..input.len()]` is written;
-    /// on Vulkan both base addresses go directly into the scan dispatch.
+    /// on UMA both base addresses go directly into the scan dispatch.
     /// The input domain is the same as for `scan_unified_in_place`.
     pub fn scan_unified<M: GpuMonoid>(
         &self,
@@ -989,11 +969,13 @@ impl ComputeBackend for HybridBackend {
 pub struct SelectionEnv {
     pub pure_sandbox: bool,
     pub force_cpu: bool,
+    pub transport: MemoryTransportPolicy,
 }
 
 impl SelectionEnv {
     pub const PURE_SANDBOX_VAR: &'static str = "GPUCC_PURE_SANDBOX";
     pub const FORCE_CPU_VAR: &'static str = "GPUCC_FORCE_CPU";
+    pub const TRANSPORT_VAR: &'static str = MemoryTransportPolicy::ENV_VAR;
 
     pub fn from_process_env() -> Self {
         let force_cpu = std::env::var_os(Self::FORCE_CPU_VAR).is_some_and(|value| {
@@ -1003,6 +985,9 @@ impl SelectionEnv {
         Self {
             pure_sandbox: std::env::var_os(Self::PURE_SANDBOX_VAR).is_some(),
             force_cpu,
+            // Defer reporting an invalid value to fallible device discovery:
+            // CPU-only and explicit transport overrides need not parse it.
+            transport: MemoryTransportPolicy::from_env().unwrap_or_default(),
         }
     }
 
@@ -1024,11 +1009,14 @@ pub fn select_backend() -> HybridBackend {
         .clone()
 }
 
-pub fn select_backend_with(config: HalConfig, env: SelectionEnv) -> HybridBackend {
-    match env.forbids_vulkan() {
-        Some(var) => HybridBackend::cpu_only_because(config, format!("{var} is set")),
-        None => HybridBackend::new(config),
+pub fn select_backend_with(mut config: HalConfig, env: SelectionEnv) -> HybridBackend {
+    if let Some(var) = env.forbids_vulkan() {
+        return HybridBackend::cpu_only_because(config, format!("{var} is set"));
     }
+    if config.transport == MemoryTransportPolicy::Auto {
+        config.transport = env.transport;
+    }
+    HybridBackend::new(config)
 }
 
 #[cfg(test)]
@@ -1173,14 +1161,17 @@ mod tests {
             SelectionEnv {
                 pure_sandbox: true,
                 force_cpu: false,
+                ..SelectionEnv::default()
             },
             SelectionEnv {
                 pure_sandbox: false,
                 force_cpu: true,
+                ..SelectionEnv::default()
             },
             SelectionEnv {
                 pure_sandbox: true,
                 force_cpu: true,
+                ..SelectionEnv::default()
             },
         ] {
             let backend = select_backend_with(HalConfig::default(), env);

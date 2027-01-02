@@ -520,7 +520,10 @@ fn verify_all_scan_modes_on_engine<M: GpuMonoid>(eng: &VulkanComputeEngine, src:
     // 2. Zero-copy out-of-place UnifiedBuffer<M> scans
     let mut u_in = eng.alloc_unified_buffer::<M>(n).unwrap();
     let mut u_out = eng.alloc_unified_buffer::<M>(n).unwrap();
-    assert!(u_in.is_zero_copy_coherent_cached());
+    assert!(u_in.is_host_cached() && u_out.is_host_cached());
+    if eng.transport() == gpucc_vk::MemoryTransport::ZeroCopyUma {
+        assert!(u_in.is_zero_copy_coherent_cached());
+    }
     u_in.copy_from_slice(src);
 
     eng.scan_inclusive_zero_copy(&u_in, &mut u_out).unwrap();

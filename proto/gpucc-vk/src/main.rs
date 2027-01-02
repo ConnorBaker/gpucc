@@ -2,7 +2,8 @@
 //!   - `gpucc-vk probe`: Enumerate all Vulkan 1.4 ICDs & print exact hardware feature matrix.
 //!   - `gpucc-vk bench-scan`: Validate active SPIR-V 1.6 kernels (`21` monoid scan kernels
 //!     + `6` fused-tile frontend kernels + parse stages) with `spirv-val --target-env vulkan1.4` and benchmark
-//!     BOTH Staged (`&[M] -> Vec<M>`) and Zero-Copy (`UnifiedBuffer<M>`) prefix scans across all 4
+//!     slice (`&[M] -> Vec<M>`) and mapped (`UnifiedBuffer<M>`) prefix scans using the selected
+//!     `GPUCC_VK_TRANSPORT` across all 4
 //!     algebraic monoids (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) on all
 //!     Vulkan 1.4 BDA devices, verifying 100% bit-exact equality against pure-Rust CPU scans.
 
@@ -85,18 +86,18 @@ fn bench_single_monoid<M: GpuMonoid>(
     repeats: usize,
 ) -> Result<(), String> {
     let n = input.len();
-    let mut staged_best = Duration::MAX;
+    let mut slice_best = Duration::MAX;
     let mut vk_inc = Vec::new();
     for _ in 0..repeats {
         let t0 = Instant::now();
         let (res, _) = eng.scan_staged(input, false, 1)?;
-        staged_best = staged_best.min(t0.elapsed());
+        slice_best = slice_best.min(t0.elapsed());
         vk_inc = res;
     }
     let (vk_exc, _) = eng.scan_staged(input, true, 1)?;
     if vk_inc != cpu_inc || vk_exc != cpu_exc {
         return Err(format!(
-            "MISMATCH on '{}' staged {label} scan (N={n})",
+            "MISMATCH on '{}' slice {label} scan (N={n})",
             eng.probe.device_name
         ));
     }
@@ -105,31 +106,36 @@ fn bench_single_monoid<M: GpuMonoid>(
     let mut u_out = eng.alloc_unified_buffer::<M>(n)?;
     u_in.copy_from_slice(input);
     let _ = eng.scan_inclusive_zero_copy(&u_in, &mut u_out)?;
-    let zc_dt = eng.bench_zero_copy(&u_in, &mut u_out, false, repeats)?;
+    // Compare one-shot latency on both transports. A repeated command buffer
+    // batch would amortize the upload and readback across multiple scans.
+    let mut mapped_best = Duration::MAX;
+    for _ in 0..repeats {
+        mapped_best = mapped_best.min(eng.scan_inclusive_zero_copy(&u_in, &mut u_out)?);
+    }
     if u_out.as_slice() != cpu_inc {
         return Err(format!(
-            "MISMATCH on '{}' zero-copy {label} scan (N={n})",
+            "MISMATCH on '{}' mapped {label} scan (N={n})",
             eng.probe.device_name
         ));
     }
     let _ = eng.scan_exclusive_in_place_zero_copy(&mut u_in, n)?;
     if u_in.as_slice() != cpu_exc {
         return Err(format!(
-            "MISMATCH on '{}' in-place zero-copy {label} scan (N={n})",
+            "MISMATCH on '{}' in-place mapped {label} scan (N={n})",
             eng.probe.device_name
         ));
     }
 
     let elem_b = std::mem::size_of::<M>();
     println!(
-        "    {:<15} ({:>2}B) : Staged {:>7.3} ms ({:>7.2} M/s) | Zero-Copy {:>7.3} ms ({:>7.2} M/s, {:>6.2} GB/s) | BIT-EXACT PASS",
+        "    {:<15} ({:>2}B) : Slice (wall) {:>7.3} ms ({:>7.2} M/s) | Mapped (submit-fence) {:>7.3} ms ({:>7.2} M/s, {:>6.2} GB/s) | BIT-EXACT PASS",
         label,
         elem_b,
-        staged_best.as_secs_f64() * 1e3,
-        throughput_melems(n, staged_best),
-        zc_dt.as_secs_f64() * 1e3,
-        throughput_melems(n, zc_dt),
-        bandwidth_gbps(n, elem_b, zc_dt),
+        slice_best.as_secs_f64() * 1e3,
+        throughput_melems(n, slice_best),
+        mapped_best.as_secs_f64() * 1e3,
+        throughput_melems(n, mapped_best),
+        bandwidth_gbps(n, elem_b, mapped_best),
     );
     Ok(())
 }
@@ -203,11 +209,12 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
         let repeats = if n >= 65_536 { 8 } else { 5 };
         for eng in &engines {
             println!(
-                "  [Device #{} {} | Vulkan {} | unifiedCached={}]",
+                "  [Device #{} {} | Vulkan {} | unifiedCached={} | {:?}]",
                 eng.probe.index,
                 eng.probe.device_name,
                 eng.probe.api_version_string(),
                 eng.probe.has_coherent_cached_unified_memory(),
+                eng.transport(),
             );
             bench_single_monoid(eng, "LexEndo16", &lex_in, &lex_inc, &lex_exc, repeats)?;
             bench_single_monoid(eng, "AffineAlign", &aff_in, &aff_inc, &aff_exc, repeats)?;
@@ -223,7 +230,7 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
         }
     }
 
-    println!("\nALL 18 VULKAN 1.4 STAGED, ZERO-COPY & FUSED-TILE KERNELS PASSED BIT-EXACT!");
+    println!("\nALL BENCHMARKED VULKAN 1.4 SCANS PASSED BIT-EXACT!");
     Ok(())
 }
 

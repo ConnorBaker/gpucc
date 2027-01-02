@@ -710,7 +710,9 @@ fn adaptive_dispatch_honours_gpu_min_grain_and_falls_back_to_cpu() {
         if expect_dual_default_icds() {
             let chosen = auto.vulkan_device().expect("Auto must find the NVIDIA GPU");
             assert!(chosen.device_kind.is_gpu());
-            assert!(chosen.has_coherent_cached_unified_memory());
+            if auto.memory_transport() == Some(gpucc_vk::MemoryTransport::ZeroCopyUma) {
+                assert!(chosen.has_coherent_cached_unified_memory());
+            }
             assert!(chosen.device_name.to_ascii_lowercase().contains("nvidia"));
         }
     } else {

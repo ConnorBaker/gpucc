@@ -36,7 +36,10 @@
 //! to physical bytes). Removing the second run needs a split prepare/finish API in `monoid.rs`.
 
 use crate::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
-use crate::engine::{BdaPod, FusedFrontendOptions, GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
+use crate::engine::{
+    BdaPod, FusedFrontendOptions, GpuMonoid, MemoryTransport, MemoryTransportPolicy, UnifiedBuffer,
+    VulkanComputeEngine,
+};
 use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, cpu_lex_cpp20_source_states,
     extract_cpp20_raw_string_spans, lex_cpp20_source_states_with, lex_state,
@@ -83,6 +86,10 @@ pub enum WaveDevicePreference {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaveEngineConfig {
     pub device: WaveDevicePreference,
+    /// Auto honors `GPUCC_VK_TRANSPORT` before probing individual devices.
+    pub transport: MemoryTransportPolicy,
+    /// Optional device capability filter, independent of the transport override.
+    pub require_coherent_unified_memory: bool,
     /// Waves with fewer flat elements than this run on the CPU even when Vulkan is available.
     pub gpu_min_grain: usize,
     /// CPU worker threads; `0` means `std::thread::available_parallelism()` (capped at 64).
@@ -97,6 +104,8 @@ impl Default for WaveEngineConfig {
     fn default() -> Self {
         Self {
             device: WaveDevicePreference::Auto,
+            transport: MemoryTransportPolicy::Auto,
+            require_coherent_unified_memory: false,
             gpu_min_grain: DEFAULT_GPU_MIN_GRAIN,
             cpu_threads: 0,
             cpu_par_min_grain: DEFAULT_CPU_PAR_MIN_GRAIN,
@@ -108,7 +117,7 @@ impl Default for WaveEngineConfig {
 /// Where a wave's prefix scan actually ran.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WaveBackend {
-    /// One zero-copy in-place Vulkan 1.4 scan submission over a pooled `UnifiedBuffer`.
+    /// One Vulkan 1.4 submission over pooled `UnifiedBuffer`s (direct or staged).
     Vulkan,
     /// Deterministic multi-threaded CPU scan over a pooled host vector.
     Cpu,
@@ -526,10 +535,12 @@ fn matches_preference(probe: &PhysicalDeviceProbe, preference: &WaveDevicePrefer
     }
 }
 
-fn discover_vulkan_engine(preference: &WaveDevicePreference) -> Result<VulkanComputeEngine, String> {
+fn discover_engine(config: &WaveEngineConfig) -> Result<VulkanComputeEngine, String> {
+    let preference = &config.device;
     if *preference == WaveDevicePreference::ForceCpu {
         return Err("WaveDevicePreference::ForceCpu".to_string());
     }
+    let policy = config.transport.or_env()?;
     let instance = VulkanInstance::new()?;
     let probes = instance.probe_devices()?;
     let candidates: Vec<usize> = rank_wave_devices(&probes)
@@ -548,9 +559,17 @@ fn discover_vulkan_engine(preference: &WaveDevicePreference) -> Result<VulkanCom
     }
     let mut failures = Vec::new();
     for i in candidates {
-        match VulkanComputeEngine::new(&instance, &probes[i]) {
+        let probe = &probes[i];
+        if config.require_coherent_unified_memory && !probe.has_coherent_cached_unified_memory() {
+            failures.push(format!(
+                "{}: no coherent cached unified memory heap",
+                probe.device_name
+            ));
+            continue;
+        }
+        match VulkanComputeEngine::new_with_transport(&instance, probe, policy) {
             Ok(engine) => return Ok(engine),
-            Err(e) => failures.push(format!("{}: {e}", probes[i].device_name)),
+            Err(e) => failures.push(format!("{}: {e}", probe.device_name)),
         }
     }
     Err(format!(
@@ -649,7 +668,7 @@ impl TuCodeDyckSummaries {
     }
 }
 
-/// Execution & zero-copy telemetry for one fused multi-pass frontend wave.
+/// Execution & pooling telemetry for one fused multi-pass frontend wave.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FusedWaveReport {
     pub backend: WaveBackend,
@@ -668,7 +687,7 @@ pub struct FusedWaveReport {
     pub wall_time: Duration,
 }
 
-/// Zero-copy output of [`AdaptiveWaveEngine::fused_frontend_multi_tu_wave`]:
+/// Pooled output of [`AdaptiveWaveEngine::fused_frontend_multi_tu_wave`]:
 ///
 /// 1. Pass-1 C++20 lexical states for every physical byte of every TU (resident directly in a
 ///    pooled `UnifiedBuffer<u8>` on Vulkan — zero host expansion or per-TU `Vec<u8>` copies!).
@@ -1037,7 +1056,7 @@ impl AdaptiveWaveEngine {
     /// unavailable or no device matches, every wave runs on the CPU and
     /// [`Self::vulkan_unavailable_reason`] says why.
     pub fn new(config: WaveEngineConfig) -> Self {
-        match discover_vulkan_engine(&config.device) {
+        match discover_engine(&config) {
             Ok(engine) => Self::assemble(config, Some(engine), None),
             Err(reason) => Self::assemble(config, None, Some(reason)),
         }
@@ -1048,7 +1067,7 @@ impl AdaptiveWaveEngine {
         Self::new(WaveEngineConfig::default())
     }
 
-    /// Wrap a `VulkanComputeEngine` the caller already built; `config.device` is ignored.
+    /// Wrap an existing engine; its device and resolved transport take precedence.
     pub fn with_vulkan_engine(engine: VulkanComputeEngine, config: WaveEngineConfig) -> Self {
         Self::assemble(config, Some(engine), None)
     }
@@ -1104,6 +1123,11 @@ impl AdaptiveWaveEngine {
         self.vulkan.as_ref()
     }
 
+    /// The selected transport, or `None` on the CPU fallback.
+    pub fn memory_transport(&self) -> Option<MemoryTransport> {
+        self.vulkan_engine().map(VulkanComputeEngine::transport)
+    }
+
     /// Why the engine has no Vulkan device (`None` when it has one).
     #[inline]
     pub fn vulkan_unavailable_reason(&self) -> Option<&str> {
@@ -1136,10 +1160,11 @@ impl AdaptiveWaveEngine {
     pub fn describe(&self) -> String {
         match self.vulkan_device() {
             Some(probe) => format!(
-                "Vulkan {} '{}' ({}, coherent cached unified {:.2} GiB), gpu_min_grain={}, cpu_threads={}",
+                "Vulkan {} '{}' ({}, {:?}, coherent cached unified {:.2} GiB), gpu_min_grain={}, cpu_threads={}",
                 probe.api_version_string(),
                 probe.device_name,
                 probe.device_kind.label(),
+                self.memory_transport().unwrap(),
                 (probe.max_coherent_cached_unified_heap_bytes as f64) / (1u64 << 30) as f64,
                 self.config.gpu_min_grain,
                 self.cpu_threads,
@@ -1539,7 +1564,7 @@ impl AdaptiveWaveEngine {
     }
 
     // ------------------------------------------------------------------
-    // Fused single-submit zero-copy multi-TU frontend pipeline
+    // Fused single-submit multi-TU frontend pipeline
     // ------------------------------------------------------------------
 
     /// Maximum total source bytes in a single fused 3-lane `BicyclicDyck` wave (`~512 MiB`):
@@ -1733,7 +1758,7 @@ impl AdaptiveWaveEngine {
         }
 
         // Return temporary input/summary UnifiedBuffers to their pools immediately; `states_slab`
-        // and `hash_slab` remain zero-copy resident inside `FusedMultiTuFrontendWave`.
+        // and `hash_slab` stay mapped inside `FusedMultiTuFrontendWave`.
         drop((raw_slab, meta_slab, sum_slab));
 
         let wall_time = wall_t0.elapsed();
@@ -1768,9 +1793,10 @@ impl AdaptiveWaveEngine {
         })
     }
 
-    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`:
+    /// Execute the **fused single-submit multi-TU frontend pipeline** across `tus`:
     ///
-    /// - Uploads raw source bytes **once** at `1 byte/char` into a pooled `UnifiedBuffer<u8>`,
+    /// - Packs raw bytes **once** into a pooled `UnifiedBuffer<u8>`; discrete devices
+    ///   DMA inputs into VRAM before any dispatch and read only final outputs back.
     /// - Runs Pass 1 (`LexEndo16` C++20 lexical states with `tu_boundary_reset()`), fuses Pass 1 ->
     ///   Pass 2 **directly on the GPU** (`state == lex_state::CODE` filtered `BicyclicDyck`
     ///   summaries for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — all inside

@@ -1,5 +1,5 @@
 //! Zero-Descriptor Vulkan 1.4 `PhysicalStorageBuffer64` Compute Execution Engine
-//! & Explicit Zero-Copy Unified Memory API (`UnifiedBuffer<T>`).
+//! & unified host API (`UnifiedBuffer<T>`) for both UMA and discrete GPUs.
 //!
 //! Vulkan 1.4 Core Architecture & Soundness Invariants:
 //!   - Strict `VK_API_VERSION_1_4` minimum with `maintenance5` inline `VkShaderModuleCreateInfo`
@@ -9,9 +9,13 @@
 //!   - `DeviceCore` owns `ash::Device` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
 //!     `BdaBuffer` / `UnifiedBuffer<T>` and `VkInstance`/`libvulkan.so.1` always outlives `VkDevice`.
 //!   - `UnifiedBuffer<T>` owns an invariant-initialized (`T::SAFE_INIT`), cache-coherent `HOST_CACHED`
-//!     unified allocation enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
+//!     mapping for safe `Deref<Target = [T]>` / `DerefMut` CPU access. On UMA these are the shader
+//!     buffers; on discrete GPUs only the first and last copies touch host mappings.
 
 pub mod parse;
+mod transport;
+use transport::DispatchBuffer;
+pub use transport::{BufferMemoryRole, MemoryTransport, MemoryTransportPolicy, TransportStats};
 
 use crate::device::{
     MIN_REQUIRED_PUSH_CONSTANTS_BYTES, PhysicalDeviceProbe, PhysicalDeviceVulkan14Features,
@@ -176,18 +180,6 @@ impl GpuMonoid for PolyHashEndo64 {
     const KIND: MonoidKind = MonoidKind::PolyHashEndo64;
 }
 
-/// Memory tiering intent for `BdaBuffer` allocation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BufferMemoryRole {
-    /// Host->GPU upload buffer: `HOST_VISIBLE | HOST_COHERENT` (prefers unified/ReBAR `DEVICE_LOCAL`).
-    HostUpload,
-    /// GPU->Host readback & Zero-Copy `UnifiedBuffer<T>` role: strictly prefers
-    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` first, then `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`.
-    HostReadback,
-    /// Pure GPU-internal scratch/spine buffer: `DEVICE_LOCAL` unmapped (`vkMapMemory` skipped).
-    DeviceScratch,
-}
-
 #[inline]
 fn as_bytes<T>(val: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
@@ -199,6 +191,7 @@ fn as_bytes<T>(val: &T) -> &[u8] {
 
 pub(crate) struct DeviceCore {
     pub(crate) device: ash::Device,
+    transport: MemoryTransport,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
     // Declared last so `VkDevice` is destroyed in `DeviceCore::drop` BEFORE `VulkanInstance` drops!
     pub(crate) _instance: Arc<VulkanInstance>,
@@ -343,8 +336,9 @@ impl Drop for BdaBuffer {
 // Safe Zero-Copy Typed `UnifiedBuffer<T>`
 // ============================================================================
 
-/// Typed, host-mapped, cache-coherent `PhysicalStorageBuffer64` slice enabling zero-`memcpy`
-/// CPU/GPU execution across all `GpuMonoid` types on unified-memory architectures.
+/// Typed, host-mapped, cache-coherent `PhysicalStorageBuffer64` slice.
+/// `*_zero_copy` operations need no host `memcpy`: the same allocation is
+/// bound directly on UMA and used as the DMA endpoint on discrete devices.
 pub struct UnifiedBuffer<T: BdaPod> {
     pub(crate) inner: BdaBuffer,
     len: usize,
@@ -377,6 +371,8 @@ impl<T: BdaPod> UnifiedBuffer<T> {
     pub fn is_host_cached(&self) -> bool {
         self.inner.is_host_cached
     }
+    /// Memory properties, not the selected transport: forced staging on a
+    /// single UMA heap still uses host mappings with all four flags.
     #[inline]
     pub fn is_zero_copy_coherent_cached(&self) -> bool {
         self.inner.is_unified_device_local && self.inner.is_host_cached
@@ -435,15 +431,24 @@ struct SpineLevelAddrs {
     g: u32,
 }
 
+#[derive(Default)]
+struct Arena {
+    buffer: Option<BdaBuffer>,
+    allocations: u64,
+}
+
 struct ExecutionContext {
     queue: vk::Queue,
     _cmd_pool: OwnedCommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: OwnedFence,
-    upload_arena: Option<BdaBuffer>,
-    readback_arena: Option<BdaBuffer>,
-    spine_arena: Option<BdaBuffer>,
-    fused_arena: Option<BdaBuffer>,
+    upload_arena: Arena,
+    readback_arena: Arena,
+    device_in_arena: Arena,
+    device_out_arena: Arena,
+    spine_arena: Arena,
+    fused_arena: Arena,
+    stats: TransportStats,
 }
 
 /// The three fused tile pipelines of one [`FusedFrontendOptions`] mode.
@@ -500,6 +505,16 @@ pub struct VulkanComputeEngine {
 
 impl VulkanComputeEngine {
     pub fn new(inst: &Arc<VulkanInstance>, probe: &PhysicalDeviceProbe) -> Result<Self, String> {
+        Self::new_with_transport(inst, probe, MemoryTransportPolicy::from_env()?)
+    }
+
+    /// Select the transport for this physical device without consulting the environment.
+    pub fn new_with_transport(
+        inst: &Arc<VulkanInstance>,
+        probe: &PhysicalDeviceProbe,
+        policy: MemoryTransportPolicy,
+    ) -> Result<Self, String> {
+        let transport = policy.resolve(probe)?;
         if probe.api_version < VK_API_VERSION_1_4 {
             return Err(format!(
                 "Device '{}' supports Vulkan {}, but gpucc-vk requires Vulkan >= 1.4",
@@ -538,6 +553,22 @@ impl VulkanComputeEngine {
             let mem_props = inst
                 .instance
                 .get_physical_device_memory_properties(probe.handle);
+            // Reject unusable tiers during discovery, rather than selecting an
+            // engine whose first scan would have to fall back to the CPU.
+            for role in [
+                BufferMemoryRole::HostReadback,
+                BufferMemoryRole::DeviceScratch,
+            ] {
+                if role
+                    .ranked_memory_candidates(&mem_props, u32::MAX, transport)
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "{}: no compatible {role:?} memory for {transport:?}",
+                        probe.device_name
+                    ));
+                }
+            }
 
             let priorities = [1.0f32];
             let q_infos = [vk::DeviceQueueCreateInfo::default()
@@ -576,6 +607,7 @@ impl VulkanComputeEngine {
             Arc::new(DeviceCore {
                 device,
                 mem_props,
+                transport,
                 _instance: Arc::clone(inst),
             })
         };
@@ -665,10 +697,13 @@ impl VulkanComputeEngine {
                     _cmd_pool: cmd_pool,
                     cmd_buf,
                     fence,
-                    upload_arena: None,
-                    readback_arena: None,
-                    spine_arena: None,
-                    fused_arena: None,
+                    upload_arena: Arena::default(),
+                    readback_arena: Arena::default(),
+                    device_in_arena: Arena::default(),
+                    device_out_arena: Arena::default(),
+                    spine_arena: Arena::default(),
+                    fused_arena: Arena::default(),
+                    stats: TransportStats::default(),
                 }),
                 pipelines,
                 parse_pipes: std::sync::OnceLock::new(),
@@ -767,48 +802,6 @@ impl VulkanComputeEngine {
                 ],
             })
         }
-    }
-
-    fn ranked_memory_candidates(
-        core: &DeviceCore,
-        type_bits: u32,
-        role: BufferMemoryRole,
-    ) -> Vec<(u32, bool, bool, bool)> {
-        let count = core.mem_props.memory_type_count as usize;
-        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        let hv_hc =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
-
-        let tiers: &[vk::MemoryPropertyFlags] = match role {
-            BufferMemoryRole::HostReadback => {
-                &[dl | hv_hc | cached, hv_hc | cached, dl | hv_hc, hv_hc]
-            }
-            BufferMemoryRole::HostUpload => {
-                &[dl | hv_hc | cached, dl | hv_hc, hv_hc | cached, hv_hc]
-            }
-            BufferMemoryRole::DeviceScratch => {
-                &[dl, hv_hc | cached, hv_hc, vk::MemoryPropertyFlags::empty()]
-            }
-        };
-
-        let should_map = !matches!(role, BufferMemoryRole::DeviceScratch);
-        let mut out = Vec::new();
-        for &req in tiers {
-            for i in 0..count {
-                let idx = i as u32;
-                if (type_bits & (1u32 << i)) == 0 {
-                    continue;
-                }
-                let flags = core.mem_props.memory_types[i].property_flags;
-                if flags.contains(req) && !out.iter().any(|&(seen, _, _, _)| seen == idx) {
-                    let is_unified = flags.contains(dl | hv_hc);
-                    let is_cached = flags.contains(cached);
-                    out.push((idx, is_unified, is_cached, should_map));
-                }
-            }
-        }
-        out
     }
 
     pub fn alloc_bda_buffer(&self, byte_len: usize) -> Result<BdaBuffer, String> {
@@ -910,7 +903,11 @@ impl VulkanComputeEngine {
                 .map_err(|e| format!("vkCreateBuffer({alloc_bytes}) failed: {e}"))?;
 
             let mem_req = core.device.get_buffer_memory_requirements(buffer);
-            let candidates = Self::ranked_memory_candidates(core, mem_req.memory_type_bits, role);
+            let candidates = role.ranked_memory_candidates(
+                &core.mem_props,
+                mem_req.memory_type_bits,
+                core.transport,
+            );
             if candidates.is_empty() {
                 core.device.destroy_buffer(buffer, None);
                 return Err(format!(
@@ -921,7 +918,7 @@ impl VulkanComputeEngine {
 
             let mut chosen = None;
             let mut last_rc = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-            for (mem_type_idx, is_unified, is_cached, should_map) in candidates {
+            for mem_type_idx in candidates {
                 let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
                     .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
                 let alloc_info = vk::MemoryAllocateInfo::default()
@@ -930,7 +927,7 @@ impl VulkanComputeEngine {
                     .push_next(&mut alloc_flags);
                 match core.device.allocate_memory(&alloc_info, None) {
                     Ok(memory) if !memory.is_null() => {
-                        chosen = Some((memory, is_unified, is_cached, should_map));
+                        chosen = Some((memory, mem_type_idx));
                         break;
                     }
                     Ok(_) => {}
@@ -938,7 +935,7 @@ impl VulkanComputeEngine {
                 }
             }
 
-            let Some((memory, is_unified, is_cached, should_map)) = chosen else {
+            let Some((memory, mem_type_idx)) = chosen else {
                 core.device.destroy_buffer(buffer, None);
                 return Err(format!(
                     "vkAllocateMemory({alloc_bytes} B, {role:?}) exhausted all tiers (last VkResult={last_rc})"
@@ -951,6 +948,8 @@ impl VulkanComputeEngine {
                 return Err(format!("vkBindBufferMemory failed: {rc}"));
             }
 
+            let flags = core.mem_props.memory_types[mem_type_idx as usize].property_flags;
+            let should_map = role != BufferMemoryRole::DeviceScratch;
             let mapped = if should_map {
                 let mapped_void = match core.device.map_memory(
                     memory,
@@ -1000,18 +999,23 @@ impl VulkanComputeEngine {
                 mapped,
                 byte_len,
                 alloc_bytes,
-                is_unified_device_local: is_unified,
-                is_host_cached: is_cached,
+                is_unified_device_local: flags.contains(
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        | vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT,
+                ),
+                is_host_cached: flags.contains(vk::MemoryPropertyFlags::HOST_CACHED),
             })
         }
     }
 
     fn ensure_arena_capacity<'a>(
         core: &Arc<DeviceCore>,
-        slot: &'a mut Option<BdaBuffer>,
+        arena: &'a mut Arena,
         required_bytes: usize,
         role: BufferMemoryRole,
     ) -> Result<&'a mut BdaBuffer, String> {
+        let slot = &mut arena.buffer;
         if slot.as_ref().is_none_or(|b| b.alloc_bytes < required_bytes) {
             let target = required_bytes
                 .max(MIN_ARENA_SLAB_BYTES)
@@ -1024,6 +1028,7 @@ impl VulkanComputeEngine {
                 MIN_ARENA_SLAB_BYTES,
                 role,
             )?);
+            arena.allocations += 1;
         }
         Ok(slot.as_mut().unwrap())
     }
@@ -1088,73 +1093,6 @@ impl VulkanComputeEngine {
                     | vk::AccessFlags2::SHADER_STORAGE_READ
                     | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
-        }
-    }
-
-    /// Record a one-time compute command buffer bracketed by `HOST_WRITE -> COMPUTE_SHADER` and
-    /// `COMPUTE_SHADER -> HOST_READ | HOST_WRITE` `synchronization2` barriers, submit it, and wait
-    /// on `fence_handle`, returning the submit-to-fence elapsed duration.
-    unsafe fn submit_one_time_compute(
-        &self,
-        cmd_buf: vk::CommandBuffer,
-        queue: vk::Queue,
-        fence_handle: vk::Fence,
-        record: impl FnOnce(vk::CommandBuffer) -> Result<(), String>,
-    ) -> Result<Duration, String> {
-        unsafe {
-            self.core
-                .device
-                .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("vkResetCommandBuffer failed: {e}"))?;
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.core
-                .device
-                .begin_command_buffer(cmd_buf, &begin_info)
-                .map_err(|e| format!("vkBeginCommandBuffer failed: {e}"))?;
-
-            self.emit_memory_barrier2(
-                cmd_buf,
-                vk::PipelineStageFlags2::HOST,
-                vk::AccessFlags2::HOST_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ
-                    | vk::AccessFlags2::SHADER_WRITE
-                    | vk::AccessFlags2::SHADER_STORAGE_READ
-                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            );
-
-            record(cmd_buf)?;
-
-            self.emit_memory_barrier2(
-                cmd_buf,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                vk::PipelineStageFlags2::HOST,
-                vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE,
-            );
-
-            self.core
-                .device
-                .end_command_buffer(cmd_buf)
-                .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
-            self.core
-                .device
-                .reset_fences(&[fence_handle])
-                .map_err(|e| format!("vkResetFences failed: {e}"))?;
-
-            let cmd_bufs = [cmd_buf];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
-            let t0 = Instant::now();
-            self.core
-                .device
-                .queue_submit(queue, &submits, fence_handle)
-                .map_err(|e| format!("vkQueueSubmit failed: {e}"))?;
-            self.core
-                .device
-                .wait_for_fences(&[fence_handle], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences failed: {e}"))?;
-            Ok(t0.elapsed())
         }
     }
 
@@ -1302,8 +1240,8 @@ impl VulkanComputeEngine {
         exec: &mut ExecutionContext,
         kind: MonoidKind,
         elem_size: usize,
-        in_addr: vk::DeviceAddress,
-        out_addr: vk::DeviceAddress,
+        input: Option<DispatchBuffer>,
+        output: DispatchBuffer,
         n: u32,
         exclusive: bool,
         repeats: usize,
@@ -1328,26 +1266,44 @@ impl VulkanComputeEngine {
         }
 
         let pipes = &self.pipelines[kind as usize];
-        let cmd_buf = exec.cmd_buf;
-        let queue = exec.queue;
-        let fence_handle = exec.fence.handle;
+        // An in-place scan has no separate input: the output is initialized
+        // and used for both roles, even when staged. Repeated scans of an
+        // immutable input share the uploads and the fence on discrete devices.
+        let mut input = input;
+        let mut output = [output];
+        let mut submit = |count| unsafe {
+            self.submit_one_time_compute(
+                exec,
+                input.as_mut_slice(),
+                &mut output,
+                |cb, src, [dst]| {
+                    let in_addr = src.first().unwrap_or(dst).addr;
+                    for iteration in 0..count {
+                        if iteration != 0 {
+                            self.emit_compute_barrier(cb);
+                        }
+                        self.record_recursive_scan(
+                            cb,
+                            pipes,
+                            in_addr,
+                            dst.addr,
+                            n,
+                            exclusive,
+                            &spine_levels,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let repeats = repeats.max(1);
+        if self.transport() == MemoryTransport::StagedDeviceLocal {
+            // Preserve per-scan timing for the benchmark API (amortized DMA).
+            return Ok(submit(repeats)?.div_f64(repeats as f64));
+        }
         let mut best_elapsed = Duration::MAX;
-
-        for _ in 0..repeats.max(1) {
-            let elapsed = unsafe {
-                self.submit_one_time_compute(cmd_buf, queue, fence_handle, |cb| {
-                    self.record_recursive_scan(
-                        cb,
-                        pipes,
-                        in_addr,
-                        out_addr,
-                        n,
-                        exclusive,
-                        &spine_levels,
-                    )
-                })?
-            };
-            best_elapsed = best_elapsed.min(elapsed);
+        for _ in 0..repeats {
+            best_elapsed = best_elapsed.min(submit(1)?);
         }
         Ok(best_elapsed)
     }
@@ -1384,12 +1340,13 @@ impl VulkanComputeEngine {
             .lock()
             .map_err(|_| "ExecutionContext mutex poisoned".to_string())?;
 
+        let bytes = input.len() * size_of::<M>();
         self.submit_raw_bda_scan_locked(
             &mut exec,
             M::KIND,
-            std::mem::size_of::<M>(),
-            input.dev_addr(),
-            output.dev_addr(),
+            size_of::<M>(),
+            Some(DispatchBuffer::input(&input.inner, bytes)),
+            DispatchBuffer::output(&output.inner, bytes),
             n,
             exclusive,
             repeats,
@@ -1424,20 +1381,20 @@ impl VulkanComputeEngine {
             .lock()
             .map_err(|_| "ExecutionContext mutex poisoned".to_string())?;
 
-        let addr = buf.dev_addr();
+        let bytes = len * size_of::<M>();
         self.submit_raw_bda_scan_locked(
             &mut exec,
             M::KIND,
             std::mem::size_of::<M>(),
-            addr,
-            addr,
+            None,
+            DispatchBuffer::output(&buf.inner, bytes).initialized(0..bytes),
             n,
             exclusive,
             1,
         )
     }
 
-    /// Zero-copy out-of-place inclusive prefix scan directly over `UnifiedBuffer<M>` (0 host `memcpy`s).
+    /// Out-of-place inclusive prefix scan over `UnifiedBuffer<M>` (no host `memcpy`).
     pub fn scan_inclusive_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
@@ -1446,7 +1403,7 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_pair(input, output, false, 1)
     }
 
-    /// Zero-copy out-of-place exclusive prefix scan directly over `UnifiedBuffer<M>` (0 host `memcpy`s).
+    /// Out-of-place exclusive prefix scan over `UnifiedBuffer<M>` (no host `memcpy`).
     pub fn scan_exclusive_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
@@ -1455,7 +1412,8 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_pair(input, output, true, 1)
     }
 
-    /// Multi-iteration benchmark helper for out-of-place zero-copy `UnifiedBuffer<M>` scans.
+    /// Multi-iteration benchmark of out-of-place `UnifiedBuffer<M>` scans.
+    /// Returns the best UMA time or the per-scan time of one staged batch.
     pub fn bench_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
@@ -1466,7 +1424,7 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_pair(input, output, exclusive, repeats)
     }
 
-    /// Zero-copy **in-place** inclusive prefix scan mutating `buf[..len]` directly in unified memory.
+    /// In-place inclusive prefix scan of `buf[..len]` (no host `memcpy`).
     pub fn scan_inclusive_in_place_zero_copy<M: GpuMonoid>(
         &self,
         buf: &mut UnifiedBuffer<M>,
@@ -1475,7 +1433,7 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_in_place(buf, len, false)
     }
 
-    /// Zero-copy **in-place** exclusive prefix scan mutating `buf[..len]` directly in unified memory.
+    /// In-place exclusive prefix scan of `buf[..len]` (no host `memcpy`).
     pub fn scan_exclusive_in_place_zero_copy<M: GpuMonoid>(
         &self,
         buf: &mut UnifiedBuffer<M>,
@@ -1484,7 +1442,8 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_in_place(buf, len, true)
     }
 
-    /// Generic staged prefix scan `&[M] -> Vec<M>` across any `GpuMonoid`.
+    /// Generic `&[M] -> Vec<M>` prefix scan across any `GpuMonoid`.
+    /// Times as for [`Self::bench_zero_copy`], excluding host slice copies.
     pub fn scan_staged<M: GpuMonoid>(
         &self,
         input: &[M],
@@ -1507,7 +1466,7 @@ impl VulkanComputeEngine {
             .lock()
             .map_err(|_| "ExecutionContext mutex poisoned".to_string())?;
 
-        let in_addr = {
+        let upload = {
             let up = Self::ensure_arena_capacity(
                 &self.core,
                 &mut exec.upload_arena,
@@ -1515,28 +1474,29 @@ impl VulkanComputeEngine {
                 BufferMemoryRole::HostUpload,
             )?;
             up.write_slice(input)?;
-            up.dev_addr
+            DispatchBuffer::input(up, byte_len)
         };
-        let out_addr = Self::ensure_arena_capacity(
+        let readback = Self::ensure_arena_capacity(
             &self.core,
             &mut exec.readback_arena,
             byte_len,
             BufferMemoryRole::HostReadback,
-        )?
-        .dev_addr;
+        )?;
+        let output = DispatchBuffer::output(readback, byte_len);
 
         let best_elapsed = self.submit_raw_bda_scan_locked(
             &mut exec,
             M::KIND,
             elem_size,
-            in_addr,
-            out_addr,
+            Some(upload),
+            output,
             n,
             exclusive,
             repeats,
         )?;
         let out = exec
             .readback_arena
+            .buffer
             .as_ref()
             .unwrap()
             .read_vec::<M>(input.len())?;
@@ -1603,7 +1563,7 @@ impl VulkanComputeEngine {
             .tile_bytes()
     }
 
-    /// Execute the entire zero-copy multi-TU frontend pipeline inside **one single `VkCommandBuffer`
+    /// Execute the entire multi-TU frontend pipeline inside **one single `VkCommandBuffer`
     /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**, producing lexical states,
     /// code-only Dyck summaries and the `PolyHashEndo64` prefix table.
     #[allow(clippy::too_many_arguments)]
@@ -1885,83 +1845,101 @@ impl VulkanComputeEngine {
         let hash_spines = to_levels(hash_sp_offs);
         let dyck_spines = to_levels(dyck_sp_offs);
 
-        let cmd_buf = exec.cmd_buf;
-        let queue = exec.queue;
-        let fence_handle = exec.fence.handle;
-
         let lex_spine_addr = scratch_addr + lex_spine_off;
         let hash_spine_addr = scratch_addr + hash_spine_off;
         let dyck_spine_addr = scratch_addr + dyck_spine_off;
-        let pc = FusedTilePushConstants {
-            raw_ptr: raw_buf.dev_addr(),
-            meta_ptr: meta_buf.dev_addr(),
-            states_ptr: states_out.dev_addr(),
-            hash_out_ptr: hash_out.as_ref().map_or(0, |h| h.dev_addr()),
-            summaries_ptr: summaries_out.dev_addr(),
-            lex_spine_ptr: lex_spine_addr,
-            lex_pref_ptr: scratch_addr + lex_pref_off,
-            hash_spine_ptr: hash_spine_addr,
-            hash_pref_ptr: scratch_addr + hash_pref_off,
-            dyck_spine_ptr: dyck_spine_addr,
-            tile_side_ptr: scratch_addr + tile_side_off,
-            tu_side_ptr: scratch_addr + tu_side_off,
-            n_flat,
-            tu_count,
-            total_bytes,
-            n_tiles,
-            stride_x: 0,
-            _pad: 0,
-        };
-
+        // Raw loads and state stores are packed u32 words. The final
+        // partial state word is read-modify-written to preserve caller bytes.
+        let padded = n_flat_usize.next_multiple_of(4);
+        let sum_bytes = sum_words_needed * size_of::<u32>();
+        let mut inputs = [
+            DispatchBuffer::input(&raw_buf.inner, padded),
+            DispatchBuffer::input(&meta_buf.inner, full_meta * size_of::<u32>()),
+        ];
+        let mut outputs = [
+            DispatchBuffer::output(&states_out.inner, padded)
+                .initialized((n_flat_usize & !3)..padded),
+            DispatchBuffer::output(&summaries_out.inner, sum_bytes).initialized(0..sum_bytes),
+            hash_out.as_ref().map_or_else(DispatchBuffer::default, |h| {
+                DispatchBuffer::output(&h.inner, hash_len as usize * hash_size)
+                    .initialized(0..hash_size)
+            }),
+        ];
         unsafe {
-            self.submit_one_time_compute(cmd_buf, queue, fence_handle, |cb| {
-                self.emit_dispatch_fused_tile_2d(cb, pipes.reduce.handle, pc, n_tiles)?;
-                self.emit_compute_barrier(cb);
+            self.submit_one_time_compute(
+                &mut exec,
+                &mut inputs,
+                &mut outputs,
+                |cb, src, [states, summaries, hashes]| {
+                    let pc = FusedTilePushConstants {
+                        raw_ptr: src[0].addr,
+                        meta_ptr: src[1].addr,
+                        states_ptr: states.addr,
+                        hash_out_ptr: hashes.addr,
+                        summaries_ptr: summaries.addr,
+                        lex_spine_ptr: lex_spine_addr,
+                        lex_pref_ptr: scratch_addr + lex_pref_off,
+                        hash_spine_ptr: hash_spine_addr,
+                        hash_pref_ptr: scratch_addr + hash_pref_off,
+                        dyck_spine_ptr: dyck_spine_addr,
+                        tile_side_ptr: scratch_addr + tile_side_off,
+                        tu_side_ptr: scratch_addr + tu_side_off,
+                        n_flat,
+                        tu_count,
+                        total_bytes,
+                        n_tiles,
+                        stride_x: 0,
+                        _pad: 0,
+                    };
 
-                self.record_recursive_scan(
-                    cb,
-                    &self.pipelines[MonoidKind::LexEndo16 as usize],
-                    lex_spine_addr,
-                    lex_spine_addr,
-                    n_tiles,
-                    true,
-                    &lex_spines,
-                )?;
-                self.emit_compute_barrier(cb);
-                if with_hash {
+                    self.emit_dispatch_fused_tile_2d(cb, pipes.reduce.handle, pc, n_tiles)?;
+                    self.emit_compute_barrier(cb);
+
                     self.record_recursive_scan(
                         cb,
-                        &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
-                        hash_spine_addr,
-                        hash_spine_addr,
+                        &self.pipelines[MonoidKind::LexEndo16 as usize],
+                        lex_spine_addr,
+                        lex_spine_addr,
                         n_tiles,
                         true,
-                        &hash_spines,
+                        &lex_spines,
                     )?;
                     self.emit_compute_barrier(cb);
-                }
+                    if with_hash {
+                        self.record_recursive_scan(
+                            cb,
+                            &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
+                            hash_spine_addr,
+                            hash_spine_addr,
+                            n_tiles,
+                            true,
+                            &hash_spines,
+                        )?;
+                        self.emit_compute_barrier(cb);
+                    }
 
-                self.emit_dispatch_fused_tile_2d(cb, pipes.propagate.handle, pc, n_tiles)?;
-                self.emit_compute_barrier(cb);
+                    self.emit_dispatch_fused_tile_2d(cb, pipes.propagate.handle, pc, n_tiles)?;
+                    self.emit_compute_barrier(cb);
 
-                self.record_recursive_scan(
-                    cb,
-                    &self.pipelines[MonoidKind::BicyclicDyck as usize],
-                    dyck_spine_addr,
-                    dyck_spine_addr,
-                    dyck_len,
-                    true,
-                    &dyck_spines,
-                )?;
-                self.emit_compute_barrier(cb);
+                    self.record_recursive_scan(
+                        cb,
+                        &self.pipelines[MonoidKind::BicyclicDyck as usize],
+                        dyck_spine_addr,
+                        dyck_spine_addr,
+                        dyck_len,
+                        true,
+                        &dyck_spines,
+                    )?;
+                    self.emit_compute_barrier(cb);
 
-                self.emit_dispatch_fused_tile_2d(
-                    cb,
-                    pipes.finalize.handle,
-                    pc,
-                    n_tiles.max(tu_count).div_ceil(WORKGROUP_SIZE),
-                )
-            })
+                    self.emit_dispatch_fused_tile_2d(
+                        cb,
+                        pipes.finalize.handle,
+                        pc,
+                        n_tiles.max(tu_count).div_ceil(WORKGROUP_SIZE),
+                    )
+                },
+            )
         }
     }
 }
