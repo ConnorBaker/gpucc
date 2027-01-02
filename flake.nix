@@ -138,6 +138,10 @@
           inherit gpucc-ng-stdenv;
         };
 
+        gpucc-ng-gpu-test-pkg = final.callPackage ./nix/ng-gpu-test-pkg.nix {
+          inherit gpucc-proto gpucc-ng-stdenv;
+        };
+
         gpucc-graduation-real = final.callPackage ./nix/graduation-real.nix {
           inherit gpucc-proto;
         };
@@ -166,6 +170,7 @@
             gpuccNgStdenv
             gpucc-ng-stdenv
             gpucc-graduation-suite
+            gpucc-ng-gpu-test-pkg
             ;
           gpucc-cc-unwrapped = pkgs.gpucc-cc.passthru.unwrapped;
           gpucc-ng-cc-unwrapped = pkgs.gpucc-ng-cc.passthru.unwrapped;

@@ -37,9 +37,10 @@ No PR, worktree, or commit may merge to `wip/next-gen-algebraic-nix` if it viola
 6. **Four Mandatory Merge Gates + Living Ledger Update on Every Merge**:
    - **Gate A**: Live hardware Vulkan 1.4 (`ZeroCopyUma` + forced `StagedDeviceLocal`) + `spirv-val --target-env vulkan1.4` + Khronos `VK_LAYER_KHRONOS_validation` + differential `gcc`/`g++`/GNU `as`/`ld` + `ptxas`/`nvlink`/`cuobjdump` + `qemu-x86_64` under `RUSTFLAGS="-D warnings"`.
    - **Gate B**: `GPUCC_PURE_SANDBOX=1` deterministic CPU fallback parity.
-   - **Gate C**: `nix build --no-update-lock-file -L .#gpucc-proto`.
+   - **Gate C**: `nix build --no-update-lock-file -L .#gpucc-proto` (hermetic GPU-less fallback + `lavapipe`).
    - **Gate D**: `nix build --no-update-lock-file -L .#gpucc-graduation-suite` + upstream `gcc.c-torture` / `mold/tests/elf` / Nixpkgs graduation regressions.
-   - Update this ledger (`docs/work_ledger.md`) and `docs/roadmap_and_status.md` when architectural metrics or graduation milestones change.
+   - **Gate E (Nix Sandbox WITH Live Hardware GPU Passthrough)**: `nix build --no-update-lock-file -L --option extra-sandbox-paths "/dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /sys/module/nvidia /usr/share/glvnd /usr/lib/aarch64-linux-gnu" .#gpucc-ng-gpu-test-pkg` — proving live hardware Vulkan 1.4 SPIR-V 1.6 execution and resident-daemon `gpuccNgStdenv` compilation **inside** the Nix sandbox (`requiredSystemFeatures = [ "cuda" ]`).
+   - Update this ledger (`docs/work_ledger.md`), `AGENTS.md`, and `docs/roadmap_and_status.md` when architectural metrics or graduation milestones change.
 
 ---
 

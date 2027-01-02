@@ -57,6 +57,7 @@ All outputs exist for both systems (`nix flake show`).
 | `gpucc-ng-cc`, `gpucc-ng-cc-unwrapped` | next-gen | 100% native Clang-free `cc`/`gcc`/`c++`/`g++`/`nvcc` compiler & linker wrapper around `gpucc-ng`. |
 | `gpuccNgStdenv`, `gpucc-ng-stdenv` | next-gen | Native `stdenv` powered by `gpucc-ng-cc`. |
 | `gpucc-graduation-suite` | next-gen | Pure-sandbox C11 / `.S` / CMake / C++17 / CUDA fatbin derivation suite built with `gpuccNgStdenv`. |
+| `gpucc-ng-gpu-test-pkg` | next-gen | **Live hardware GPU inside Nix sandbox**: verifies hardware Vulkan 1.4 GPU enumeration (`gpucc-vk probe`), `spirv-val` + BDA monoid scans (`gpucc-vk bench-scan`), and `gpuccNgStdenv` C11 + C++17 resident-daemon compilation on the real GPU via `extra-sandbox-paths`. |
 | `graduation-real-{zlib,lz4,bzip2}`, `graduation-real-census-{zlib,lz4}` | next-gen | Direct builds and shadow censuses of unmodified Nixpkgs C packages under `gpuccNgStdenv`. |
 
 ### `checks`
@@ -210,17 +211,24 @@ Add the NVIDIA device nodes and host driver library paths to `/etc/nix/nix.conf`
 extra-system-features = cuda
 
 # On NixOS:
-extra-sandbox-paths = /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /run/opengl-driver
+extra-sandbox-paths = /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /sys/module/nvidia /run/opengl-driver
 
-# On Ubuntu / Debian / DGX OS (aarch64-linux example; substitute x86_64-linux-gnu on x86_64):
-extra-sandbox-paths = /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /usr/lib/aarch64-linux-gnu
+# On Ubuntu / Debian / DGX OS (aarch64-linux example; substitute x86_64-linux-gnu on x86_64;
+# /sys/module/nvidia and /usr/share/glvnd are required by NVIDIA's headless EGL-backed Vulkan 1.4 ICD):
+extra-sandbox-paths = /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /sys/module/nvidia /usr/share/glvnd /usr/lib/aarch64-linux-gnu
 ```
 
-If your user is in `trusted-users` / `extra-trusted-users` (and `extra-system-features = cuda` is set), you can also pass `extra-sandbox-paths` per invocation without editing `nix.conf` and verify in-sandbox GPU compilation end-to-end with `#gpucc-gpu-test-pkg`:
+If your user is in `trusted-users` / `extra-trusted-users` (and `extra-system-features = cuda` is set), you can also pass `extra-sandbox-paths` per invocation without editing `nix.conf` and verify in-sandbox GPU compilation end-to-end with **both** next-gen Vulkan 1.4 `#gpucc-ng-gpu-test-pkg` and v1 CUDA `#gpucc-gpu-test-pkg`:
 
 ```bash
-nix build --option extra-sandbox-paths \
-  "/dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /usr/lib/aarch64-linux-gnu" \
+# Next-gen Vulkan 1.4 SPIR-V 1.6 + gpuccNgStdenv resident daemon on live GPU inside Nix sandbox:
+nix build --no-update-lock-file -L --option extra-sandbox-paths \
+  "/dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /sys/module/nvidia /usr/share/glvnd /usr/lib/aarch64-linux-gnu" \
+  .#gpucc-ng-gpu-test-pkg
+
+# Upstream CUDA v1 on live GPU inside Nix sandbox:
+nix build --no-update-lock-file -L --option extra-sandbox-paths \
+  "/dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia-caps /sys/module/nvidia /usr/lib/aarch64-linux-gnu" \
   .#gpucc-gpu-test-pkg
 ```
 
