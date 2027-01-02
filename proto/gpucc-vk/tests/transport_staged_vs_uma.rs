@@ -9,6 +9,7 @@ use gpucc_vk::{
     WaveBackend, cpu_parse_frontend_wave, vk,
 };
 use std::process::Command;
+use vk::MemoryPropertyFlags as F;
 
 #[test]
 fn environment_aliases_and_invalid_policy() {
@@ -53,50 +54,107 @@ fn environment_aliases_and_invalid_policy() {
     }
 }
 
+fn memory_layout(types: &[(u32, F)]) -> vk::PhysicalDeviceMemoryProperties {
+    let mut props = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: types.len() as u32,
+        ..Default::default()
+    };
+    for (ty, &(heap, flags)) in props.memory_types.iter_mut().zip(types) {
+        ty.heap_index = heap;
+        ty.property_flags = flags;
+        props.memory_heap_count = props.memory_heap_count.max(heap + 1);
+        if flags.contains(F::DEVICE_LOCAL) {
+            props.memory_heaps[heap as usize].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        }
+    }
+    props
+}
+
 #[test]
-fn bar_is_not_a_readback_tier_and_ram_is_not_a_scratch_tier() {
-    use vk::MemoryPropertyFlags as F;
+fn uncached_rebar_is_not_a_host_tier_and_ram_is_not_a_scratch_tier() {
     let dl = F::DEVICE_LOCAL;
     let host = F::HOST_VISIBLE | F::HOST_COHERENT;
     let ram = host | F::HOST_CACHED;
-    let mut props = vk::PhysicalDeviceMemoryProperties {
-        memory_type_count: 6,
-        memory_heap_count: 2,
-        ..Default::default()
-    };
-    props.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
-    for (ty, flags) in
-        props
-            .memory_types
-            .iter_mut()
-            .zip([dl | host, dl, ram, dl | ram, host, dl | F::PROTECTED])
-    {
-        ty.property_flags = flags;
-        ty.heap_index = u32::from(!flags.contains(dl));
-    }
-    let staged = |role: gpucc_vk::BufferMemoryRole, bits| {
-        role.ranked_memory_candidates(&props, bits, StagedDeviceLocal)
-    };
+    let props = memory_layout(&[
+        (0, dl | host),
+        (0, dl),
+        (1, ram),
+        (1, host),
+        (0, dl | F::PROTECTED),
+        (0, dl | F::LAZILY_ALLOCATED),
+        (0, dl | ram | F::DEVICE_COHERENT_AMD),
+    ]);
     for role in [HostUpload, HostReadback] {
-        assert_eq!(staged(role, !0), [2]);
-        assert_eq!(staged(role, 0b10101), [2]);
-        assert!(staged(role, 0b10001).is_empty());
-        // Excluding RAM via type_bits must not turn a multi-heap device into UMA.
-        assert!(staged(role, 0b01000).is_empty());
-        assert_eq!(role.ranked_memory_candidates(&props, !0, ZeroCopyUma), [3]);
-    }
-    assert_eq!(staged(DeviceScratch, !0), [1, 0, 3]);
-    assert!(staged(DeviceScratch, 0b10100).is_empty());
-    props.memory_type_count = 1;
-    props.memory_heap_count = 1;
-    props.memory_types[0].property_flags = ram | dl;
-    for role in [HostUpload, HostReadback, DeviceScratch] {
         assert_eq!(
-            role.ranked_memory_candidates(&props, 1, StagedDeviceLocal),
-            [0]
+            role.ranked_memory_candidates(&props, !0, StagedDeviceLocal),
+            [2]
         );
         assert!(
-            role.ranked_memory_candidates(&props, 0, StagedDeviceLocal)
+            role.ranked_memory_candidates(&props, !4, StagedDeviceLocal)
+                .is_empty()
+        );
+        assert!(
+            role.ranked_memory_candidates(&props, !0, ZeroCopyUma)
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        DeviceScratch.ranked_memory_candidates(&props, !0, StagedDeviceLocal),
+        [1, 0]
+    );
+    assert!(
+        DeviceScratch
+            .ranked_memory_candidates(&props, 0b1100, StagedDeviceLocal)
+            .is_empty()
+    );
+}
+
+#[test]
+fn cached_bar_is_never_a_staging_retry_after_system_ram() {
+    let ram = F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED;
+    let props = memory_layout(&[(0, F::DEVICE_LOCAL), (0, ram | F::DEVICE_LOCAL), (1, ram)]);
+    for role in [HostUpload, HostReadback] {
+        assert_eq!(
+            role.ranked_memory_candidates(&props, !0, StagedDeviceLocal),
+            [2]
+        );
+        // Excluding system RAM via memoryTypeBits doesn't change the topology.
+        assert!(
+            role.ranked_memory_candidates(&props, 0b010, StagedDeviceLocal)
+                .is_empty()
+        );
+        assert_eq!(role.ranked_memory_candidates(&props, !0, ZeroCopyUma), [1]);
+    }
+}
+
+#[test]
+fn forced_staging_on_uma_with_or_without_a_separate_carveout() {
+    let dl = F::DEVICE_LOCAL;
+    let unified = dl | F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED;
+    for props in [
+        memory_layout(&[(0, unified)]),
+        memory_layout(&[(0, unified), (1, dl)]),
+    ] {
+        for role in [HostUpload, HostReadback] {
+            assert_eq!(
+                role.ranked_memory_candidates(&props, !0, StagedDeviceLocal),
+                [0]
+            );
+            assert_eq!(role.ranked_memory_candidates(&props, !0, ZeroCopyUma), [0]);
+            assert!(
+                role.ranked_memory_candidates(&props, 0, StagedDeviceLocal)
+                    .is_empty()
+            );
+        }
+        let scratch = DeviceScratch.ranked_memory_candidates(&props, !0, StagedDeviceLocal);
+        if props.memory_heap_count == 1 {
+            assert_eq!(scratch, [0]);
+        } else {
+            assert_eq!(scratch, [1, 0]);
+        }
+        assert!(
+            DeviceScratch
+                .ranked_memory_candidates(&props, 0, StagedDeviceLocal)
                 .is_empty()
         );
     }
@@ -130,6 +188,13 @@ fn transfers(
 }
 
 fn scans(e: &VulkanComputeEngine) {
+    // This fits usize, but not a device buffer or any available heap. Do
+    // not rely on an invalid vkCreateBuffer/vkAllocateMemory returning OOM.
+    let oversized = (isize::MAX as usize) & !255;
+    assert!(
+        e.alloc_bda_buffer_with_role(oversized, DeviceScratch)
+            .is_err()
+    );
     let scratch = e.alloc_bda_buffer_with_role(17, DeviceScratch).unwrap();
     assert!(!scratch.is_mapped());
     assert!(scratch.read_vec::<u32>(1).is_err());
@@ -171,14 +236,16 @@ fn scans(e: &VulkanComputeEngine) {
     let done = e.transport_stats();
     assert_eq!(warm.device_arena_allocations, done.device_arena_allocations);
     assert!(e.scan_inclusive_zero_copy(&dst, &mut src).is_err());
+    let empty = e.alloc_unified_buffer::<Dyck>(0).unwrap();
+    e.scan_inclusive_zero_copy(&empty, &mut dst).unwrap();
     e.scan_inclusive_in_place_zero_copy(&mut src, 0).unwrap();
+    assert_eq!(dst[n], Dyck::CLOSE);
+    assert_eq!(&src[n - 2..], &data[n - 2..]);
     assert_eq!(e.transport_stats(), done);
 }
 
-fn fused(e: &VulkanComputeEngine) {
-    let text = b"int f(){return x[2];}";
+fn fused(e: &VulkanComputeEngine, text: &[u8]) {
     let n = text.len();
-    assert_ne!(n % 4, 0);
     let padded = n.next_multiple_of(4);
     let mut raw = e.alloc_unified_buffer::<u8>(n).unwrap();
     let mut meta = e.alloc_unified_buffer::<u32>(5).unwrap();
@@ -208,8 +275,11 @@ fn fused(e: &VulkanComputeEngine) {
             options,
         )
         .unwrap();
-        let mut up = vec![padded, 12, 4, 48];
-        let mut down = vec![padded, 48];
+        let mut up = vec![padded, 12, 48];
+        if n != padded {
+            up.push(4); // RMW of the final state word
+        }
+        let mut down = vec![n, 48];
         if with_hash {
             up.push(16);
             down.push(16 * (n + 1));
@@ -222,7 +292,11 @@ fn fused(e: &VulkanComputeEngine) {
         } else {
             assert!(hashes.iter().all(|&x| x == sentinel));
         }
-        transfers(e, before, &up, &down);
+        if n == 0 {
+            assert_eq!(e.transport_stats(), before);
+        } else {
+            transfers(e, before, &up, &down);
+        }
         assert_eq!(hashes[n + 1], sentinel);
         assert_eq!(&states[..n], expected);
         assert_eq!(&states[n..], &[0xba; 7]);
@@ -241,9 +315,7 @@ fn fused(e: &VulkanComputeEngine) {
     }
 }
 
-fn parse(e: &VulkanComputeEngine) {
-    let long = b"foo<A<B>>(x + y * z); ".repeat(40);
-    let tus: &[&[u8]] = &[b"a\\\nb;", b"", &long, b"f<<<x,y>>>(z);"];
+fn parse(e: &VulkanComputeEngine, tus: &[&[u8]]) {
     let expected = cpu_parse_frontend_wave(tus).unwrap();
     let raw: Vec<_> = tus
         .iter()
@@ -256,7 +328,7 @@ fn parse(e: &VulkanComputeEngine) {
     let n = expected.report.source_bytes;
     let counts = 32 * (tus.len() + 1);
     let down = [counts, 16 * n, 4 * n, 4 * n, 4 * n, 16 * n];
-    for separate in [false, true] {
+    for separate in [true, false] {
         let before = e.transport_stats();
         let mut up = vec![counts];
         let actual = if separate {
@@ -271,15 +343,25 @@ fn parse(e: &VulkanComputeEngine) {
             up.push(tus.iter().map(|tu| tu.len().next_multiple_of(16)).sum());
             e.gpu_parse_frontend_wave(tus).unwrap()
         };
-        transfers(e, before, &up, &down);
         assert_eq!(actual.report.backend, WaveBackend::Vulkan);
-        assert_eq!(actual.report.queue_submits, 1);
-        assert!(actual.report.gpu_dispatches > 14);
+        assert_eq!(actual.tu_count(), tus.len());
+        assert_eq!(actual.report.token_count, expected.report.token_count);
+        if n == 0 {
+            assert_eq!(actual.report.queue_submits, 0);
+            assert_eq!(actual.report.gpu_dispatches, 0);
+            assert_eq!(e.transport_stats(), before);
+        } else {
+            transfers(e, before, &up, &down);
+            assert_eq!(actual.report.queue_submits, 1);
+            assert!(actual.report.gpu_dispatches > 14);
+        }
         assert!(actual.tokens.unified().unwrap().is_host_cached());
         for i in 0..tus.len() {
+            assert_eq!(actual.tu_range(i), expected.tu_range(i));
             assert_eq!(actual.tu(i), expected.tu(i));
+            assert_eq!(raw[i].as_slice(), tus[i]);
         }
-        if separate {
+        if !separate {
             assert_eq!(
                 before.device_arena_allocations,
                 e.transport_stats().device_arena_allocations
@@ -384,8 +466,30 @@ fn one_submit_edge_copies_only_under_sync_validation() {
             let e = VulkanComputeEngine::new_with_transport(&inst, &probe, policy).unwrap();
             assert_eq!(e.transport(), transport);
             scans(&e);
-            fused(&e);
-            parse(&e);
+            let text = b"int f(){return x[2];}";
+            for n in [text.len(), 4, 3, 2, 1, 0] {
+                fused(&e, &text[..n]);
+            }
+            // Seed the input arena's first words with nonzero bytes, then
+            // reuse it for 1-, 15- and 17-byte mapped sources with empty gaps.
+            let long = b"foo<A<B>>(x + y * z); ".repeat(40);
+            parse(&e, &[&long, b"", b"a\\\nb;", b"f<<<x,y>>>(z);"]);
+            let warm = e.transport_stats().device_arena_allocations;
+            parse(
+                &e,
+                &[
+                    b"",
+                    b"x",
+                    b"",
+                    b"int y = m[n+1];",
+                    b"f(g(a + 1), b+c);",
+                    b"",
+                ],
+            );
+            parse(&e, &[]);
+            parse(&e, &[b"", b""]);
+            parse(&e, &[b"", b"int x;", b""]);
+            assert_eq!(e.transport_stats().device_arena_allocations, warm);
             println!(
                 "transport tested: {} Vulkan {} {:?} {:?}",
                 probe.device_name,

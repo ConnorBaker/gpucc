@@ -91,9 +91,7 @@ impl BufferMemoryRole {
             .enumerate()
         {
             let flags = ty.property_flags;
-            if type_bits & (1 << idx) == 0
-                || flags.intersects(F::PROTECTED | F::LAZILY_ALLOCATED | F::DEVICE_COHERENT_AMD)
-            {
+            if !crate::device::usable_buffer_memory(flags) {
                 continue;
             }
             let local = flags.contains(F::DEVICE_LOCAL);
@@ -108,17 +106,26 @@ impl BufferMemoryRole {
                 match transport {
                     MemoryTransport::ZeroCopyUma if local => preferred.push(idx as u32),
                     MemoryTransport::StagedDeviceLocal if !local => preferred.push(idx as u32),
-                    // A forced-staging run on a single heap still uses distinct
-                    // allocations. Never spill host staging into a separate VRAM heap.
-                    MemoryTransport::StagedDeviceLocal if props.memory_heap_count == 1 => {
-                        fallback.push(idx as u32);
-                    }
-                    _ => {}
+                    MemoryTransport::StagedDeviceLocal => fallback.push(idx as u32),
+                    MemoryTransport::ZeroCopyUma => {}
                 }
             }
         }
-        preferred.extend(fallback);
-        preferred
+        // Scratch may retry any unmapped local type. For staging, use local
+        // cached memory only when there is no cached system RAM type (UMA,
+        // including APUs with a separate carveout). Choose the tier *before*
+        // filtering memoryTypeBits, so neither that mask nor allocation failure
+        // can cause staging to spill into a discrete device's cached BAR.
+        if self == Self::DeviceScratch {
+            preferred.append(&mut fallback);
+        }
+        let mut candidates = if preferred.is_empty() {
+            fallback
+        } else {
+            preferred
+        };
+        candidates.retain(|&idx| type_bits & (1 << idx) != 0);
+        candidates
     }
 }
 
@@ -143,29 +150,39 @@ pub(super) struct DispatchBuffer {
     host: vk::Buffer,
     device: vk::Buffer,
     offset: vk::DeviceSize,
-    bytes: usize,
     upload: Range<usize>,
+    readback_bytes: usize,
 }
 
 impl DispatchBuffer {
-    pub(super) fn output(buf: &BdaBuffer, bytes: usize) -> Self {
-        assert!(bytes <= buf.alloc_bytes);
+    pub(super) fn new(buf: &BdaBuffer, upload: Range<usize>, readback_bytes: usize) -> Self {
+        // Whole-word loads may use the allocation's padding. Readback must
+        // never expose device padding through a caller's mapped buffer.
+        assert!(upload.start <= upload.end && upload.end <= buf.alloc_bytes);
+        assert!(readback_bytes <= buf.byte_len);
         Self {
             addr: buf.dev_addr,
             host: buf.buffer,
-            bytes,
+            upload,
+            readback_bytes,
             ..Self::default()
         }
     }
 
-    pub(super) fn initialized(mut self, range: Range<usize>) -> Self {
-        assert!(range.end <= self.bytes);
-        self.upload = range;
-        self
+    pub(super) fn input(buf: &BdaBuffer, bytes: usize) -> Self {
+        Self::new(buf, 0..bytes, 0)
     }
 
-    pub(super) fn input(buf: &BdaBuffer, bytes: usize) -> Self {
-        Self::output(buf, bytes).initialized(0..bytes)
+    pub(super) fn output(buf: &BdaBuffer, bytes: usize) -> Self {
+        Self::new(buf, 0..0, bytes)
+    }
+
+    pub(super) fn in_out(buf: &BdaBuffer, bytes: usize) -> Self {
+        Self::new(buf, 0..bytes, bytes)
+    }
+
+    fn arena_bytes(&self) -> usize {
+        self.upload.end.max(self.readback_bytes)
     }
 }
 
@@ -194,7 +211,7 @@ impl VulkanComputeEngine {
         for col in columns.iter_mut() {
             col.offset = bytes as u64;
             bytes = bytes
-                .checked_add(col.bytes)
+                .checked_add(col.arena_bytes())
                 .and_then(|n| n.checked_next_multiple_of(16))
                 .ok_or("device column arena size overflow")?;
         }
@@ -205,7 +222,7 @@ impl VulkanComputeEngine {
                 bytes,
                 BufferMemoryRole::DeviceScratch,
             )?;
-            for col in columns.iter_mut().filter(|col| col.bytes != 0) {
+            for col in columns.iter_mut().filter(|col| col.arena_bytes() != 0) {
                 col.device = slab.buffer;
                 col.addr = slab.dev_addr + col.offset;
             }
@@ -281,7 +298,7 @@ impl VulkanComputeEngine {
                     S::HOST,
                     A::HOST_WRITE,
                     S::TRANSFER,
-                    A::TRANSFER_READ,
+                    A::TRANSFER_READ | A::TRANSFER_WRITE,
                 );
                 for col in inputs
                     .iter()
@@ -323,10 +340,17 @@ impl VulkanComputeEngine {
                     S::TRANSFER,
                     A::TRANSFER_READ | A::TRANSFER_WRITE,
                 );
-                for col in outputs.iter().filter(|c| c.bytes != 0) {
-                    self.emit_copy_buffer2(cb, col.device, col.offset, col.host, 0, col.bytes);
+                for col in outputs.iter().filter(|c| c.readback_bytes != 0) {
+                    self.emit_copy_buffer2(
+                        cb,
+                        col.device,
+                        col.offset,
+                        col.host,
+                        0,
+                        col.readback_bytes,
+                    );
                     stats.readback_copies += 1;
-                    stats.readback_bytes += col.bytes as u64;
+                    stats.readback_bytes += col.readback_bytes as u64;
                 }
                 self.emit_memory_barrier2(cb, S::TRANSFER, A::TRANSFER_WRITE, S::HOST, host);
             } else {

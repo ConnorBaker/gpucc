@@ -310,6 +310,8 @@ impl VulkanComputeEngine {
                 offset: 0,
                 n: tu.len() as u32,
             });
+            // Shader::raw clamps the byte index before its only u32 load;
+            // 16-byte arena alignment does not require uploading the gap.
             inputs.push(DispatchBuffer::input(
                 &tu.inner,
                 tu.len().next_multiple_of(4),
@@ -440,7 +442,7 @@ impl VulkanComputeEngine {
             // count read, then commit only the validated prefix after the fence.
             let count_bytes = counts.inner.byte_len;
             let mut outputs = [
-                DispatchBuffer::output(&counts.inner, count_bytes).initialized(0..count_bytes),
+                DispatchBuffer::in_out(&counts.inner, count_bytes),
                 DispatchBuffer::output(&tokens.inner, tokens.inner.byte_len),
                 DispatchBuffer::output(&depth.inner, depth.inner.byte_len),
                 DispatchBuffer::output(&matches.inner, matches.inner.byte_len),
@@ -464,6 +466,8 @@ impl VulkanComputeEngine {
                             pc: Push::default(),
                             dispatches: 0,
                         };
+                        // Only count records are dense across nonempty TUs.
+                        // s.input still indexes the original (possibly shared) buffer.
                         for (j, s) in sources.iter().filter(|s| s.n != 0).enumerate() {
                             let mut pc = Push {
                                 n: s.n,

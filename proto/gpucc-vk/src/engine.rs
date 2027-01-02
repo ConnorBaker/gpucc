@@ -36,6 +36,7 @@ use ash::vk::{self, Handle};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -193,6 +194,9 @@ pub(crate) struct DeviceCore {
     pub(crate) device: ash::Device,
     transport: MemoryTransport,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
+    max_buffer_size: u64,
+    max_allocation_size: u64,
+    available_allocations: AtomicU32,
     // Declared last so `VkDevice` is destroyed in `DeviceCore::drop` BEFORE `VulkanInstance` drops!
     pub(crate) _instance: Arc<VulkanInstance>,
 }
@@ -327,6 +331,9 @@ impl Drop for BdaBuffer {
             }
             if !self.memory.is_null() {
                 self.core.device.free_memory(self.memory, None);
+                self.core
+                    .available_allocations
+                    .fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -550,6 +557,14 @@ impl VulkanComputeEngine {
         }
 
         let core = unsafe {
+            let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
+            let mut props = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut maintenance3)
+                .push_next(&mut maintenance4);
+            inst.instance
+                .get_physical_device_properties2(probe.handle, &mut props);
+            let max_allocations = props.properties.limits.max_memory_allocation_count;
             let mem_props = inst
                 .instance
                 .get_physical_device_memory_properties(probe.handle);
@@ -608,6 +623,9 @@ impl VulkanComputeEngine {
                 device,
                 mem_props,
                 transport,
+                max_buffer_size: maintenance4.max_buffer_size,
+                max_allocation_size: maintenance3.max_memory_allocation_size,
+                available_allocations: AtomicU32::new(max_allocations),
                 _instance: Arc::clone(inst),
             })
         };
@@ -887,6 +905,37 @@ impl VulkanComputeEngine {
             .checked_next_multiple_of(256)
             .filter(|&size| size <= isize::MAX as usize)
             .ok_or("BDA allocation size overflow")?;
+        // A combined device arena can exceed maxBufferSize even if each
+        // individual column fits. Reject it before vkCreateBuffer (06409).
+        if alloc_bytes as u64 > core.max_buffer_size.min(core.max_allocation_size) {
+            return Err(format!(
+                "BDA buffer ({alloc_bytes} B) exceeds device limits"
+            ));
+        }
+        // Every BDA owns one VkDeviceMemory. Reserve before allocating so
+        // concurrent waves cannot cross maxMemoryAllocationCount (04101).
+        core.available_allocations
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| "Vulkan maxMemoryAllocationCount exhausted")?;
+        // SAFETY: same private initialization contract. On success the
+        // allocation slot transfers to BdaBuffer::drop.
+        let result =
+            unsafe { Self::allocate_bda_reserved(core, byte_len, alloc_bytes, role, clear) };
+        if result.is_err() {
+            core.available_allocations.fetch_add(1, Ordering::Release);
+        }
+        result
+    }
+
+    /// # Safety
+    /// As for `allocate_bda`, with a reserved memory slot and checked size.
+    unsafe fn allocate_bda_reserved(
+        core: &Arc<DeviceCore>,
+        byte_len: usize,
+        alloc_bytes: usize,
+        role: BufferMemoryRole,
+        clear: bool,
+    ) -> Result<BdaBuffer, String> {
         unsafe {
             let buf_info = vk::BufferCreateInfo::default()
                 .size(alloc_bytes as u64)
@@ -903,16 +952,24 @@ impl VulkanComputeEngine {
                 .map_err(|e| format!("vkCreateBuffer({alloc_bytes}) failed: {e}"))?;
 
             let mem_req = core.device.get_buffer_memory_requirements(buffer);
-            let candidates = role.ranked_memory_candidates(
+            let mut candidates = role.ranked_memory_candidates(
                 &core.mem_props,
                 mem_req.memory_type_bits,
                 core.transport,
             );
+            // VkMemoryRequirements can include padding. A smaller BAR or
+            // carveout is not a legal allocation attempt (01713), even if
+            // its property flags and memoryTypeBits are otherwise suitable.
+            candidates.retain(|&idx| {
+                let heap = core.mem_props.memory_types[idx as usize].heap_index;
+                mem_req.size <= core.max_allocation_size
+                    && mem_req.size <= core.mem_props.memory_heaps[heap as usize].size
+            });
             if candidates.is_empty() {
                 core.device.destroy_buffer(buffer, None);
                 return Err(format!(
-                    "No compatible memory type for role {role:?} (mask=0x{:08x})",
-                    mem_req.memory_type_bits
+                    "No compatible memory type for role {role:?} ({} B, mask=0x{:08x})",
+                    mem_req.size, mem_req.memory_type_bits
                 ));
             }
 
@@ -922,7 +979,7 @@ impl VulkanComputeEngine {
                 let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
                     .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
                 let alloc_info = vk::MemoryAllocateInfo::default()
-                    .allocation_size(mem_req.size.max(alloc_bytes as u64))
+                    .allocation_size(mem_req.size)
                     .memory_type_index(mem_type_idx)
                     .push_next(&mut alloc_flags);
                 match core.device.allocate_memory(&alloc_info, None) {
@@ -1016,18 +1073,17 @@ impl VulkanComputeEngine {
         role: BufferMemoryRole,
     ) -> Result<&'a mut BdaBuffer, String> {
         let slot = &mut arena.buffer;
-        if slot.as_ref().is_none_or(|b| b.alloc_bytes < required_bytes) {
-            let target = required_bytes
-                .max(MIN_ARENA_SLAB_BYTES)
-                .checked_next_power_of_two()
-                .unwrap_or(required_bytes.max(MIN_ARENA_SLAB_BYTES));
+        if slot.as_ref().is_none_or(|b| b.byte_len < required_bytes) {
+            let needed = required_bytes.max(MIN_ARENA_SLAB_BYTES);
+            let target = needed.checked_next_power_of_two().unwrap_or(needed);
             *slot = None;
-            *slot = Some(Self::alloc_bda_buffer_on_core(
-                core,
-                target,
-                MIN_ARENA_SLAB_BYTES,
-                role,
-            )?);
+            let allocate =
+                |size| Self::alloc_bda_buffer_on_core(core, size, MIN_ARENA_SLAB_BYTES, role);
+            // Do not reject a wave just because geometric growth won't fit.
+            *slot = Some(match allocate(target) {
+                Err(_) if target > needed => allocate(needed)?,
+                result => result?,
+            });
             arena.allocations += 1;
         }
         Ok(slot.as_mut().unwrap())
@@ -1387,7 +1443,7 @@ impl VulkanComputeEngine {
             M::KIND,
             std::mem::size_of::<M>(),
             None,
-            DispatchBuffer::output(&buf.inner, bytes).initialized(0..bytes),
+            DispatchBuffer::in_out(&buf.inner, bytes),
             n,
             exclusive,
             1,
@@ -1848,8 +1904,9 @@ impl VulkanComputeEngine {
         let lex_spine_addr = scratch_addr + lex_spine_off;
         let hash_spine_addr = scratch_addr + hash_spine_off;
         let dyck_spine_addr = scratch_addr + dyck_spine_off;
-        // Raw loads and state stores are packed u32 words. The final
-        // partial state word is read-modify-written to preserve caller bytes.
+        // The shader reads and updates a full final u32 even for a partial
+        // state word. Reserve and seed that word, but DMA only the live bytes
+        // back: VkBufferCopy2 sizes need not be multiples of four.
         let padded = n_flat_usize.next_multiple_of(4);
         let sum_bytes = sum_words_needed * size_of::<u32>();
         let mut inputs = [
@@ -1857,12 +1914,10 @@ impl VulkanComputeEngine {
             DispatchBuffer::input(&meta_buf.inner, full_meta * size_of::<u32>()),
         ];
         let mut outputs = [
-            DispatchBuffer::output(&states_out.inner, padded)
-                .initialized((n_flat_usize & !3)..padded),
-            DispatchBuffer::output(&summaries_out.inner, sum_bytes).initialized(0..sum_bytes),
+            DispatchBuffer::new(&states_out.inner, (n_flat_usize & !3)..padded, n_flat_usize),
+            DispatchBuffer::in_out(&summaries_out.inner, sum_bytes),
             hash_out.as_ref().map_or_else(DispatchBuffer::default, |h| {
-                DispatchBuffer::output(&h.inner, hash_len as usize * hash_size)
-                    .initialized(0..hash_size)
+                DispatchBuffer::new(&h.inner, 0..hash_size, hash_len as usize * hash_size)
             }),
         ];
         unsafe {
