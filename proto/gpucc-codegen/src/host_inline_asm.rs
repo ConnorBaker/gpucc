@@ -6,7 +6,7 @@
 //! [`crate::elf_obj::Elf64ObjectBuilder`] fuses host IR and assembly into ONE unified ELF64
 //! `ET_REL` `.o` in a single serialization pass.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 use gpucc_as::inline::{InlineOperand, expand_inline_template};
 use gpucc_as::{Arch as AsArch, Module as AssembledModule, assemble_module};
@@ -72,49 +72,53 @@ fn itanium_symbol_matches_unqualified(sym: &str, unqual: &str) -> bool {
 
 /// Apply GNU `__asm__("target_sym")` declaration/definition symbol renames across all functions,
 /// call targets, externs, globals, relocations, and `.init_array`/`.fini_array` entries.
-pub fn apply_asm_symbol_renames(
+pub fn apply_asm_symbol_renames<'a>(
     host_mir: &mut MirModule,
-    exact_renames: &HashMap<String, String>,
-    cxx_unqual_renames: &[(String, String)],
+    exact_renames: impl IntoIterator<Item = (&'a String, &'a String)>,
+    cxx_unqual_renames: &'a [(String, String)],
 ) -> Result<(), String> {
-    if exact_renames.is_empty() && cxx_unqual_renames.is_empty() {
-        return Ok(());
-    }
-    let mut eff: FxHashMap<String, String> = exact_renames
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+    // Accept the frontend's map independently of its hasher. Only matched C++ keys
+    // need owning: their source names in host_mir are about to be overwritten.
+    let mut eff: FxHashMap<Cow<'_, str>, &str> = exact_renames
+        .into_iter()
+        .map(|(k, v)| (Cow::Borrowed(k.as_str()), v.as_str()))
         .collect();
 
     if !cxx_unqual_renames.is_empty() {
-        let mut all_syms: Vec<String> = Vec::new();
-        let mut seen: FxHashSet<String> = FxHashSet::default();
-        let mut rec = |s: &str| {
-            if seen.insert(s.to_string()) {
-                all_syms.push(s.to_string());
+        let mut all_syms: Vec<&str> = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut rec = |s| {
+            if seen.insert(s) {
+                all_syms.push(s);
             }
         };
         for f in &host_mir.funcs {
-            rec(&f.name);
-            f.call_symbols.iter().for_each(|cs| rec(cs));
+            rec(f.name.as_str());
+            for s in &f.call_symbols {
+                rec(s.as_str());
+            }
         }
-        host_mir.externs.iter().for_each(|e| rec(&e.name));
+        for e in &host_mir.externs {
+            rec(e.name.as_str());
+        }
         for g in &host_mir.globals {
-            rec(&g.name);
-            g.relocs.iter().for_each(|r| rec(&r.symbol));
+            rec(g.name.as_str());
+            for r in &g.relocs {
+                rec(r.symbol.as_str());
+            }
         }
         for (unqual, target_sym) in cxx_unqual_renames {
-            let matches: Vec<&String> = all_syms
+            let mut matches = all_syms
                 .iter()
-                .filter(|s| itanium_symbol_matches_unqualified(s, unqual))
-                .collect();
-            if matches.len() > 1 {
+                .copied()
+                .filter(|s| itanium_symbol_matches_unqualified(s, unqual));
+            let Some(name) = matches.next() else { continue };
+            if matches.next().is_some() {
                 return Err(format!(
                     "ambiguous `__asm__(\"{target_sym}\")` label on overloaded C++ declaration `{unqual}`"
                 ));
             }
-            if let Some(m) = matches.first() {
-                eff.insert((*m).clone(), target_sym.clone());
-            }
+            eff.insert(Cow::Owned(name.to_owned()), target_sym);
         }
     }
     if eff.is_empty() {
@@ -122,8 +126,8 @@ pub fn apply_asm_symbol_renames(
     }
 
     let rename = |s: &mut String| {
-        if let Some(n) = eff.get(s) {
-            *s = n.clone();
+        if let Some(&n) = eff.get(s.as_str()) {
+            n.clone_into(s);
         }
     };
     for f in &mut host_mir.funcs {

@@ -22,10 +22,11 @@ use gpucc_ir::mir::simd::{
     unpack_simd_lane_idx, unpack_simd_ternary, unpack_simd_unary,
 };
 use gpucc_ir::mir::{
-    BitIntrinsicKind, HOST_INLINE_ASM_STUB_PREFIX, MirCond, MirFunc, MirInst, MirModule, MirOp,
+    BitIntrinsicKind, MirCond, MirFunc, MirInst, MirModule, MirOp,
     MirType, NO_VREG, SmallStructRetDesc, SymLinkage, TlsModel,
 };
 use object::elf::{EM_X86_64, R_X86_64_GOTPCREL, R_X86_64_PC32, R_X86_64_PLT32};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -100,54 +101,10 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
         &mut scratch,
     )?;
 
-    let mut obj = Elf64ObjectBuilder::new(EM_X86_64);
-    obj.data_sections = module.data_sections;
+    let (mut obj, local_syms) = Elf64ObjectBuilder::for_mir(
+        EM_X86_64, module, asm_module, emit_freestanding_start,
+    );
     let tls_models = tls_models(module, pic);
-    for ext in &module.externs {
-        if !ext.name.starts_with("__gpucc_") {
-            obj.externs.push(ext.name.clone());
-        }
-    }
-    for g in &module.globals {
-        obj.push_global(g.clone());
-    }
-
-    let mut local_syms: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for f in &module.funcs {
-        if f.linkage == SymLinkage::Local {
-            local_syms.insert(f.name.as_str());
-        }
-    }
-    for g in &module.globals {
-        if !g.section.is_extern() && g.linkage == SymLinkage::Local {
-            local_syms.insert(g.name.as_str());
-        }
-    }
-    for al in &module.symbol_aliases {
-        if !al.is_symver && al.linkage == Some(SymLinkage::Local) {
-            local_syms.insert(al.alias_name.as_str());
-        }
-    }
-    if let Some(asm_mod) = asm_module {
-        for s in &asm_mod.symbols {
-            if s.section != gpucc_as::SymbolSection::Undefined
-                && (s.binding == gpucc_as::Binding::Local
-                    || s.name.starts_with(HOST_INLINE_ASM_STUB_PREFIX))
-            {
-                local_syms.insert(s.name.as_str());
-            }
-        }
-        obj.add_asm_module(asm_mod.clone());
-    }
-    if !emit_freestanding_start {
-        obj.init_array_funcs = module.init_array_funcs.clone();
-        obj.ctors = module.ctors.clone();
-        obj.dtors = module.dtors.clone();
-    }
-    obj.symbol_aliases = module.symbol_aliases.clone();
-    obj.sym_visibilities = module.sym_visibilities.clone();
-    obj.weak_externs.extend(module.weak_externs.iter().cloned());
-    obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
     for s in &module.rodata_strings {
@@ -212,7 +169,7 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
         });
     }
 
-    Ok(obj.emit_bytes())
+    Ok(obj.emit_mir_bytes(module, asm_module, emit_freestanding_start))
 }
 
 struct X86JumpFixup {
@@ -448,8 +405,8 @@ fn emit_x86_64_function<B: ComputeBackend>(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
-    local_syms: &std::collections::HashSet<&str>,
-    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
+    local_syms: &FxHashSet<&str>,
+    tls_models: &FxHashMap<&str, TlsModel>,
     backend: &B,
 ) -> Result<(FuncSection, FuncUnwind), String> {
     let mut liveness = analyze_mir_liveness(func, backend);
@@ -519,7 +476,7 @@ fn emit_x86_64_function<B: ComputeBackend>(
     };
 
     let mut code: Vec<u8> = Vec::with_capacity(func.insts.len() * 8 + 64);
-    let mut relocs: Vec<TextReloc> = Vec::new();
+    let mut relocs: Vec<TextReloc> = Vec::with_capacity(func.call_symbols.len());
     let mut bb_offs = vec![0usize; func.blocks.len()];
     let mut fixups: Vec<X86JumpFixup> = Vec::new();
 
@@ -778,8 +735,8 @@ fn emit_x86_64_inst(
     param_locs: &[X86ParamLoc],
     rodata_str_ids: &[u32],
     pic: bool,
-    local_syms: &std::collections::HashSet<&str>,
-    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
+    local_syms: &FxHashSet<&str>,
+    tls_models: &FxHashMap<&str, TlsModel>,
     call_int_i: &mut usize,
     call_xmm_i: &mut u8,
     call_stack_m: &mut u32,
