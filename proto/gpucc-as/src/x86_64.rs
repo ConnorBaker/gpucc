@@ -2156,7 +2156,7 @@ fn lookup_simd(m: &str) -> Option<Simd> {
         None => (false, m.strip_prefix("cmp")?),
     };
     if body.len() > 2 {
-        let (pred, sfx) = body.split_at(body.len() - 2);
+        let (pred, sfx) = body.split_at_checked(body.len() - 2)?;
         let (pp, packed) = match sfx {
             "ps" => (0, true),
             "pd" => (1, true),

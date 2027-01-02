@@ -301,6 +301,79 @@ table_end:
 }
 
 #[test]
+fn numeric_local_labels_in_replayed_statements() {
+    let src = "\
+        .data; .rept 2; .rept 2
+        1: .long 1f - 1b, 4294967295f - 1b
+        4294967295: .long 4294967295b - 1b
+        1:; .endr; .endr";
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let o = obj(src, arch);
+        let data = sec(&o, ".data");
+        assert_eq!(words(&data.data), [12, 8, 8].repeat(4));
+        assert!(data.relocs.is_empty());
+        // Earlier iterations are defined; the last forward references on the
+        // same source line stay distinct, ordered and free of duplicates.
+        let err = assemble(".rept 4\n1: 3: .long 3f, 1f, 3f\n.endr", arch).unwrap_err();
+        let msgs: Vec<_> = err.diagnostics.iter().map(|d| (d.line, d.message.as_str())).collect();
+        assert_eq!(
+            msgs,
+            [
+                (2, "forward reference to undefined local label `3`"),
+                (2, "forward reference to undefined local label `1`"),
+            ]
+        );
+        // A definition must not wrap to a smaller number, even before the u32 check.
+        for bad in ["4294967296", "9999999999", "18446744073709551617"] {
+            for stmt in [format!("{bad} : nop"), format!(".long {bad}f"), format!(".long {bad}b")] {
+                let err = assemble(&format!("nop\n{stmt}"), arch).expect_err(&stmt);
+                assert_eq!(err.line(), 2);
+                assert_eq!(err.diagnostics[0].message, "local label number out of range", "{stmt}");
+            }
+        }
+        for bad in ["0x10000000000000001", "02000000000000000000001", &format!("0b1{}1", "0".repeat(63))] {
+            let err = assemble(&format!("{bad}: nop"), arch).expect_err(bad);
+            assert_eq!(err.diagnostics[0].message, "local label number out of range");
+        }
+        // Ordinary data constants still use the low 64 bits.
+        let data = obj(".data; .quad 18446744073709551617", arch);
+        assert_eq!(sec(&data, ".data").data, 1u64.to_le_bytes());
+    }
+}
+
+#[test]
+fn utf8_names_and_quoted_sections() {
+    let src = r#"
+        # 🧭
+        .section ".data\055中","aw",@progbits
+        .globl É_中$1
+        É_中$1: .ascii "á中🧭\n" // 🧭
+        .pushsection .data-中 /* "á" */
+        .quad É_中$1, é_中$1
+        .popsection
+        .section "name\377"
+        .ascii "\377"
+    "#;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let o = obj(src, arch);
+        // Escaped non-UTF-8 bytes are decoded lossily for names, not for data.
+        assert_eq!(sec(&o, "name\u{fffd}").data, [0xff]);
+        let data = sec(&o, ".data-中");
+        let bytes = "á中🧭\n".as_bytes();
+        assert_eq!(&data.data[..bytes.len()], bytes);
+        assert_eq!(data.relocs.len(), 2);
+        for (i, name) in ["É_中$1", "é_中$1"].iter().enumerate() {
+            assert_eq!(data.relocs[i].0, (bytes.len() + 8 * i) as u64);
+            assert_eq!(&data.relocs[i].2, name);
+        }
+        // String escapes are for strings/section names, not symbol identifiers.
+        for bad in [r#""quoted": nop"#, r#".globl "quoted""#, r#".quad "quoted""#, r"a\055b: nop"] {
+            assert!(assemble(bad, arch).is_err(), "{bad}");
+        }
+    }
+}
+
+#[test]
 fn comments_and_statement_separators() {
     let a64 = "
 // line comment
@@ -684,6 +757,67 @@ fn malformed_input_never_panics() {
         }
         assert!(accepted > 100, "{file}: mutations should still leave many valid inputs ({accepted})");
     }
+}
+
+/// Insert two-, three- and four-byte characters at every byte boundary of ASCII
+/// statements, including both sides of the fixed-width SIMD mnemonic suffix.
+#[test]
+fn utf8_boundary_mutations_never_panic() {
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for ch in ['é', '中', '🧭'] {
+            for literal in [format!("'{ch}"), format!("'\\{ch}")] {
+                let err = assemble(&format!("nop\n.byte {literal}"), arch).unwrap_err();
+                assert_eq!(err.line(), 2);
+                assert_eq!(err.diagnostics[0].message, "invalid multibyte character constant");
+            }
+            for seed in [
+                "cmp", "vCmPEqPS", "cmpl", "vCmP1234567890123456789012345678", "prfm PLDL1KEEP, [x0]",
+                "mov x0, x1", "movq %rax,%rbx",
+                ".cfi_startproc; .cfi_def_cfa x0, 8; .cfi_endproc", "ABC: .quad ABC+1",
+                "/* ... */ .ascii \"a\\nb\" // ...", "# ...\n.byte 'a'", ".byte '\\x41'", "1: .long 1b",
+            ] {
+                for pos in 0..=seed.len() {
+                    let mut src = seed.to_owned();
+                    src.insert(pos, ch);
+                    match assemble(&src, arch) {
+                        Ok(bytes) => {
+                            parse_elf(&bytes).expect(&src);
+                        }
+                        Err(err) => assert!(!err.diagnostics.is_empty(), "{arch:?}: {src:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_rept_budget_and_stack_depth() {
+    // Each individual charge fits; the combined expansion is far too large.
+    let src = ".rept 1000000\n.rept 1000000\nnop\n.endr\n.endr\nbogus";
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let err = assemble(src, arch).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 2);
+        assert_eq!(err.line(), 2);
+        assert_eq!(err.diagnostics[0].message, "`.rept` expands to too many statements");
+        assert_eq!(err.diagnostics[1].line, 6);
+    }
+    // The budget includes one unit per visit even for an empty body.
+    // 32 * (3 + 524285) == 2^24: no false overflow at the exact bound.
+    let exact = ".rept 32; .rept 524285; .endr; .endr; nop";
+    assert_eq!(sec(&obj(exact, Arch::X86_64), ".text").data, [0x90]);
+    // Unlike a fixed literal in an unconditional body, these inner counts
+    // cannot be multiplied by the outer count. Only the first visit is large.
+    for body in [
+        ".rept n; .endr; .set n, 0",
+        ".if n; .rept 1000000; .endr; .endif; .set n, 0",
+    ] {
+        let src = format!(".set n, 1000000; .rept 20; {body}; .byte 1; .endr");
+        assert_eq!(sec(&obj(&src, Arch::X86_64), ".text").data, [1; 20]);
+    }
+    // A deeply nested, budget-compliant input must not exhaust the thread stack.
+    let src = format!("{}nop\n{}ret", ".rept 1\n".repeat(2048), ".endr\n".repeat(2048));
+    assert_eq!(assemble(&src, Arch::X86_64).unwrap(), assemble("nop;ret", Arch::X86_64).unwrap());
 }
 
 /// Inputs that would need absurd amounts of memory or time are diagnosed instead.

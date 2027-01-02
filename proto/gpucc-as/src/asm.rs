@@ -87,6 +87,14 @@ const MAX_REPEATED: u64 = 1 << 24;
 /// Once this many diagnostics exist, further ones from inside `.rept` are dropped.
 const MAX_REPT_DIAGNOSTICS: usize = 1000;
 
+/// A replay frame indexes the original statements, never a copy of their tokens.
+struct Repeat {
+    start: usize,
+    end: usize,
+    remaining: u64,
+    unconditional: bool,
+}
+
 struct Frag<'a> {
     fixed: Vec<u8>,
     tail: Tail<'a>,
@@ -220,20 +228,20 @@ struct Asm<'a> {
     // Only generated names need an owned key. Source names borrow from the same
     // buffer as the tokens; the one owned copy in `Sym` moves into the module.
     sym_idx: FxHashMap<Cow<'a, str>, usize>,
-    locals: FxHashMap<u32, u32>,
-    fwd_locals: Vec<(String, u32, usize)>,
+    // Replay can execute a single statement containing many labels millions of
+    // times, independently of the u32 bound on lexed tokens.
+    locals: FxHashMap<u32, u64>,
+    // Most recent forward reference per (label, source line): (generation, order).
+    // Avoid scanning or storing a growing list of names on every replay.
+    fwd_locals: FxHashMap<(u32, usize), (u64, u64)>,
+    fwd_order: u64,
     ndot: usize,
     fixups: Vec<Placed<'a>>,
     /// `.lcomm` / local `.comm` allocations. GNU as places them in a `.bss` subsection
     /// that follows everything written to `.bss` directly, so they are laid out last.
     lcomm: Vec<Lcomm>,
     errs: Vec<Diagnostic>,
-    /// Statements executed through `.rept` so far.
-    repeated: u64,
-    /// Nesting depth of the `.rept` bodies being expanded.
-    rept_depth: u32,
-    /// The `.rept` budget ran out: enclosing repetitions stop as well.
-    rept_exhausted: bool,
+    repeats: Vec<Repeat>,
     /// Some output was dropped because of a size limit: the sections are not laid out.
     truncated: bool,
     line: usize,
@@ -371,11 +379,12 @@ impl Ctx for Asm<'_> {
     fn local_ref(&mut self, n: u32, fwd: bool) -> R<String> {
         let count = self.locals.get(&n).copied().unwrap_or(0);
         if fwd {
-            let name = format!(".L{n}\u{2}{}", count + 1);
-            if !self.fwd_locals.iter().any(|(s, _, l)| s == &name && *l == self.line) {
-                self.fwd_locals.push((name.clone(), n, self.line));
+            let reference = self.fwd_locals.entry((n, self.line)).or_default();
+            if reference.0 != count + 1 {
+                *reference = (count + 1, self.fwd_order);
+                self.fwd_order += 1;
             }
-            Ok(name)
+            Ok(format!(".L{n}\u{2}{}", count + 1))
         } else if count == 0 {
             Err(format!("backward reference to undefined local label `{n}`"))
         } else {
@@ -429,14 +438,13 @@ impl<'a> Asm<'a> {
             syms: Vec::new(),
             sym_idx: FxHashMap::default(),
             locals: FxHashMap::default(),
-            fwd_locals: Vec::new(),
+            fwd_locals: FxHashMap::default(),
+            fwd_order: 0,
             ndot: 0,
             fixups: Vec::new(),
             lcomm: Vec::new(),
             errs: Vec::new(),
-            repeated: 0,
-            rept_depth: 0,
-            rept_exhausted: false,
+            repeats: Vec::new(),
             truncated: false,
             line: 0,
             file: None,
@@ -461,7 +469,7 @@ impl<'a> Asm<'a> {
     fn err(&mut self, msg: impl Into<String>) {
         // A statement repeated by `.rept` can fail an unbounded number of times; outside
         // of `.rept` every diagnostic is kept.
-        if self.rept_depth == 0 || self.errs.len() < MAX_REPT_DIAGNOSTICS {
+        if self.repeats.is_empty() || self.errs.len() < MAX_REPT_DIAGNOSTICS {
             self.errs.push(Diagnostic { line: self.line, message: msg.into() });
         }
     }
@@ -856,19 +864,39 @@ impl<'a> Asm<'a> {
     // ----- statements -----------------------------------------------------------------
 
     fn run(&mut self, stmts: &[Stmt], arena: &'a [Tok<'a>]) {
+        fn control<'t>(toks: &'t [Tok], buf: &'t mut KeywordBuf) -> Cow<'t, str> {
+            match toks.first() {
+                // Skip longer directives and `.L...` labels. `.ifndef` and `.elseif`
+                // are the longest control directives recognized below.
+                Some(Tok::Ident(s)) if s.len() <= 7 && s.starts_with('.') => buf.lowercase(s),
+                _ => Cow::Borrowed(""),
+            }
+        }
+
         let mut i = 0;
+        let mut repeated = 0u64;
+        let mut exhausted = false;
         let mut head_buf = KeywordBuf::default();
         while i < stmts.len() {
+            // Nested `.rept 1` blocks can exhaust the call stack well before they
+            // exhaust the statement budget. Replay them with explicit cursors.
+            if let Some(frame) = self.repeats.last_mut()
+                && i == frame.end
+            {
+                if !exhausted && frame.remaining > 1 {
+                    frame.remaining -= 1;
+                    i = frame.start;
+                } else {
+                    self.repeats.pop();
+                    i += 1; // matching `.endr`
+                }
+                continue;
+            }
             let st = &stmts[i];
             self.line = st.line;
             i += 1;
             let toks = st.tokens(arena);
-            let head = match toks.first() {
-                // Skip longer directives and `.L...` labels. `.ifndef` and `.elseif`
-                // are the longest control directives recognized below.
-                Some(Tok::Ident(s)) if s.len() <= 7 && s.starts_with('.') => head_buf.lowercase(s),
-                _ => Cow::Borrowed(""),
-            };
+            let head = control(toks, &mut head_buf);
             // Conditional assembly.
             let active = self.cond.last().is_none_or(|c| c.0);
             match head.as_ref() {
@@ -902,17 +930,20 @@ impl<'a> Asm<'a> {
                 continue;
             }
             if head == ".rept" {
-                let mut depth = 1;
+                let mut depth = 1usize;
+                let mut unconditional = true;
                 let mut j = i;
                 while j < stmts.len() {
-                    match stmts[j].tokens(arena).first() {
-                        Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(".rept") => depth += 1,
-                        Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(".endr") => {
+                    match control(stmts[j].tokens(arena), &mut head_buf).as_ref() {
+                        ".rept" => depth += 1,
+                        ".endr" => {
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
                         }
+                        ".else" | ".elseif" | ".endif" => unconditional = false,
+                        name if name.starts_with(".if") => unconditional = false,
                         _ => {}
                     }
                     j += 1;
@@ -924,25 +955,30 @@ impl<'a> Asm<'a> {
                 let mut p = P::new(&toks[1..], self.x86());
                 match p.const_expr(self) {
                     Ok(n) if (0..=1_000_000).contains(&n) => {
-                        // Charge the whole expansion up front so that runaway (nested)
-                        // repetition is refused before it is executed.
+                        // A literal count in an unconditional parent will be charged
+                        // once per remaining visit. Reject a guaranteed overrun before
+                        // emitting millions of fragments. Otherwise `.set` and `.if`
+                        // can change the expansion, so charge only this visit.
+                        let visits = match (self.repeats.last(), &toks[1..]) {
+                            (Some(parent), [Tok::Int(..)]) if parent.unconditional => parent.remaining,
+                            _ => 1,
+                        };
                         let cost = (n as u64).saturating_mul((j - i) as u64 + 1);
-                        let total = self.repeated.saturating_add(cost);
-                        if self.rept_exhausted {
-                        } else if total > MAX_REPEATED {
-                            self.rept_exhausted = true;
+                        let projected = repeated.saturating_add(cost.saturating_mul(visits));
+                        if !exhausted && projected > MAX_REPEATED {
+                            exhausted = true;
                             self.err("`.rept` expands to too many statements");
-                        } else {
-                            self.repeated = total;
-                            self.rept_depth += 1;
-                            let body = &stmts[i..j];
-                            for _ in 0..n {
-                                if self.rept_exhausted {
-                                    break;
-                                }
-                                self.run(body, arena);
+                        } else if !exhausted {
+                            repeated += cost;
+                            if n > 0 && i < j {
+                                self.repeats.push(Repeat {
+                                    start: i,
+                                    end: j,
+                                    remaining: n as u64,
+                                    unconditional,
+                                });
+                                continue;
                             }
-                            self.rept_depth -= 1;
                         }
                     }
                     Ok(_) => self.err("`.rept` count out of range"),
@@ -997,8 +1033,10 @@ impl<'a> Asm<'a> {
                     self.define_label(Cow::Borrowed(name));
                     p.i += 2;
                 }
-                (Some(Tok::Int(n)), Some(Tok::P(":"))) => {
-                    let n = u32::try_from(*n).map_err(|_| "local label number out of range")?;
+                (Some(Tok::Int(n, overflow)), Some(Tok::P(":"))) => {
+                    let (Ok(n), false) = (u32::try_from(*n), *overflow) else {
+                        return Err("local label number out of range".to_string());
+                    };
                     let c = self.locals.entry(n).or_insert(0);
                     *c += 1;
                     let name = format!(".L{n}\u{2}{c}");
@@ -1120,7 +1158,7 @@ impl<'a> Asm<'a> {
         };
         let v = match p.peek() {
             Some(Tok::Float(f)) => *f,
-            Some(Tok::Int(n)) => *n as f64,
+            Some(Tok::Int(n, _)) => *n as f64,
             Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => {
                 f64::INFINITY
             }
@@ -2668,17 +2706,18 @@ impl<'a> Asm<'a> {
                 message: "unclosed `.cfi_startproc` (missing `.cfi_endproc`)".to_string(),
             });
         }
-        for (sym_name, num, line) in &self.fwd_locals {
-            let defined = self
-                .sym_idx
-                .get(sym_name.as_str())
-                .is_some_and(|&id| !matches!(self.syms[id].def, Def::Undef));
-            if !defined {
-                self.errs.push(Diagnostic {
-                    line: *line,
-                    message: format!("forward reference to undefined local label `{num}`"),
-                });
+        let mut dangling = Vec::new();
+        for ((num, line), (generation, order)) in std::mem::take(&mut self.fwd_locals) {
+            if self.locals.get(&num).copied().unwrap_or(0) < generation {
+                dangling.push((order, num, line));
             }
+        }
+        dangling.sort_unstable();
+        for (_, num, line) in dangling {
+            self.errs.push(Diagnostic {
+                line,
+                message: format!("forward reference to undefined local label `{num}`"),
+            });
         }
         if self.truncated {
             self.errs.sort_by_key(|d| d.line);

@@ -1337,7 +1337,7 @@ fn fmov<'a>(a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     };
     let v = match a.p.peek() {
         Some(Tok::Float(f)) => *f,
-        Some(Tok::Int(n)) => *n as f64,
+        Some(Tok::Int(n, _)) => *n as f64,
         _ => return Err(format!("floating-point immediate expected{}", a.p.near())),
     };
     a.p.i += 1;
@@ -2025,7 +2025,7 @@ fn enc<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
             a.hash();
             match a.p.peek() {
                 Some(Tok::Float(f)) if *f == 0.0 => {}
-                Some(Tok::Int(0)) => {}
+                Some(Tok::Int(0, _)) => {}
                 _ => return Err("only #0.0 is allowed as an `fcmp` immediate".to_string()),
             }
             a.p.i += 1;
@@ -2361,7 +2361,7 @@ impl A<'_, '_> {
     fn eat_fp_zero_imm(&mut self) -> R<()> {
         self.hash();
         match self.p.peek() {
-            Some(Tok::Int(0)) => {
+            Some(Tok::Int(0, _)) => {
                 self.p.i += 1;
                 Ok(())
             }
@@ -2862,7 +2862,7 @@ fn enc_neon<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
         };
         let val = match a.p.peek() {
             Some(Tok::Float(f)) => *f,
-            Some(Tok::Int(n)) => *n as f64,
+            Some(Tok::Int(n, _)) => *n as f64,
             _ => return Err(format!("floating-point immediate expected{}", a.p.near())),
         };
         a.p.i += 1;

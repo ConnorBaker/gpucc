@@ -192,7 +192,9 @@ fn canonicalize_gnu_local_functions(gnu: &mut Obj) {
 
 #[test]
 fn aarch64_local_function_relocation_spelling() {
-    let mut obj = ours(
+    use object::elf::{R_AARCH64_ABS64, R_AARCH64_CALL26, R_AARCH64_JUMP26};
+
+    let mine = ours(
         r#"
         .section .text.f,"ax",@progbits
         nop
@@ -201,19 +203,37 @@ fn aarch64_local_function_relocation_spelling() {
         .globl g
         .type g,%function
     g:  ret
+        .text
+        bl f
+        bl g
         .data
         .quad f+2, g
         "#,
         Arch::Aarch64,
     )
     .unwrap();
-    let data = obj.sections.iter().position(|s| s.name == ".data").unwrap();
-    let expected = [(0, 257, ".text.f".to_owned(), 6), (8, 257, "g".to_owned(), 0)];
-    assert_eq!(obj.sections[data].relocs, expected);
+    let text = mine.sections.iter().position(|s| s.name == ".text").unwrap();
+    let data = mine.sections.iter().position(|s| s.name == ".data").unwrap();
+    assert_eq!(
+        mine.sections[text].relocs,
+        [(0, R_AARCH64_CALL26, ".text.f".to_owned(), 4), (4, R_AARCH64_CALL26, "g".to_owned(), 0)]
+    );
+    assert_eq!(
+        mine.sections[data].relocs,
+        [(0, R_AARCH64_ABS64, ".text.f".to_owned(), 6), (8, R_AARCH64_ABS64, "g".to_owned(), 0)]
+    );
     // Simulate 2.46 with a nonzero symbol value and addend. The global must not change.
-    obj.sections[data].relocs[0] = (0, 257, "f".to_owned(), 2);
-    canonicalize_gnu_local_functions(&mut obj);
-    assert_eq!(obj.sections[data].relocs, expected);
+    let mut gnu = mine.clone();
+    gnu.sections[text].relocs[0] = (0, R_AARCH64_CALL26, "f".to_owned(), 0);
+    gnu.sections[data].relocs[0] = (0, R_AARCH64_ABS64, "f".to_owned(), 2);
+    canonicalize_gnu_local_functions(&mut gnu);
+    assert!(describe_differences(&mine, &gnu).is_empty());
+    // Wrong addends and unrelated relocation kinds must remain visible.
+    gnu.sections[data].relocs[0].3 += 1;
+    assert!(!describe_differences(&mine, &gnu).is_empty());
+    gnu.sections[text].relocs[0] = (0, R_AARCH64_JUMP26, "f".to_owned(), 0);
+    canonicalize_gnu_local_functions(&mut gnu);
+    assert_eq!(gnu.sections[text].relocs[0], (0, R_AARCH64_JUMP26, "f".to_owned(), 0));
 }
 
 /// Whole translation units: sections, relocations and the symbol table must agree.

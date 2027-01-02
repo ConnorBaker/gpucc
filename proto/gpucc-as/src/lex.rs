@@ -11,8 +11,11 @@ use crate::{Arch, Diagnostic};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Tok<'a> {
+    /// Unquoted names borrow the input; non-ASCII bytes are allowed throughout.
     Ident(&'a str),
-    Int(u64),
+    /// Low 64 bits and whether any higher bits were discarded. Data constants
+    /// wrap, but a numeric label definition must fit without truncation.
+    Int(u64, bool),
     Float(f64),
     Str(Vec<u8>),
     /// Numeric local label reference: `1b` (false) / `1f` (true).
@@ -21,7 +24,7 @@ pub(crate) enum Tok<'a> {
 }
 
 /// Half-open range in the translation unit's token arena.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Stmt {
     pub line: usize,
     pub start: u32,
@@ -194,21 +197,25 @@ impl<'a> Lexer<'a> {
         {
             self.i += 2;
             let mut v: u64 = 0;
+            let mut overflow = false;
             while self.peek(0).is_ascii_hexdigit() {
+                overflow |= v > u64::MAX >> 4;
                 v = v.wrapping_shl(4) | (self.peek(0) as char).to_digit(16).unwrap_or(0) as u64;
                 self.i += 1;
             }
-            return self.finish_int(v);
+            return self.finish_int(v, overflow);
         }
         if s[self.i] == b'0' && matches!(self.peek(1), b'b' | b'B') && matches!(self.peek(2), b'0' | b'1')
         {
             self.i += 2;
             let mut v: u64 = 0;
+            let mut overflow = false;
             while matches!(self.peek(0), b'0' | b'1') {
+                overflow |= v > u64::MAX >> 1;
                 v = v.wrapping_shl(1) | (self.peek(0) - b'0') as u64;
                 self.i += 1;
             }
-            return self.finish_int(v);
+            return self.finish_int(v, overflow);
         }
         while self.peek(0).is_ascii_digit() {
             self.i += 1;
@@ -257,53 +264,62 @@ impl<'a> Lexer<'a> {
                 Ok(n) => Tok::Local(n, fwd),
                 Err(_) => {
                     self.err("local label number out of range");
-                    Tok::Int(0)
+                    Tok::Int(0, false)
                 }
             };
         }
         let radix = if text.len() > 1 && text.starts_with('0') { 8 } else { 10 };
         let mut v: u64 = 0;
+        let mut overflow = false;
         for c in text.bytes() {
             let d = (c - b'0') as u64;
             if d >= radix {
                 self.err(format!("bad digit in octal constant `{text}`"));
                 break;
             }
-            v = v.wrapping_mul(radix).wrapping_add(d);
+            let (product, mul_overflow) = v.overflowing_mul(radix);
+            let (sum, add_overflow) = product.overflowing_add(d);
+            overflow |= mul_overflow || add_overflow;
+            v = sum;
         }
-        self.finish_int(v)
+        self.finish_int(v, overflow)
     }
 
-    fn finish_int(&mut self, v: u64) -> Tok<'a> {
+    fn finish_int(&mut self, v: u64, overflow: bool) -> Tok<'a> {
         if ident_cont(self.peek(0)) && self.peek(0) != b'.' {
             self.err("junk after numeric constant");
             while ident_cont(self.peek(0)) {
                 self.i += 1;
             }
         }
-        Tok::Int(v)
+        Tok::Int(v, overflow)
     }
 }
 
 /// Split `src` into statements of tokens. Lexical errors are returned alongside whatever
 /// could be tokenized so that later stages can keep reporting diagnostics.
 pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagnostic>) {
+    lex_bounded(src, arch, u32::MAX)
+}
+
+fn lex_bounded(src: &str, arch: Arch, limit: u32) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagnostic>) {
     let x86 = arch == Arch::X86_64;
     let mut lx = Lexer { s: src.as_bytes(), i: 0, line: 1, errs: Vec::new() };
     // A typical assembly line has ~16 bytes and 4-6 tokens. Bound the initial
     // reserve for inputs dominated by comments, strings or long identifiers.
     let estimate = src.len().min(1 << 20);
-    let mut stmts = Vec::with_capacity(estimate / 16);
-    let mut arena = Vec::with_capacity(estimate / 3);
-    let mut start = 0;
-    let mut cur_line = 1;
+    let mut stmts = Vec::new();
+    let mut arena = Vec::new();
+    // These are only hints. If they fail, reserve incrementally below instead.
+    let _ = stmts.try_reserve(estimate / 16);
+    let _ = arena.try_reserve(estimate / 3);
+    let mut cur = Stmt { line: 1, start: 0, end: 0 };
     let mut line_start = true;
 
-    let mut end_stmt = |line, start: &mut u32, len: usize| {
-        let end = len as u32; // checked before each push below
-        if *start != end {
-            stmts.push(Stmt { line, start: *start, end });
-            *start = end;
+    let end_stmt = |cur: &mut Stmt, stmts: &mut Vec<Stmt>| {
+        if cur.start != cur.end {
+            stmts.push(*cur);
+            cur.start = cur.end;
         }
     };
 
@@ -311,7 +327,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagno
         let c = lx.s[lx.i];
         match c {
             b'\n' => {
-                end_stmt(cur_line, &mut start, arena.len());
+                end_stmt(&mut cur, &mut stmts);
                 lx.line += 1;
                 lx.i += 1;
                 line_start = true;
@@ -358,7 +374,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagno
                 continue;
             }
             b';' => {
-                end_stmt(cur_line, &mut start, arena.len());
+                end_stmt(&mut cur, &mut stmts);
                 lx.i += 1;
                 line_start = false;
                 continue;
@@ -366,9 +382,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagno
             _ => {}
         }
         line_start = false;
-        if arena.len() == start as usize {
-            cur_line = lx.line;
-        }
+        let line = lx.line;
         let tok = if c == b'"' {
             lx.i += 1;
             lx.string()
@@ -385,7 +399,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagno
             if lx.peek(0) == b'\'' {
                 lx.i += 1;
             }
-            Tok::Int(v as u64)
+            Tok::Int(v as u64, false)
         } else if c.is_ascii_digit() {
             lx.number()
         } else if ident_start(c) || c >= 0x80 {
@@ -408,19 +422,50 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagno
             lx.i += 1;
             continue;
         };
-        if arena.len() == u32::MAX as usize {
+        // The exclusive end is incremented exactly once per push. On exhaustion
+        // discard the partial arena rather than assembling a truncated statement.
+        if cur.end == limit {
             lx.err("too many tokens in assembly source");
-            break;
+            return (Vec::new(), Vec::new(), lx.errs);
+        }
+        if cur.start == cur.end {
+            cur.line = line;
+            if stmts.try_reserve(1).is_err() {
+                lx.err("not enough memory for assembly statements");
+                return (Vec::new(), Vec::new(), lx.errs);
+            }
+        }
+        if arena.try_reserve(1).is_err() {
+            lx.err("not enough memory for assembly tokens");
+            return (Vec::new(), Vec::new(), lx.errs);
         }
         arena.push(tok);
+        cur.end += 1;
     }
-    end_stmt(cur_line, &mut start, arena.len());
+    end_stmt(&mut cur, &mut stmts);
     (stmts, arena, lx.errs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_limit_is_inclusive_and_spans_statements() {
+        // Exercise the production u32 guard with a small limit rather than
+        // allocating billions of tokens. Separators and comments do not count.
+        let src = "nop; .long 1 // comment\n";
+        let (stmts, arena, errors) = lex_bounded(src, Arch::X86_64, 3);
+        assert!(errors.is_empty());
+        assert_eq!(stmts[1].end, 3);
+        assert_eq!(arena.len(), 3);
+        let too_many = format!("{src}ret");
+        let (stmts, arena, errors) = lex_bounded(&too_many, Arch::X86_64, 3);
+        assert!(stmts.is_empty() && arena.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].line, 2);
+        assert_eq!(errors[0].message, "too many tokens in assembly source");
+    }
 
     #[test]
     fn statements_index_one_arena_and_identifiers_borrow_the_input() {

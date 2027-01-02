@@ -239,7 +239,7 @@ impl<'a> P<'a> {
             return Err("expected expression at end of statement".to_string());
         };
         match t {
-            Tok::Int(n) => {
+            Tok::Int(n, _) => {
                 self.i += 1;
                 Ok(Expr::Num(*n as i64))
             }
@@ -285,7 +285,7 @@ impl<'a> P<'a> {
 pub(crate) fn tok_text<'a>(t: &Tok<'a>) -> Cow<'a, str> {
     match t {
         Tok::Ident(s) | Tok::P(s) => Cow::Borrowed(s),
-        Tok::Int(n) => Cow::Owned(n.to_string()),
+        Tok::Int(n, _) => Cow::Owned(n.to_string()),
         Tok::Float(f) => Cow::Owned(f.to_string()),
         Tok::Str(_) => Cow::Borrowed("\"...\""),
         Tok::Local(n, fwd) => Cow::Owned(format!("{n}{}", if *fwd { 'f' } else { 'b' })),
