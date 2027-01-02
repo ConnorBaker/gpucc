@@ -12,8 +12,8 @@ use crate::elf_obj::{Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, tl
 use crate::isa::{IsaId, X86_64_ISA, X86_64Isa};
 use crate::parallel::compile_functions_parallel;
 use crate::regalloc::{
-    FramePlan, FrameRequest, PhysLoc, RegAllocPlan, allocate_registers, analyze_mir_liveness,
-    plan_stack_frame,
+    FramePlan, FrameRequest, MirAnalyzer, PhysLoc, RegAllocPlan, allocate_registers,
+    analyze_mir_for_codegen, plan_stack_frame,
 };
 use gpucc_algebra::{ComputeBackend, SequentialBackend, align_up};
 use gpucc_ehframe::{Arch as EhArch, PrologueOffsets};
@@ -92,6 +92,24 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
     asm_module: Option<&gpucc_as::Module>,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_x86_64_elf_with_analysis(
+        module,
+        emit_freestanding_start,
+        pic,
+        asm_module,
+        &|func, isa, skip| analyze_mir_for_codegen(func, isa, skip, backend),
+    )
+}
+
+/// Run the same emitter with an alternate liveness analysis for differential tests.
+#[doc(hidden)]
+pub fn emit_x86_64_elf_with_analysis(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    pic: bool,
+    asm_module: Option<&gpucc_as::Module>,
+    analyze: &MirAnalyzer<'_>,
+) -> Result<Vec<u8>, String> {
     let mut scratch = None;
     let (module, asm_module) = crate::host_inline_asm::ensure_mir_inline_asms_lowered(
         module,
@@ -112,7 +130,7 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
     }
 
     let sections = compile_functions_parallel(&module.funcs, |_, func| {
-        emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models, backend)
+        emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models, analyze)
     })
     .map_err(|err| err.to_string())?;
 
@@ -401,16 +419,15 @@ fn emit_tls_addr(
     emit_mov_reg(code, true, rd, RAX);
 }
 
-fn emit_x86_64_function<B: ComputeBackend>(
+fn emit_x86_64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &FxHashSet<&str>,
     tls_models: &FxHashMap<&str, TlsModel>,
-    backend: &B,
+    analyze: &MirAnalyzer<'_>,
 ) -> Result<(FuncSection, FuncUnwind), String> {
-    let mut liveness = analyze_mir_liveness(func, backend);
-    let fused = liveness.fuse_cmp_branches(func, IsaId::X86_64);
+    let (liveness, fused) = analyze(func, IsaId::X86_64, None);
     // The encoder uses implicit %rax/%rdx (idiv), %cl (shifts), %xmm0 (blend)
     // and ABI argument registers without explicit pinning in the MIR.
     let reg_plan = allocate_registers(&X86_64Isa::callee_only_gprs(), &liveness);
