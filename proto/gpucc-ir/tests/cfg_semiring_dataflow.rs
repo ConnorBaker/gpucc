@@ -634,3 +634,94 @@ fn folded_normal_edge_retains_unwind_and_does_not_invent_call_result_on_throw() 
     assert_eq!(facts.entry(3, 0).known_bits(), Some(KnownBits::UNKNOWN));
     assert_eq!(body(&f, 3)[2].op, Add);
 }
+
+#[test]
+fn coincident_conditional_targets_around_an_unwind_edge_become_one_successor() {
+    let mut f = function(
+        [
+            block(vec![op(0, Call, 0, 0)], branch(0, 1, 1)),
+            vec![ret()],
+            vec![op(NO_VREG, EhPad, 0, 1), ret()],
+        ],
+        1,
+    );
+    f.blocks[0].succs.insert(1, 2);
+    let facts = rewrite_mir(&mut f, &SequentialBackend).unwrap();
+    assert!(facts.reachable(1) && facts.reachable(2));
+    assert_eq!(body(&f, 0).last(), Some(&jump(1)));
+    assert_eq!(f.blocks[0].succs, [1, 2]);
+}
+
+#[test]
+fn loop_carried_call_result_and_unwind_path_both_reach_the_next_iteration() {
+    use gpucc_ir::mir::{compute_mir_block_liveness, optimize_and_analyze_mir_func};
+    // Normal and unwind paths reconverge at the loop header. On throw,
+    // the landing pad observes the pre-call value, not the result or 42.
+    for call in [Call, CallIndirect] {
+        let callee = if call == Call { 0 } else { 4 };
+        let mut f = function(
+            [
+                block(vec![op(4, Param, 0, 0), int(0, 2), int(1, 1)], jump(1)),
+                block(vec![op(3, And, 0, 1)], branch(3, 2, 3)),
+                vec![op(NO_VREG, Ret, 0, 0)],
+                block(
+                    vec![op(0, call, callee, 0), op(5, And, 0, 1)],
+                    branch(5, 1, 4),
+                ),
+                block(vec![int(0, 42)], jump(1)),
+                block(vec![op(NO_VREG, EhPad, 0, 1), op(0, Add, 0, 1)], jump(1)),
+            ],
+            6,
+        );
+        f.call_symbols.push("may_throw".into());
+        f.blocks[3].succs.push(5);
+        let facts = analyze_mir(&f, &SequentialBackend).unwrap();
+        for b in [1, 5] {
+            assert!(facts.reachable(b));
+            let value = facts.entry(b, 0);
+            assert_eq!(value.known_bits(), Some(KnownBits::UNKNOWN));
+            assert_eq!(value.affine, ConstAffineEndo::TOP);
+        }
+        optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+        assert_eq!(body(&f, 1).last(), Some(&branch(3, 2, 3)));
+        assert_eq!(body(&f, 3).last(), Some(&branch(5, 1, 4)));
+        let live = compute_mir_block_liveness(&f, &SequentialBackend);
+        assert!(live.block_live_in[3].contains(0));
+        assert!(live.exceptional_live_in(3).unwrap().contains(0));
+    }
+}
+
+#[test]
+fn invalid_folded_target_is_not_inserted_into_the_cfg() {
+    let mut f = function([block(vec![int(0, 1)], branch(0, 7, 1)), vec![ret()]], 1);
+    // Even if a stale successor list omitted this edge, do not introduce
+    // an unchecked out-of-bounds block number into liveness or codegen.
+    f.blocks[0].succs = vec![1];
+    assert!(matches!(
+        rewrite_mir(&mut f, &SequentialBackend),
+        Err(CfgError::NodeOutOfBounds { node: 7, .. })
+    ));
+    assert_eq!(body(&f, 0).last(), Some(&branch(0, 7, 1)));
+    assert_eq!(f.blocks[0].succs, [1]);
+}
+
+#[test]
+fn missing_latch_successor_must_not_leave_a_stale_entry_constant() {
+    let mut f = function(
+        [
+            block(vec![int(0, 1)], jump(1)),
+            vec![branch(0, 2, 3)],
+            block(vec![int(0, 0)], jump(1)),
+            vec![ret()],
+        ],
+        1,
+    );
+    f.blocks[2].succs.clear();
+    let before = analyze_mir(&f, &SequentialBackend).unwrap();
+    assert!(before.reachable(3));
+    let facts = rewrite_mir(&mut f, &SequentialBackend).unwrap();
+    assert_eq!(facts.entry(1, 0).known_bits().unwrap().as_constant(), None);
+    assert!(facts.reachable(3));
+    assert_eq!(body(&f, 1), [branch(0, 2, 3)]);
+    assert_eq!(f.blocks[2].succs, [1]);
+}

@@ -14,9 +14,39 @@ impl Place {
     }
 }
 
+// Byte offsets alone do not distinguish a one-past pointer from a
+// pointer to the next field, or overlapping members of the same union.
+// Retain that distinction through copies, calls, and stores of pointers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Subobject {
+    base: V,
+    start: i64,
+    size: u64,
+    unions: Vec<(RecordId, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Access<'a> {
+    target: Ty,
+    bit: Option<(RecordId, u32)>,
+    unions: &'a [(RecordId, u32)],
+}
+
 impl V {
-    pub(super) fn address(&self) -> Option<i64> {
+    pub(super) fn base_address(&self) -> &V {
         match self {
+            V::Subobject(s) => &s.base,
+            _ => self,
+        }
+    }
+    fn unions(&self) -> &[(RecordId, u32)] {
+        match self {
+            V::Subobject(s) => &s.unions,
+            _ => &[],
+        }
+    }
+    pub(super) fn address(&self) -> Option<i64> {
+        match self.base_address() {
             V::Local(_, off) | V::Global(_, off) | V::StringLit(_, off) => Some(*off),
             _ => None,
         }
@@ -24,8 +54,43 @@ impl V {
     pub(super) fn is_pointer(&self) -> bool {
         self.address().is_some() || *self == V::NullPtr
     }
+    fn set_offset(&mut self, off: i64) -> Result<()> {
+        let base = match self {
+            V::Subobject(s) => &mut s.base,
+            _ => self,
+        };
+        match base {
+            V::Local(_, o) | V::Global(_, o) | V::StringLit(_, o) => *o = off,
+            _ => return Err(Error::NotConstant("invalid pointer arithmetic")),
+        }
+        Ok(())
+    }
+    pub(super) fn integer_offset(mut self, delta: i128, signed: bool) -> Result<Self> {
+        let off = self
+            .address()
+            .ok_or(Error::NotConstant("expected symbol"))?;
+        self.set_offset(if signed {
+            i128::from(off)
+                .checked_add(delta)
+                .and_then(|x| x.try_into().ok())
+                .ok_or(Error::SignedOverflow)?
+        } else {
+            off.wrapping_add(delta as i64)
+        })?;
+        Ok(self)
+    }
+    pub(super) fn pointer_difference(&self, b: &Self) -> Result<i128> {
+        let bounds = |v: &V| match v {
+            V::Subobject(s) => Some((s.start, s.size)),
+            _ => None,
+        };
+        if bounds(self) != bounds(b) || self.unions() != b.unions() {
+            return Err(Error::NotConstant("pointers to different subobjects"));
+        }
+        self.distance(b)
+    }
     pub(super) fn distance(&self, b: &Self) -> Result<i128> {
-        match (self, b) {
+        match (self.base_address(), b.base_address()) {
             (V::Local(a, x), V::Local(b, y)) if a == b => Ok(i128::from(*x) - i128::from(*y)),
             (V::Global(a, x), V::Global(b, y)) if a == b => Ok(i128::from(*x) - i128::from(*y)),
             (V::StringLit(a, x), V::StringLit(b, y)) if a == b => {
@@ -100,13 +165,17 @@ impl<'a> CirConstEval<'a> {
         v: &'b mut V,
         ty: Ty,
         offset: u64,
-        target: Ty,
-        bit: Option<(RecordId, u32)>,
+        mut access: Access<'_>,
+        mut write: Option<&mut Budget>,
     ) -> Result<&'b mut V> {
         self.check_access(ty)?;
+        if write.is_some() && self.types.top_quals(ty).is_const() {
+            return Err(Error::NotConstant("write to const object"));
+        }
         if offset == 0
-            && self.types.non_ref_unqualified(ty) == self.types.non_ref_unqualified(target)
-            && bit.is_none()
+            && self.types.non_ref_unqualified(ty) == self.types.non_ref_unqualified(access.target)
+            && access.bit.is_none()
+            && access.unions.is_empty()
         {
             return Ok(v);
         }
@@ -118,18 +187,45 @@ impl<'a> CirConstEval<'a> {
                     items.get_mut(idx as usize).ok_or(Error::OutOfBounds)?,
                     elem,
                     offset % size,
-                    target,
-                    bit,
+                    access,
+                    write,
                 )
             }
             (CirType::Record(r), V::Record { fields, .. }) => {
                 let layout = self.layout(r)?;
-                if let Some((owner, n)) = bit
+                let union = self.types.record_def(r).kind.is_union();
+                if let Some((owner, n)) = access.bit
                     && owner == r
                     && offset == 0
                 {
                     let idx = self.member_index(r, Member::Bitfield(n))?;
+                    if union && write.is_some() {
+                        fields.fill(V::Uninit);
+                    }
                     return fields.get_mut(idx).ok_or(Error::OutOfBounds);
+                }
+                if union && let Some((&(owner, i), path)) = access.unions.split_first() {
+                    if owner != r {
+                        return Err(Error::OutOfBounds);
+                    }
+                    let idx = self.member_index(r, Member::Field(i))?;
+                    let member_ty = layout.fields[i as usize].ty;
+                    if fields.get(idx) == Some(&V::Uninit) {
+                        // An assignment through an inactive union member
+                        // can start the lifetime of its nested subobjects.
+                        let budget = write.as_deref_mut().ok_or(Error::Uninitialized)?;
+                        let member = self.empty(member_ty, false, budget)?;
+                        fields.fill(V::Uninit);
+                        fields[idx] = member;
+                    }
+                    access.unions = path;
+                    return self.locate(
+                        fields.get_mut(idx).ok_or(Error::OutOfBounds)?,
+                        member_ty,
+                        offset,
+                        access,
+                        write,
+                    );
                 }
                 for (&m, value) in layout.member_order.iter().zip(fields.iter_mut()) {
                     let Member::Field(i) = m else {
@@ -138,9 +234,9 @@ impl<'a> CirConstEval<'a> {
                     let f = &layout.fields[i as usize];
                     if offset >= f.byte_offset
                         && offset - f.byte_offset < f.size
-                        && !(self.types.record_def(r).kind.is_union() && *value == V::Uninit)
+                        && !(union && *value == V::Uninit)
                     {
-                        return self.locate(value, f.ty, offset - f.byte_offset, target, bit);
+                        return self.locate(value, f.ty, offset - f.byte_offset, access, write);
                     }
                 }
                 Err(Error::OutOfBounds)
@@ -152,7 +248,7 @@ impl<'a> CirConstEval<'a> {
                     return Err(Error::OutOfBounds);
                 }
                 let part = if offset < size { real } else { imag };
-                self.locate(part, elem, offset % size, target, bit)
+                self.locate(part, elem, offset % size, access, write)
             }
             _ => Err(Error::OutOfBounds),
         }
@@ -214,37 +310,89 @@ impl Machine<'_> {
         self.storage.truncate(mark);
         v
     }
-    pub(super) fn offset(&self, mut ptr: V, index: i128, stride: u64) -> Eval<V> {
-        let (off, size) = match &mut ptr {
-            V::Local(id, o) => {
+    // An extent of zero permits address formation at the end. A read,
+    // write, array decay or member selection must fit its complete extent.
+    fn checked_offset(&self, ptr: &V, delta: i128, extent: u64) -> Eval<i64> {
+        // Even a bounded subobject ceases to exist with its parent.
+        let root_size = match ptr.base_address() {
+            V::Local(id, _) => {
                 let obj = self
                     .storage
                     .iter()
+                    .rev()
                     .find(|obj| obj.key == *id)
                     .ok_or(Error::OutOfBounds)?;
-                (o, Some(self.types.size_of(obj.ty)))
+                Some(self.types.size_of(obj.ty))
             }
-            V::Global(id, o) => (
-                o,
-                match *self.arena.decl(*id) {
-                    CirDecl::GlobalVar { ty, .. } if self.types.is_complete(ty) => {
-                        Some(self.types.size_of(ty))
-                    }
-                    _ => None,
-                },
-            ),
-            V::StringLit(id, o) => (o, Some(self.arena.get_bytes(*id).len() as u64)),
+            V::Global(id, _) => match *self.arena.decl(*id) {
+                CirDecl::GlobalVar { ty, .. } if self.types.is_complete(ty) => {
+                    Some(self.types.size_of(ty))
+                }
+                _ => None,
+            },
+            V::StringLit(id, _) => Some(self.arena.get_bytes(*id).len() as u64),
             _ => return reject("invalid pointer arithmetic"),
         };
-        let result = index
-            .checked_mul(stride.into())
-            .and_then(|n| n.checked_add(i128::from(*off)))
-            .ok_or(Error::OutOfBounds)?;
-        if result < 0 || size.is_some_and(|n| result > n.into()) {
+        let (start, size) = match ptr {
+            V::Subobject(s) => (s.start, Some(s.size)),
+            _ => (0, root_size),
+        };
+        let off = ptr.address().ok_or(Error::OutOfBounds)?;
+        let result = delta.checked_add(off.into()).ok_or(Error::OutOfBounds)?;
+        if result < start.into()
+            || size.is_some_and(|n| result > i128::from(start) + i128::from(n) - i128::from(extent))
+        {
             return Err(Error::OutOfBounds.into());
         }
-        *off = result.try_into().map_err(|_| Error::OutOfBounds)?;
+        Ok(result.try_into().map_err(|_| Error::OutOfBounds)?)
+    }
+    pub(super) fn offset(&self, mut ptr: V, index: i128, stride: u64) -> Eval<V> {
+        let delta = index.checked_mul(stride.into()).ok_or(Error::OutOfBounds)?;
+        ptr.set_offset(self.checked_offset(&ptr, delta, 0)?)?;
         Ok(ptr)
+    }
+    fn subobject(
+        &self,
+        mut addr: V,
+        off: u64,
+        size: u64,
+        union: Option<(RecordId, u32)>,
+    ) -> Eval<V> {
+        let start = self.checked_offset(&addr, off.into(), size)?;
+        if union.is_none() && matches!(&addr, V::Subobject(s) if s.start == start && s.size == size)
+        {
+            return Ok(addr);
+        }
+        addr.set_offset(start)?;
+        let (base, mut unions) = match addr {
+            V::Subobject(s) => (s.base, s.unions),
+            base => (base, Vec::new()),
+        };
+        unions.extend(union);
+        Ok(V::Subobject(Box::new(Subobject {
+            base,
+            start,
+            size,
+            unions,
+        })))
+    }
+    pub(super) fn array_start(&mut self, id: ExprId) -> Eval<V> {
+        let addr = self.address(id)?;
+        let e = self.arena.expr(id);
+        // Top-level objects already carry the array's bound. Narrow an
+        // enclosing array only when decaying an array-valued subobject.
+        if matches!(self.kind(e.ty), CirType::Array { len: Some(_), .. })
+            && !matches!(
+                e.kind,
+                E::GlobalRef(_) | E::StringLit(_) | E::CompoundLiteral { .. }
+            )
+        {
+            // In particular m[i] in a matrix decays to a pointer bounded
+            // by this row, not by the complete enclosing array.
+            self.subobject(addr, 0, self.types.size_of(e.ty), None)
+        } else {
+            Ok(addr)
+        }
     }
     pub(super) fn address(&mut self, id: ExprId) -> Eval<V> {
         let p = self.place_mode(id, true)?;
@@ -257,9 +405,9 @@ impl Machine<'_> {
         self.place_mode(id, false)
     }
     fn place_mode(&mut self, id: ExprId, allow_end: bool) -> Eval<Place> {
-        self.enter()?;
+        self.budget.enter()?;
         let p = self.place_inner(self.arena.expr(id), allow_end);
-        self.depth -= 1;
+        self.budget.depth -= 1;
         p
     }
     // Preserve the array bound across the explicit decay inserted by
@@ -315,11 +463,19 @@ impl Machine<'_> {
                 } else {
                     self.address(base)?
                 };
-                let off = self
-                    .types
-                    .field_offset(record, field_idx)
+                self.checked_offset(&addr, 0, self.layout(record)?.total_size)?;
+                let field = self
+                    .layout(record)?
+                    .fields
+                    .get(field_idx as usize)
                     .ok_or(Error::OutOfBounds)?;
-                self.offset(addr, off.into(), 1)?
+                let union = self
+                    .types
+                    .record_def(record)
+                    .kind
+                    .is_union()
+                    .then_some((record, field_idx));
+                self.subobject(addr, field.byte_offset, field.size, union)?
             }
             E::BitfieldAccess {
                 base,
@@ -346,7 +502,7 @@ impl Machine<'_> {
                 let addr = if self.types.is_pointer(base_ty) {
                     self.expr(base)?
                 } else {
-                    self.address(base)?
+                    self.array_start(base)?
                 };
                 let n = self.expr(index)?.as_i128().ok_or(Error::OutOfBounds)?;
                 self.check_index(base, n, allow_end)?;
@@ -381,9 +537,22 @@ impl Machine<'_> {
         };
         Ok(Place::new(addr))
     }
+    fn access<'p>(&self, p: &'p Place, target: Ty) -> Eval<Access<'p>> {
+        let extent = match p.bit {
+            Some((r, _)) => self.layout(r)?.total_size,
+            None => self.types.size_of(self.types.non_ref_unqualified(target)),
+        };
+        self.checked_offset(&p.addr, 0, extent)?;
+        Ok(Access {
+            target,
+            bit: p.bit,
+            unions: p.addr.unions(),
+        })
+    }
     pub(super) fn read(&mut self, p: Place, ty: Ty) -> Eval<V> {
         self.check_access(ty)?;
-        let v = match p.addr {
+        let access = self.access(&p, ty)?;
+        let v = match *p.addr.base_address() {
             V::Local(key, off) => {
                 let obj = self
                     .storage
@@ -392,7 +561,7 @@ impl Machine<'_> {
                     .find(|o| o.key == key)
                     .ok_or(Error::OutOfBounds)?;
                 self.cx
-                    .locate(&mut obj.value, obj.ty, off as u64, ty, p.bit)?
+                    .locate(&mut obj.value, obj.ty, off as u64, access, None)?
                     .clone()
             }
             V::Global(d, off) => {
@@ -400,7 +569,7 @@ impl Machine<'_> {
                     return reject("function is not an object");
                 };
                 let mut v = self.global(d)?;
-                self.locate(&mut v, root, off as u64, ty, p.bit)?.clone()
+                self.locate(&mut v, root, off as u64, access, None)?.clone()
             }
             V::StringLit(id, off) if self.types.size_of(ty) == 1 => self.integer(
                 ty,
@@ -417,7 +586,8 @@ impl Machine<'_> {
     }
     pub(super) fn write(&mut self, p: Place, ty: Ty, mut v: V) -> Eval<V> {
         self.check_access(ty)?;
-        let V::Local(key, off) = p.addr else {
+        let access = self.access(&p, ty)?;
+        let V::Local(key, off) = *p.addr.base_address() else {
             return reject("write to non-local object");
         };
         if let Some((r, n)) = p.bit {
@@ -435,12 +605,16 @@ impl Machine<'_> {
             .rev()
             .find(|o| o.key == key)
             .ok_or(Error::OutOfBounds)?;
-        if self.cx.types.top_quals(ty).is_const() || self.cx.types.top_quals(obj.ty).is_const() {
+        if self.cx.types.top_quals(ty).is_const() {
             return reject("write to const object");
         }
-        *self
-            .cx
-            .locate(&mut obj.value, obj.ty, off as u64, ty, p.bit)? = v.clone();
+        *self.cx.locate(
+            &mut obj.value,
+            obj.ty,
+            off as u64,
+            access,
+            Some(&mut self.budget),
+        )? = v.clone();
         Ok(v)
     }
     pub(super) fn member(
@@ -470,14 +644,18 @@ impl Machine<'_> {
             .clone()
             .initialized()?)
     }
+}
 
-    pub(super) fn empty_value(&mut self, ty: Ty, zero: bool) -> Eval<V> {
-        self.enter()?;
-        let result = self.empty_inner(ty, zero);
-        self.depth -= 1;
+impl CirConstEval<'_> {
+    // Both declarations and activation of a nested union member use the
+    // same bounded creation of uninitialized aggregate storage.
+    fn empty(&self, ty: Ty, zero: bool, budget: &mut Budget) -> Result<V> {
+        budget.enter()?;
+        let result = self.empty_inner(ty, zero, budget);
+        budget.depth -= 1;
         result
     }
-    fn empty_inner(&mut self, ty: Ty, zero: bool) -> Eval<V> {
+    fn empty_inner(&self, ty: Ty, zero: bool, budget: &mut Budget) -> Result<V> {
         Ok(match self.kind(ty) {
             CirType::Array { elem, len: Some(_) } | CirType::Vector { elem, .. } => {
                 let n = match self.kind(ty) {
@@ -485,17 +663,17 @@ impl Machine<'_> {
                     CirType::Vector { lanes, .. } => lanes.into(),
                     _ => unreachable!(),
                 };
-                if n > self.remaining {
-                    return Err(Error::StepLimit.into());
+                if n > budget.remaining {
+                    return Err(Error::StepLimit);
                 }
                 V::Array(
                     (0..n)
-                        .map(|_| self.empty_value(elem, zero))
-                        .collect::<Eval<_>>()?,
+                        .map(|_| self.empty(elem, zero, budget))
+                        .collect::<Result<_>>()?,
                 )
             }
             CirType::Record(record_id) => {
-                let layout = self.cx.layout(record_id)?;
+                let layout = self.layout(record_id)?;
                 let mut fields = Vec::new();
                 let union = self.types.record_def(record_id).kind.is_union();
                 let mut active = false;
@@ -505,14 +683,14 @@ impl Machine<'_> {
                         V::Uninit
                     } else {
                         active = true;
-                        self.empty_value(layout.member_type(n).unwrap(), zero)?
+                        self.empty(layout.member_type(n).unwrap(), zero, budget)?
                     });
                 }
                 V::Record { record_id, fields }
             }
             CirType::Complex { .. } => {
                 let elem = self.types.complex_element_ty(ty).unwrap();
-                let v = self.empty_value(elem, zero)?;
+                let v = self.empty(elem, zero, budget)?;
                 V::complex(v.clone(), v)
             }
             _ if !zero => V::Uninit,
@@ -524,6 +702,12 @@ impl Machine<'_> {
             CirType::Array { len: None, .. } => V::Array(vec![]),
             _ => self.integer(ty, 0)?,
         })
+    }
+}
+
+impl Machine<'_> {
+    pub(super) fn empty_value(&mut self, ty: Ty, zero: bool) -> Eval<V> {
+        Ok(self.cx.empty(ty, zero, &mut self.budget)?)
     }
     pub(super) fn reference(&mut self, e: ExprId, ty: Ty) -> Eval<V> {
         if self.arena.expr(e).value_cat.is_glvalue() {
@@ -542,7 +726,7 @@ impl Machine<'_> {
         if let (CirType::Array { elem, len: Some(n) }, E::StringLit(id)) =
             (self.kind(ty), self.arena.expr(e).kind)
         {
-            self.charge(n)?;
+            self.budget.charge(n)?;
             let bytes = self.arena.get_bytes(id);
             let width = self.types.size_of(elem) as usize;
             if !matches!(width, 1 | 2 | 4) {
@@ -643,6 +827,7 @@ impl CirConstEval<'_> {
         if end > out.bytes.len() as u64 {
             return Err(Error::OutOfBounds);
         }
+        let value = value.base_address();
         match (self.kind(ty), value) {
             (
                 CirType::Ptr { .. } | CirType::Int { .. } | CirType::Func(_),

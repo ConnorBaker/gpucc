@@ -799,3 +799,584 @@ fn every_compound_assignment_uses_the_promoted_value_then_converts_for_store() {
     assert_eq!(eval.eval_expr(root), Ok(V::int(255, 8, false)));
     assert_eq!(eval.eval_expr(rollover), Ok(V::int(0, 8, false)));
 }
+
+#[test]
+fn assigning_a_union_bitfield_switches_the_active_member() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let (record, ty) = t
+        .register_record(RecordSpec::c_union(
+            None,
+            vec![
+                M::bitfield(Some("u"), T::U32, 5),
+                M::bitfield(Some("s"), T::I32, 3),
+            ],
+        ))
+        .unwrap();
+    let five = a.int_lit(5, T::I32, SP);
+    let init = list(a, ty, &[(InitDesignator::Positional, five)]);
+    let (base, decl) = local(a, ty, init);
+    let [u, s] = [(0, T::U32), (1, T::I32)].map(|(bitfield_idx, ty)| {
+        e(
+            a,
+            ty,
+            E::BitfieldAccess {
+                base,
+                record,
+                bitfield_idx,
+                is_arrow: false,
+            },
+        )
+    });
+    let write = assign(a, AssignOp::Assign, s, five);
+    let inactive = stmt_expr(a, &[decl, write], u);
+    let active = stmt_expr(a, &[decl, write], s);
+    let object = stmt_expr(a, &[decl, write], base);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(active), Ok(V::i32(-3)));
+    assert_eq!(ev.eval_expr(inactive), Err(ErrKind::Uninitialized));
+    assert_eq!(ev.eval_initializer(ty, object).unwrap().bytes, [5, 0, 0, 0]);
+}
+
+#[test]
+fn a_saved_one_past_pointer_must_not_alias_the_next_struct_member() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let array = t.intern_array(T::I32, Some(2));
+    let ptr = t.intern_ptr(T::I32);
+    let (record, ty) = t
+        .register_record(RecordSpec::c_struct(
+            None,
+            vec![M::field("arr", array), M::field("next", T::I32)],
+        ))
+        .unwrap();
+    let zero = list(a, ty, &[]);
+    let (obj, decl) = local(a, ty, zero);
+    let arr = e(
+        a,
+        array,
+        E::MemberAccess {
+            base: obj,
+            record,
+            field_idx: 0,
+            is_arrow: false,
+        },
+    );
+    let base = cast(a, ptr, CastKind::ArrayToPtrDecay, arr);
+    let [one, two] = [1, 2].map(|n| a.int_lit(n, T::I32, SP));
+    let end = e(a, T::I32, E::Subscript { base, index: two });
+    let addr = unary(a, ptr, UnaryOp::AddrOf, end);
+    let (saved, save) = local(a, ptr, addr);
+    let past = unary(a, T::I32, UnaryOp::Deref, saved);
+    let store = assign(a, AssignOp::Assign, past, one);
+    let read = stmt_expr(a, &[decl, save], past);
+    let write = stmt_expr(a, &[decl, save, store], one);
+    let back = bin(a, ptr, BinOp::Sub, saved, one);
+    let last = unary(a, T::I32, UnaryOp::Deref, back);
+    let valid = stmt_expr(a, &[decl, save], last);
+    let distance = e(
+        a,
+        T::I64,
+        E::PtrDiff {
+            lhs: saved,
+            rhs: base,
+            stride: 4,
+        },
+    );
+    let diff = stmt_expr(a, &[decl, save], distance);
+    let beyond = bin(a, ptr, BinOp::Add, saved, one);
+    let bad = bin(a, T::I32, BinOp::Comma, beyond, one);
+    let out = stmt_expr(a, &[decl, save], bad);
+    let before = bin(a, ptr, BinOp::Sub, base, one);
+    let negative = bin(a, T::I32, BinOp::Comma, before, one);
+    let underflow = stmt_expr(a, &[decl], negative);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(valid), Ok(V::i32(0)));
+    assert_eq!(ev.eval_expr(diff).unwrap().as_i128(), Some(2));
+    for root in [read, write, out, underflow] {
+        assert_eq!(ev.eval_expr(root), Err(ErrKind::OutOfBounds));
+    }
+}
+
+#[test]
+fn assigning_an_ordinary_union_member_deactivates_the_bitfield() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let (record, ty) = t
+        .register_record(RecordSpec::c_union(
+            None,
+            vec![
+                M::bitfield(Some("flag"), T::U32, 1),
+                M::field("word", T::U32),
+            ],
+        ))
+        .unwrap();
+    let init = list(a, ty, &[]);
+    let (base, decl) = local(a, ty, init);
+    let word = e(
+        a,
+        T::U32,
+        E::MemberAccess {
+            base,
+            record,
+            field_idx: 0,
+            is_arrow: false,
+        },
+    );
+    let one = a.uint_lit(1, T::U32, SP);
+    let store = assign(a, AssignOp::Assign, word, one);
+    let value = stmt_expr(a, &[decl, store], base);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(
+        ev.eval_expr(value),
+        Ok(V::Record {
+            record_id: record,
+            fields: vec![V::Uninit, V::int(1, 32, false)]
+        })
+    );
+}
+
+#[test]
+fn local_algebraic_folding_preserves_volatile_and_atomic_reads() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    for q in [TypeQuals::VOLATILE, TypeQuals::ATOMIC] {
+        let ty = t.intern_qualified(T::I32, q);
+        let var = a.fresh_temp_var("observable", ty, SP);
+        let obj = e(a, ty, E::VarRef(var));
+        let read = cast(a, T::I32, CastKind::LValueToRValue, obj);
+        let zero = a.int_lit(0, T::I32, SP);
+        for op in [BinOp::Mul, BinOp::BitAnd, BinOp::Comma] {
+            let root = bin(a, T::I32, op, read, zero);
+            let result = ConstFoldPass::new(&t).fold_expr(a, root);
+            assert_eq!(result, root, "{op:?} {q:?}");
+        }
+    }
+}
+
+#[test]
+fn one_past_an_array_of_records_is_not_a_base_for_the_first_member() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let (record, ty) = t
+        .register_record(RecordSpec::c_struct(None, vec![M::field("first", T::I32)]))
+        .unwrap();
+    let array = t.intern_array(ty, Some(1));
+    let name = a.intern_str("data");
+    let g = a.push_decl(CirDecl::GlobalVar {
+        name,
+        ty: array,
+        addr_space: AddrSpace::Default,
+        init: None,
+        is_const: false,
+        is_tls: false,
+        linkage: Linkage::Internal,
+        align_override: None,
+        span: SP,
+    });
+    let obj = e(a, array, E::GlobalRef(g));
+    let base = cast(a, t.intern_ptr(ty), CastKind::ArrayToPtrDecay, obj);
+    let index = a.int_lit(1, T::I32, SP);
+    let past = e(a, ty, E::Subscript { base, index });
+    let addr = unary(a, t.intern_ptr(ty), UnaryOp::AddrOf, past);
+    let member = e(
+        a,
+        T::I32,
+        E::MemberAccess {
+            base: past,
+            record,
+            field_idx: 0,
+            is_arrow: false,
+        },
+    );
+    let invalid = unary(a, t.intern_ptr(T::I32), UnaryOp::AddrOf, member);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(addr), Ok(V::Global(g, 4)));
+    assert_eq!(ev.eval_expr(invalid), Err(ErrKind::OutOfBounds));
+}
+
+#[test]
+fn overlapping_union_members_do_not_alias_via_saved_addresses() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let (record, ty) = t
+        .register_record(RecordSpec::c_union(
+            None,
+            vec![M::field("x", T::I32), M::field("y", T::I32)],
+        ))
+        .unwrap();
+    let init = list(a, ty, &[]);
+    let (base, decl) = local(a, ty, init);
+    let [x, y] = [0, 1].map(|field_idx| {
+        e(
+            a,
+            T::I32,
+            E::MemberAccess {
+                base,
+                record,
+                field_idx,
+                is_arrow: false,
+            },
+        )
+    });
+    let ptr = t.intern_ptr(T::I32);
+    let addr = unary(a, ptr, UnaryOp::AddrOf, y);
+    let (saved, save) = local(a, ptr, addr);
+    let indirect = unary(a, T::I32, UnaryOp::Deref, saved);
+    let one = a.int_lit(1, T::I32, SP);
+    let store = assign(a, AssignOp::Assign, indirect, one);
+    let inactive = stmt_expr(a, &[decl, save], indirect);
+    let active = stmt_expr(a, &[decl, save, store], y);
+    let old = stmt_expr(a, &[decl, save, store], x);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(inactive), Err(ErrKind::Uninitialized));
+    assert_eq!(ev.eval_expr(active), Ok(V::i32(1)));
+    assert_eq!(ev.eval_expr(old), Err(ErrKind::Uninitialized));
+}
+
+#[test]
+fn decay_of_a_row_retains_its_own_array_bound() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let row = t.intern_array(T::I32, Some(2));
+    let matrix = t.intern_array(row, Some(2));
+    let ptr = t.intern_ptr(T::I32);
+    let init = list(a, matrix, &[]);
+    let (base, decl) = local(a, matrix, init);
+    let rows = cast(a, t.intern_ptr(row), CastKind::ArrayToPtrDecay, base);
+    let [zero, two] = [0, 2].map(|n| a.int_lit(n, T::I32, SP));
+    let first = e(
+        a,
+        row,
+        E::Subscript {
+            base: rows,
+            index: zero,
+        },
+    );
+    let data = cast(a, ptr, CastKind::ArrayToPtrDecay, first);
+    let end = bin(a, ptr, BinOp::Add, data, two);
+    let invalid = unary(a, T::I32, UnaryOp::Deref, end);
+    let read = stmt_expr(a, &[decl], invalid);
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(read), Err(ErrKind::OutOfBounds));
+}
+
+#[test]
+fn writing_a_nested_bitfield_starts_the_new_union_member_lifetime() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let (inner, bit_ty) = t
+        .register_record(RecordSpec::c_struct(
+            None,
+            vec![M::bitfield(Some("value"), T::I32, 4)],
+        ))
+        .unwrap();
+    let (record, ty) = t
+        .register_record(RecordSpec::c_union(
+            None,
+            vec![M::field("word", T::U32), M::field("bits", bit_ty)],
+        ))
+        .unwrap();
+    let init = list(a, ty, &[]);
+    let (base, decl) = local(a, ty, init);
+    let bits = e(
+        a,
+        bit_ty,
+        E::MemberAccess {
+            base,
+            record,
+            field_idx: 1,
+            is_arrow: false,
+        },
+    );
+    let field = e(
+        a,
+        T::I32,
+        E::BitfieldAccess {
+            base: bits,
+            record: inner,
+            bitfield_idx: 0,
+            is_arrow: false,
+        },
+    );
+    let val = a.int_lit(14, T::I32, SP);
+    let store = assign(a, AssignOp::Assign, field, val);
+    let result = stmt_expr(a, &[decl, store], field);
+    assert_eq!(CirConstEval::new(&t, a).eval_expr(result), Ok(V::i32(-2)));
+}
+
+#[test]
+fn unevaluated_faults_cost_no_steps_and_do_not_prevent_folding() {
+    let t = T::default();
+    let a = &mut CirArena::new();
+    let [zero, one, answer, max] = [0, 1, 42, i32::MAX].map(|n| a.int_lit(n.into(), T::I32, SP));
+    let div = bin(a, T::I32, BinOp::Div, one, zero);
+    let overflow = bin(a, T::I32, BinOp::Add, max, one);
+    let and = bin(a, T::I32, BinOp::LogicalAnd, zero, div);
+    let or = bin(a, T::I32, BinOp::LogicalOr, one, overflow);
+    let select = e(
+        a,
+        T::I32,
+        E::Select {
+            cond: one,
+            then_expr: answer,
+            else_expr: div,
+        },
+    );
+    let size = e(a, T::U64, E::SizeOfExpr(div));
+    for (id, value, steps) in [
+        (and, V::i32(0), 2),
+        (or, V::i32(1), 2),
+        (select, V::i32(42), 3),
+        (size, V::int(4, 64, false), 1),
+    ] {
+        let ev = CirConstEval::new(&t, a);
+        assert_eq!(
+            ev.with_step_budget(steps - 1).eval_expr(id),
+            Err(ErrKind::StepLimit)
+        );
+        assert_eq!(ev.with_step_budget(steps).eval_expr(id), Ok(value.clone()));
+        let folded = ConstFoldPass::new(&t).fold_expr(a, id);
+        assert_eq!(
+            CirConstEval::new(&t, a)
+                .with_step_budget(1)
+                .eval_expr(folded),
+            Ok(value)
+        );
+    }
+    let ev = CirConstEval::new(&t, a);
+    assert_eq!(ev.eval_expr(div), Err(ErrKind::DivisionByZero));
+    assert_eq!(ev.eval_expr(overflow), Err(ErrKind::SignedOverflow));
+}
+
+#[test]
+fn switch_break_in_while_and_continue_in_for_have_distinct_destinations() {
+    let t = T::default();
+    let a = &mut CirArena::new();
+    let [zero, one, three] = [0, 1, 3].map(|n| a.int_lit(n, T::I32, SP));
+    let (i, init) = local(a, T::I32, zero);
+    let (count, start) = local(a, T::I32, zero);
+    let cond = bin(a, T::BOOL, BinOp::Lt, i, three);
+    let step = unary(a, T::I32, UnaryOp::PostInc, i);
+    let stop = a.push_stmt(S::Break, SP);
+    let skip = a.push_stmt(S::Continue, SP);
+    let inc = assign(a, AssignOp::AddAssign, count, one);
+    let next = a.push_stmt(S::Expr(step), SP);
+    for is_for in [false, true] {
+        let body = a.push_stmt_slice(&[if is_for { skip } else { stop }]);
+        let cases = a.push_switch_cases(&[SwitchCase {
+            value: Some(1),
+            body,
+        }]);
+        let switch = a.push_stmt(S::Switch { cond: i, cases }, SP);
+        let loop_stmt = if is_for {
+            let body = scope(a, &[switch, inc]);
+            a.push_stmt(
+                S::For {
+                    init: None,
+                    cond: Some(cond),
+                    step: Some(step),
+                    body,
+                },
+                SP,
+            )
+        } else {
+            let body = scope(a, &[switch, inc, next]);
+            a.push_stmt(
+                S::While {
+                    cond,
+                    body,
+                    is_do_while: false,
+                },
+                SP,
+            )
+        };
+        let root = stmt_expr(a, &[init, start, loop_stmt], count);
+        let ev = CirConstEval::new(&t, a);
+        assert_eq!(
+            ev.with_step_budget(15).eval_expr(root),
+            Err(ErrKind::StepLimit)
+        );
+        assert_eq!(
+            ev.with_step_budget(100).eval_expr(root),
+            Ok(V::i32(if is_for { 2 } else { 3 }))
+        );
+    }
+}
+
+#[test]
+fn shared_bitfield_unit_and_zero_width_barrier_match_assignment_bytes() {
+    for cfg in [
+        TargetLayoutConfig::aapcs64(),
+        TargetLayoutConfig::sysv_amd64(),
+    ] {
+        let mut t = T::new(cfg);
+        let a = &mut CirArena::new();
+        let (record, ty) = t
+            .register_record(RecordSpec::c_struct(
+                None,
+                vec![
+                    M::bitfield(Some("lo"), T::I32, 5),
+                    M::bitfield(Some("mid"), T::U32, 9),
+                    M::bitfield(None, T::U32, 0),
+                    M::bitfield(Some("hi"), T::I32, 3),
+                ],
+            ))
+            .unwrap();
+        let values = [0x33, -2, 15].map(|n| a.int_lit(n, T::I32, SP));
+        let direct = list(a, ty, &values.map(|x| (InitDesignator::Positional, x)));
+        let empty = list(a, ty, &[]);
+        let (base, decl) = local(a, ty, empty);
+        let mut body = vec![decl];
+        for (idx, (ty, rhs)) in [T::I32, T::U32, T::I32].into_iter().zip(values).enumerate() {
+            let lhs = e(
+                a,
+                ty,
+                E::BitfieldAccess {
+                    base,
+                    record,
+                    bitfield_idx: idx as u32,
+                    is_arrow: false,
+                },
+            );
+            body.push(assign(a, AssignOp::Assign, lhs, rhs));
+        }
+        let assigned = stmt_expr(a, &body, base);
+        let ev = CirConstEval::new(&t, a);
+        for root in [assigned, direct] {
+            assert_eq!(
+                ev.eval_expr(root),
+                Ok(V::Record {
+                    record_id: record,
+                    fields: vec![V::i32(-13), V::int(510, 32, false), V::i32(-1)]
+                })
+            );
+            assert_eq!(
+                ev.eval_initializer(ty, root).unwrap().bytes,
+                [0xd3, 0x3f, 0, 0, 7, 0, 0, 0]
+            );
+        }
+    }
+}
+
+#[test]
+fn binary128_ties_subnormals_nan_and_signed_zero_through_typed_cir() {
+    use BinOp::*;
+    let t = T::default();
+    let a = &mut CirArena::new();
+    const U: u128 = 1 << 112;
+    const SIGN: u128 = 1 << 127;
+    let one = 0x3fff * U;
+    let half_ulp = one - 113 * U;
+    let nan = 0x7fff * U + U / 2 + 1;
+    for (op, x, y, expected) in [
+        (Add, one, half_ulp - 1, one),
+        (Add, one, half_ulp, one),
+        (Add, one, half_ulp + 1, one + 1),
+        (Add, one + 1, half_ulp, one + 2),
+        (Sub, U, U - 1, 1),
+        (Add, U - 1, 1, U),
+        (Div, 1, one + U, 0),
+        (Div, 3, one + U, 2),
+        (Mul, SIGN | 1, one - U, SIGN),
+        (Mul, SIGN, one, SIGN),
+        (Div, SIGN, SIGN | one, 0),
+        (Add, SIGN, SIGN, SIGN),
+    ] {
+        let [x, y] = [x, y].map(|raw| e(a, T::F128, E::FloatLit(raw)));
+        let result = bin(a, T::F128, op, x, y);
+        let ev = CirConstEval::new(&t, a);
+        assert_eq!(ev.eval_expr(result), Ok(V::F128(expected)));
+        assert_eq!(
+            ev.eval_initializer(T::F128, result).unwrap().bytes,
+            expected.to_le_bytes()
+        );
+    }
+    let [q, x, pos, neg] = [nan, one, 0, SIGN].map(|raw| e(a, T::F128, E::FloatLit(raw)));
+    for (op, l, r, want) in [
+        (Eq, q, q, false),
+        (Ne, q, q, true),
+        (Lt, q, x, false),
+        (Le, x, q, false),
+        (Gt, q, x, false),
+        (Ge, x, q, false),
+        (Eq, pos, neg, true),
+    ] {
+        let result = bin(a, T::BOOL, op, l, r);
+        assert_eq!(
+            CirConstEval::new(&t, a).eval_expr(result),
+            Ok(V::Bool(want))
+        );
+    }
+}
+
+#[test]
+fn binary128_integer_boundary_rounding_and_overflow() {
+    let t = T::default();
+    let a = &mut CirArena::new();
+    let pow = |exp: u128| (0x3fff + exp) << 112;
+    let sign = 1u128 << 127;
+    for (ty, n, bits) in [
+        (T::I128, sign, sign | pow(127)),
+        (T::I128, sign - 1, pow(127)),
+        (T::U128, u128::MAX, pow(128)),
+        (T::U128, sign + 16384, pow(127)),
+        (T::U128, sign + 16385, pow(127) + 1),
+        (T::U128, sign + 49152, pow(127) + 2),
+    ] {
+        let n = a.uint_lit(n, ty, SP);
+        let fp = cast(a, T::F128, CastKind::IntToFloat, n);
+        assert_eq!(CirConstEval::new(&t, a).eval_expr(fp), Ok(V::F128(bits)));
+    }
+    for (ty, bits, want) in [
+        (T::I128, sign | pow(127), Some(sign)),
+        (T::I128, pow(127), None),
+        (T::I128, sign | (pow(127) + 1), None),
+        (T::U128, pow(128), None),
+        (T::U128, pow(128) - 1, Some(u128::MAX - 32767)),
+        (T::U128, sign | (pow(0) - 1), Some(0)),
+        (T::U128, sign | pow(0), None),
+        (T::I128, 0x7fff << 112, None),
+        (T::U128, (0x7fff << 112) | 1, None),
+    ] {
+        let fp = e(a, T::F128, E::FloatLit(bits));
+        let result = cast(a, ty, CastKind::FloatToInt, fp);
+        assert_eq!(
+            CirConstEval::new(&t, a).eval_expr(result),
+            want.map(|raw| V::int(raw, 128, ty == T::I128))
+                .ok_or(ErrKind::SignedOverflow)
+        );
+    }
+}
+
+#[test]
+fn arithmetic_on_a_pointer_to_an_expired_array_is_rejected() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let array = t.intern_array(T::I32, Some(1));
+    let ptr = t.intern_ptr(T::I32);
+    let init = list(a, array, &[]);
+    let (data, decl) = local(a, array, init);
+    let first = cast(a, ptr, CastKind::ArrayToPtrDecay, data);
+    let expired = stmt_expr(a, &[decl], first);
+    let one = a.int_lit(1, T::I32, SP);
+    let next = bin(a, ptr, BinOp::Add, expired, one);
+    let hidden = bin(a, T::I32, BinOp::Comma, next, one);
+    let ev = CirConstEval::new(&t, a);
+    assert!(ev.eval_expr(expired).is_err());
+    assert_eq!(ev.eval_expr(hidden), Err(ErrKind::OutOfBounds));
+}
+
+#[test]
+fn absolute_integer_addresses_cannot_be_folded_as_unscaled_integer_addition() {
+    let mut t = T::default();
+    let a = &mut CirArena::new();
+    let ptr = t.intern_ptr(T::I32);
+    let raw = a.int_lit(0x1000, T::I64, SP);
+    let p = cast(a, ptr, CastKind::IntToPtr, raw);
+    let one = a.int_lit(1, T::I64, SP);
+    let add = bin(a, ptr, BinOp::Add, p, one);
+    let ev = CirConstEval::new(&t, a);
+    // No enclosing object or valid bounds are known for this address.
+    assert!(matches!(ev.eval_expr(add), Err(ErrKind::NotConstant(_))));
+}

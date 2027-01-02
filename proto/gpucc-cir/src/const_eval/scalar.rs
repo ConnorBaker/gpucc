@@ -64,7 +64,7 @@ impl V {
             V::F128(x) => x << 1 != 0,
             V::Complex { real, imag } => real.truth()? || imag.truth()?,
             V::NullPtr => false,
-            V::Global(..) | V::StringLit(..) | V::Local(..) => true,
+            V::Global(..) | V::StringLit(..) | V::Local(..) | V::Subobject(_) => true,
             _ => return Err(Error::NotConstant("expected scalar condition")),
         })
     }
@@ -75,8 +75,12 @@ impl V {
             Ok(self)
         }
     }
-    pub(super) fn finish(self, types: &Types) -> Eval<Self> {
-        fn check(v: &V, types: &Types) -> Result<()> {
+    pub(super) fn finish(mut self, types: &Types) -> Eval<Self> {
+        fn check(v: &mut V, types: &Types) -> Result<()> {
+            // Public constants carry a relocation, not evaluator-local bounds.
+            if let V::Subobject(_) = v {
+                *v = v.base_address().clone();
+            }
             match v {
                 V::Local(..) => Err(Error::NotConstant(
                     "address of automatic storage escapes constant evaluation",
@@ -86,13 +90,13 @@ impl V {
                     check(real, types)?;
                     check(imag, types)
                 }
-                V::Array(v) => v.iter().try_for_each(|v| check(v, types)),
+                V::Array(v) => v.iter_mut().try_for_each(|v| check(v, types)),
                 V::Record { fields, record_id } => {
                     let l = types
                         .record_layout(*record_id)
                         .ok_or(Error::Uninitialized)?;
                     let union = types.record_def(*record_id).kind.is_union();
-                    for (v, &m) in fields.iter().zip(&l.member_order) {
+                    for (v, &m) in fields.iter_mut().zip(&l.member_order) {
                         if union && *v == V::Uninit
                             || matches!(m, Member::Bitfield(i) if l.bitfields[i as usize].name.is_none())
                         {
@@ -105,7 +109,7 @@ impl V {
                 _ => Ok(()),
             }
         }
-        check(&self, types)?;
+        check(&mut self, types)?;
         Ok(self)
     }
     fn magnitude(&self) -> Result<(bool, u128)> {
@@ -174,7 +178,7 @@ impl V {
                 return Ok((op == Eq) == (a.compare(b, Eq)? && c.compare(d, Eq)?));
             }
             _ if self.is_pointer() && b.is_pointer() && matches!(op, Eq | Ne) => {
-                return Ok((self == b) == (op == Eq));
+                return Ok((self.base_address() == b.base_address()) == (op == Eq));
             }
             _ => Some(self.distance(b)?.cmp(&0)),
         };

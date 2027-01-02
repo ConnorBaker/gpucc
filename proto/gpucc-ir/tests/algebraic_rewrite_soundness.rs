@@ -346,3 +346,241 @@ fn optimizer_uses_real_cfg_and_preserves_side_effects() {
     rewrite_mir(&mut fp, &SequentialBackend).unwrap();
     assert_eq!(fp.insts[2].op, Add);
 }
+
+#[test]
+fn cancelling_reassociated_sum_can_feed_a_new_literal_to_the_next_use() {
+    // ((x + 2) + 3) - x: reassociation introduces a fresh vreg holding 5.
+    // Cancellation copies that vreg, then copy propagation feeds it to Add.
+    let r = check_words(
+        &[
+            int(1, 2),
+            op(2, Add, 0, 1),
+            int(3, 3),
+            op(4, Add, 2, 3),
+            op(5, Sub, 4, 0),
+            op(6, Add, 5, 1),
+        ],
+        7,
+        BOUNDARY_VALUES,
+        &[0],
+    );
+    assert_eq!(r.insts.last(), Some(&int(6, 7)));
+}
+
+#[test]
+fn dce_keeps_an_in_place_word_operation_that_cleans_a_dirty_upper_half() {
+    use gpucc_ir::mir::MirType::{I8, I16};
+    for ty in [I8, I16, I32, U32] {
+        let mut f = function(
+            [vec![
+                MirInst::const_int(1, ty, 0),
+                inst(ty, 0, Add, 0, 1),
+                int(2, 17),
+                op(3, Add, 0, 2),
+                op(NO_VREG, Ret, 3, 0),
+            ]],
+            4,
+        );
+        optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+        let mut regs = vec![0; f.vreg_types.len()];
+        regs[0] = 0xdead_beef_8000_0003;
+        let mut mem = Default::default();
+        let (ret, body) = f.insts.split_last().unwrap();
+        for &i in body {
+            step(i, &mut regs, &mut mem);
+        }
+        assert_eq!(
+            regs[ret.src0 as usize], 0x8000_0014,
+            "{ty:?}: {:?}",
+            f.insts
+        );
+    }
+}
+
+#[test]
+fn signed_float_conversions_outside_the_destination_range_are_target_dependent() {
+    for ty in [I32, I64] {
+        let limit = if ty == I32 {
+            2147483648.0
+        } else {
+            9223372036854775808.0
+        };
+        for x in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            limit,
+            -2.0 * limit,
+        ] {
+            let mut f = function(
+                [vec![MirInst::const_f64(0, x), inst(ty, 1, F64ToSI, 0, 0)]],
+                2,
+            );
+            let flow = rewrite_mir(&mut f, &SequentialBackend).unwrap();
+            assert_eq!(f.insts[1].op, F64ToSI, "{ty:?} {x}");
+            assert!(
+                flow.definition(1)
+                    .known_bits()
+                    .unwrap()
+                    .as_constant()
+                    .is_none()
+            );
+        }
+        for x in [-limit, -1.75, -0.0, 42.99] {
+            let mut f = function(
+                [vec![MirInst::const_f64(0, x), inst(ty, 1, F64ToSI, 0, 0)]],
+                2,
+            );
+            rewrite_mir(&mut f, &SequentialBackend).unwrap();
+            assert_eq!(f.insts[1], MirInst::const_int(1, ty, x as i64));
+        }
+    }
+}
+
+#[test]
+fn coalescing_must_not_remove_the_word_boundary_after_an_opaque_call() {
+    let mut f = function(
+        [vec![
+            inst(I32, 0, Call, 0, 0),
+            inst(I32, 1, Copy, 0, 0),
+            int(2, 17),
+            op(3, Add, 1, 2),
+            op(NO_VREG, Ret, 3, 0),
+        ]],
+        4,
+    );
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    let mut regs = vec![0; f.vreg_types.len()];
+    let mut mem = Default::default();
+    for &i in &f.insts {
+        match i.op {
+            Call => regs[i.dst as usize] = 0xfeed_beef_abcd_1234,
+            Ret => assert_eq!(regs[i.src0 as usize], 0xabcd_1245),
+            _ => step(i, &mut regs, &mut mem),
+        }
+    }
+}
+
+#[test]
+fn narrow_negative_immediates_consumed_at_full_width_use_zero_extended_bits() {
+    let mut f = function(
+        [vec![
+            op(0, Param, 0, 0),
+            MirInst::const_int(1, I32, -1),
+            op(2, Add, 0, 1),
+            op(NO_VREG, Ret, 2, 0),
+        ]],
+        3,
+    );
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    // AArch64 may encode an immediate directly from const_int_val(),
+    // bypassing the zero-extending W-register write entirely.
+    let rhs = f.insts.iter().find(|i| i.op == Add).unwrap().src1;
+    let imm = f.insts.iter().find(|i| i.dst == rhs).unwrap();
+    assert_eq!(imm.const_int_val(), i64::from(u32::MAX));
+}
+
+#[test]
+fn full_width_redefinition_later_does_not_hide_a_narrow_use_boundary() {
+    let mut f = function(
+        [vec![
+            MirInst::const_int(1, I32, 0),
+            inst(I32, 0, Add, 0, 1),
+            int(2, 17),
+            op(3, Add, 0, 2),
+            op(0, Copy, 3, 0),
+            op(NO_VREG, Ret, 0, 0),
+        ]],
+        4,
+    );
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    let mut regs = vec![0; f.vreg_types.len()];
+    regs[0] = 0xdead_beef_8000_0003;
+    let mut mem = Default::default();
+    for &i in &f.insts {
+        if i.op == Ret {
+            assert_eq!(regs[i.src0 as usize], 0x8000_0014, "{:?}", f.insts);
+        } else {
+            step(i, &mut regs, &mut mem);
+        }
+    }
+}
+
+#[test]
+fn word_extensions_counts_float_sign_and_memory_effects() {
+    use gpucc_ir::mir::{
+        ATOMIC_RMW_CAS, ExecSpace,
+        MirType::{F32, I8, I16, Ptr, Void},
+    };
+    assert_eq!(std::mem::size_of::<MirInst>(), 16);
+    for (ty, ext, n) in [(I8, SExt8, 8), (I16, SExt16, 16), (I32, SExt32To64, 32)] {
+        let sign = 1i64 << (n - 1);
+        let mut f = function(
+            [vec![
+                MirInst::const_int(0, ty, sign | (1i64 << 43)),
+                op(1, ext, 0, 0),
+            ]],
+            2,
+        );
+        rewrite_mir(&mut f, &SequentialBackend).unwrap();
+        assert_eq!(f.insts[1], int(1, -sign));
+    }
+    for (ty, count) in [(I32, 33), (I64, 65)] {
+        let mut f = function(
+            [vec![
+                MirInst::const_int(0, ty, 3),
+                MirInst::const_int(1, ty, count),
+                inst(ty, 2, Shl, 0, 1),
+            ]],
+            3,
+        );
+        for space in [
+            ExecSpace::Device,
+            ExecSpace::HostDevice,
+            ExecSpace::GlobalKernel,
+        ] {
+            f.exec_space = space;
+            rewrite_mir(&mut f, &SequentialBackend).unwrap();
+            assert_eq!(f.insts[2].op, Shl);
+        }
+        f.exec_space = ExecSpace::Host;
+        rewrite_mir(&mut f, &SequentialBackend).unwrap();
+        assert_eq!(f.insts[2], MirInst::const_int(2, ty, 6));
+    }
+    for (ty, zero, sign) in [
+        (F32, inst(F32, 0, ConstF32, 0, 0), 1u64 << 31),
+        (F64, MirInst::const_f64(0, 0.0), 1u64 << 63),
+    ] {
+        let mut f = function(
+            [vec![zero, inst(ty, 1, Neg, 0, 0), inst(ty, 2, Add, 1, 1)]],
+            3,
+        );
+        rewrite_mir(&mut f, &SequentialBackend).unwrap();
+        for i in &f.insts[1..] {
+            assert_eq!(i.op, zero.op);
+            assert_eq!(i.const_int_val() as u64, sign);
+        }
+    }
+    let effects = vec![
+        inst(Ptr, 0, Param, 0, 0),
+        MirInst {
+            aux: 1,
+            ..op(1, Load, 0, 0)
+        },
+        op(2, AtomicLoad, 0, 0),
+        inst(Void, NO_VREG, Fence, 0, 0),
+        op(NO_VREG, AtomicStore, 0, 1),
+        MirInst {
+            aux: ATOMIC_RMW_CAS,
+            ..op(1, AtomicFetchAdd, 0, 2)
+        },
+        MirInst {
+            aux: 1,
+            ..op(3, Load, 0, 0)
+        },
+        ret(),
+    ];
+    let mut f = function([effects.clone()], 4);
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    assert_eq!(f.insts, effects);
+}

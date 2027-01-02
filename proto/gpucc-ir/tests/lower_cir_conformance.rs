@@ -2201,3 +2201,78 @@ fn static_data_uses_checked_cir_before_runtime_simplification() {
         lower_cir_module_to_mir(&p.t, &p.a, TargetArch::X86_64, &SequentialBackend).unwrap_err();
     assert!(error.contains("division by zero"), "{error}");
 }
+
+#[test]
+fn member_one_past_and_negative_integer_relocation_addends() {
+    let mut p = Program::default();
+    let (record, ty) =
+        p.t.register_record(RecordSpec::c_struct(
+            None,
+            vec![M::field("tag", T::U8), M::field("word", T::I32)],
+        ))
+        .unwrap();
+    let arr = p.t.intern_array(T::I32, Some(3));
+    let ip = p.t.intern_ptr(T::I32);
+    let cp = p.t.intern_ptr(T::I8);
+    let obj = p.global("obj", ty, Linkage::Internal, None, false, false);
+    let array = p.global("arr", arr, Linkage::Internal, None, false, false);
+    let base = p.e(E::GlobalRef(obj));
+    let word = p.e(E::MemberAccess {
+        base,
+        record,
+        field_idx: 1,
+        is_arrow: false,
+    });
+    let addr = p.unary(UnaryOp::AddrOf, word);
+    let bytes = p.cast(CastKind::BitCast, addr, cp);
+    let two = p.i(2);
+    let at = p.bin(BinOp::Add, bytes, two);
+    p.global("mid", cp, Linkage::Internal, Some(at), true, false);
+    let arr = p.e(E::GlobalRef(array));
+    let index = p.i(3);
+    let end = p.e(E::Subscript { base: arr, index });
+    let past = p.unary(UnaryOp::AddrOf, end);
+    p.global("end", ip, Linkage::Internal, Some(past), true, false);
+    // Integer address arithmetic is not C array indexing. The object file
+    // must retain the negative byte displacement, not scale it by sizeof(int).
+    let raw = p.cast(CastKind::PtrToInt, past, T::I64);
+    let delta = p.a.int_lit(19, T::I64, SP);
+    let before = p.bin(BinOp::Sub, raw, delta);
+    p.global(
+        "delta",
+        T::I64,
+        Linkage::Internal,
+        Some(before),
+        true,
+        false,
+    );
+    let out = p.lower(TargetArch::AArch64);
+    assert_eq!(out.mir.globals.len(), 5);
+    for (obj, expected) in out.mir.globals[2..]
+        .iter()
+        .zip([("obj", 6), ("arr", 12), ("arr", -7)])
+    {
+        assert_eq!(obj.section, Section::Data);
+        assert_eq!(obj.init_bytes, [0; 8]);
+        assert_eq!(obj.relocs.len(), 1);
+        let reloc = &obj.relocs[0];
+        assert_eq!(reloc.offset, 0);
+        assert_eq!((reloc.symbol.as_str(), reloc.addend), expected);
+    }
+}
+
+#[test]
+fn zero_product_keeps_atomic_read_through_nanopasses_and_mir_dce() {
+    let mut p = Program::default();
+    let atomic = p.t.intern_qualified(T::I32, TypeQuals::ATOMIC);
+    let g = p.global("shared", atomic, Linkage::External, None, false, false);
+    let x = p.e(E::GlobalRef(g));
+    let zero = p.i(0);
+    let lhs = p.bin(BinOp::Mul, x, zero);
+    let ret = p.s(S::Return(Some(lhs)));
+    p.host("observe", T::I32, &[], ret);
+    let out = p.lower(TargetArch::AArch64);
+    let f = &out.mir.funcs[0];
+    assert_eq!(f.insts.iter().filter(|i| i.op == Op::AtomicLoad).count(), 1);
+    assert!(!has(f, Op::Mul));
+}

@@ -1230,6 +1230,26 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
 
 // --- `-O2`-Style Algebraic Constant Folding, Strength Reduction & Pass 5 Dead-Code Pruning ---
 
+// Only mixed-width operands need a guaranteed zeroed upper half. Explicit
+// extensions and shift counts never consume it, unlike e.g. an I64 add.
+fn reads_full_word(f: &MirFunc, i: MirInst, pos: usize) -> bool {
+    use MirOp::*;
+    match i.op {
+        SExt8 | SExt16 | SExt32To64 | ZExt8 | ZExt16 | ZExt32To64 => false,
+        Shl | LShr | AShr if pos == 1 => false,
+        Cmp => f.vreg_types[i.src0 as usize].is_64bit(),
+        CallIndirect | Load | Store | AtomicLoad | AtomicStore | AtomicFetchAdd if pos == 0 => true,
+        BitIntrinsic => matches!(
+            BitIntrinsicKind::from_u16(i.aux),
+            BitIntrinsicKind::Clz64
+                | BitIntrinsicKind::Ctz64
+                | BitIntrinsicKind::Popcnt64
+                | BitIntrinsicKind::Bswap64
+        ),
+        _ => i.ty.is_64bit(),
+    }
+}
+
 pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, backend: &B) {
     // Recompute liveness for DCE after simplifying both instructions and edges.
     if crate::mir_rewrite::rewrite_mir(func, backend).is_err() {
@@ -1240,13 +1260,44 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
     // when `t` is a single-def, single-use temporary of identical `MirType`!
     let mut coal_defs = vec![0u32; func.vreg_types.len()];
     let mut coal_uses = vec![0u32; func.vreg_types.len()];
+    let mut wide_uses = VRegBitSet::empty();
     for inst in &func.insts {
         if inst.dst != NO_VREG {
             coal_defs[inst.dst as usize] += 1;
         }
         let (u_arr, u_len) = inst.inline_uses();
-        for &u in &u_arr[..u_len] {
+        for (pos, &u) in u_arr[..u_len].iter().enumerate() {
             coal_uses[u as usize] += 1;
+            if matches!(func.exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+                && reads_full_word(func, *inst, pos)
+            {
+                wide_uses.set(u as usize);
+            }
+        }
+    }
+    // Both host emitters omit a same-register move (also possible when
+    // both values spill to a scratch register). OR w,w forces the 32-bit
+    // write even for a self-copy. Do this before coalescing: a Param or
+    // opaque call can leave arbitrary bits above bit 31.
+    if wide_uses != VRegBitSet::empty() {
+        for i in &mut func.insts {
+            if i.dst == NO_VREG
+                || i.ty.is_64bit()
+                || i.ty.is_fp_or_simd()
+                || !wide_uses.contains(i.dst as usize)
+            {
+                continue;
+            }
+            match i.op {
+                MirOp::Copy | MirOp::Trunc64To32 => {
+                    i.op = MirOp::Or;
+                    i.src1 = i.src0;
+                    coal_uses[i.src0 as usize] += 1;
+                }
+                // AArch64 immediate folding can bypass the W-register write.
+                MirOp::ConstInt => i.src1 = 0,
+                _ => {}
+            }
         }
     }
     for bb in &func.blocks {

@@ -49,6 +49,9 @@ pub enum CirConstVal {
     /// Internal provenance token. Automatic-storage addresses cannot escape.
     #[doc(hidden)]
     Local(u64, i64),
+    /// Internal bounds and union selection for an address into an aggregate.
+    #[doc(hidden)]
+    Subobject(Box<storage::Subobject>),
     /// Uninitialized subobject or inactive union member.
     #[doc(hidden)]
     Uninit,
@@ -209,6 +212,9 @@ struct Machine<'a> {
     storage: Vec<Object>,
     next_key: u64,
     frame: usize,
+    budget: Budget,
+}
+struct Budget {
     remaining: u64,
     depth: u32,
 }
@@ -225,28 +231,34 @@ impl<'a> Machine<'a> {
             storage: vec![],
             next_key: 0,
             frame: 0,
-            remaining: cx.step_budget,
-            depth: 0,
+            budget: Budget {
+                remaining: cx.step_budget,
+                depth: 0,
+            },
         }
     }
-    fn charge(&mut self, n: u64) -> Eval<()> {
+}
+impl Budget {
+    fn charge(&mut self, n: u64) -> Result<()> {
         self.remaining = self.remaining.checked_sub(n).ok_or(Error::StepLimit)?;
         Ok(())
     }
-    fn enter(&mut self) -> Eval<()> {
+    fn enter(&mut self) -> Result<()> {
         self.charge(1)?;
         // Also bound native stack use for cyclic/malformed nodes and
         // nonterminating recursion with a very large step budget.
         if self.depth >= 96 {
-            return Err(Error::RecursionLimit.into());
+            return Err(Error::RecursionLimit);
         }
         self.depth += 1;
         Ok(())
     }
+}
+impl Machine<'_> {
     fn expr(&mut self, id: ExprId) -> Eval<V> {
-        self.enter()?;
+        self.budget.enter()?;
         let result = self.expression(self.arena.expr(id));
-        self.depth -= 1;
+        self.budget.depth -= 1;
         result
     }
     fn expression(&mut self, e: CirExpr) -> Eval<V> {
@@ -291,7 +303,7 @@ impl<'a> Machine<'a> {
             E::PtrDiff { lhs, rhs, stride } => {
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
-                let delta = a.distance(&b)?;
+                let delta = a.pointer_difference(&b)?;
                 if stride == 0 || delta % i128::from(stride) != 0 {
                     return reject("invalid pointer difference");
                 }
@@ -524,7 +536,7 @@ impl<'a> Machine<'a> {
     }
     fn binary(&mut self, op: BinOp, a: V, b: V, ty: Ty) -> Eval<V> {
         if matches!(op, BinOp::Add | BinOp::Sub)
-            && let CirType::Ptr { pointee, .. } = self.kind(ty)
+            && (self.types.is_pointer(ty) || a.address().is_some() || b.address().is_some())
         {
             let (base, index) = if b.address().is_some() && op == BinOp::Add {
                 (b, a)
@@ -537,13 +549,29 @@ impl<'a> Machine<'a> {
             } else {
                 n
             };
-            return self.offset(base, n, self.types.size_of(pointee).max(1));
+            return match self.kind(ty) {
+                CirType::Ptr { pointee, .. } => {
+                    self.offset(base, n, self.types.size_of(pointee).max(1))
+                }
+                // A pointer-sized integer can carry a symbolic address. Its
+                // displacement is in bytes, not elements, and may be negative.
+                CirType::Int { signed, .. }
+                    if self.types.size_of(ty)
+                        == u64::from(self.types.layout_config().pointer_bytes) =>
+                {
+                    Ok(base.integer_offset(n, signed)?)
+                }
+                _ => reject("invalid address arithmetic"),
+            };
         }
         Ok(self.binary_value(op, a, b, ty)?)
     }
     fn cast(&mut self, kind: CastKind, src: ExprId, ty: Ty) -> Eval<V> {
         use CastKind::*;
-        if matches!(kind, ArrayToPtrDecay | FuncToPtrDecay) {
+        if kind == ArrayToPtrDecay {
+            return self.array_start(src);
+        }
+        if kind == FuncToPtrDecay {
             return self.address(src);
         }
         let v = self.expr(src)?;
@@ -683,7 +711,7 @@ impl<'a> Machine<'a> {
             return reject("argument count mismatch");
         }
         let ret = self.types.func_sig(*sig).ret_ty;
-        self.enter()?;
+        self.budget.enter()?;
         let mark = self.storage.len();
         let caller = std::mem::replace(&mut self.frame, mark);
         let result = (|| {
@@ -711,13 +739,13 @@ impl<'a> Machine<'a> {
         })();
         self.storage.truncate(mark);
         self.frame = caller;
-        self.depth -= 1;
+        self.budget.depth -= 1;
         result
     }
     fn stmt(&mut self, id: StmtId) -> Eval<()> {
-        self.enter()?;
+        self.budget.enter()?;
         let result = self.statement(self.arena.stmt(id).kind);
-        self.depth -= 1;
+        self.budget.depth -= 1;
         result
     }
     fn statements(&mut self, body: StmtSlice) -> Eval<()> {

@@ -1061,10 +1061,17 @@ fn copy_header(src: &CirArena, dst: &mut CirArena, decl: &CirDecl) -> CirDecl {
 }
 
 /// Pure read-only effect analysis: returns `true` if evaluating `id` may cause observable side
-/// effects (stores, pre/post inc/dec, impure calls/builtins, `va_arg`, `throw`, or volatile reads).
+/// effects (stores, pre/post inc/dec, impure calls/builtins, `va_arg`, `throw`, or volatile/atomic reads).
 pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId) -> bool {
+    let observable = |ty: CirTypeId| {
+        if !ty.is_known() {
+            return false;
+        }
+        let q = types.top_quals(ty);
+        q.is_volatile() || q.is_atomic()
+    };
     let expr = arena.expr(id);
-    if expr.ty.is_known() && types.top_quals(expr.ty).is_volatile() {
+    if observable(expr.ty) {
         return true;
     }
     match expr.kind {
@@ -1079,12 +1086,9 @@ pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId)
         | CirExprKind::AlignOfExpr(_)
         | CirExprKind::OffsetOf { .. } => false,
 
-        CirExprKind::VarRef(v) => {
-            let vty = arena.var(v).ty;
-            vty.is_known() && types.top_quals(vty).is_volatile()
-        }
+        CirExprKind::VarRef(v) => observable(arena.var(v).ty),
         CirExprKind::GlobalRef(d) => match arena.decl(d) {
-            CirDecl::GlobalVar { ty, .. } => ty.is_known() && types.top_quals(*ty).is_volatile(),
+            CirDecl::GlobalVar { ty, .. } => observable(*ty),
             CirDecl::Function { .. } => false,
         },
         CirExprKind::Cast { src, .. } => expr_has_side_effects(arena, types, src),

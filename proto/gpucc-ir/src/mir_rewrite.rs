@@ -15,6 +15,7 @@ use gpucc_algebra::semiring::{
     solve_forward_dataflow,
 };
 use gpucc_algebra::{ComputeBackend, KnownBits64 as KnownBits};
+use std::borrow::Cow;
 
 /// Product semiring in execution order. Solved values include the unknown
 /// input seed, so `affine.image_coset(0)` is the unconditional low-bit fact.
@@ -188,11 +189,11 @@ fn add(x: KnownBits, y: KnownBits, carry: u64) -> KnownBits {
     }
 }
 
-fn shift_amount(f: &MirFunc, i: MirInst, count: u64) -> Option<u32> {
+fn shift_amount(space: ExecSpace, i: MirInst, count: u64) -> Option<u32> {
     let w = width(i.ty);
     // PTX saturates where the host ISAs mask. Only specialize portable
     // counts in functions which may also be emitted for the device.
-    (f.exec_space == ExecSpace::Host || count < w as u64).then_some(count as u32 & (w - 1))
+    (space == ExecSpace::Host || count < w as u64).then_some(count as u32 & (w - 1))
 }
 
 fn constant_float(i: MirInst, lhs_ty: MirType, x: u64, y: Option<u64>) -> Option<u64> {
@@ -211,11 +212,14 @@ fn constant_float(i: MirInst, lhs_ty: MirType, x: u64, y: Option<u64>) -> Option
             })
             .to_bits(),
         ),
-        F64ToSI => Some(if i.ty.is_64bit() {
-            d as i64 as u64
-        } else {
-            d as i32 as u64
-        }),
+        F64ToSI => {
+            // Rust saturates, while e.g. x86 CVTTSD2SI returns integer
+            // indefinite on NaN or overflow. Fold only a representable result.
+            let limit = (1u64 << (width(i.ty) - 1)) as f64;
+            (-limit..limit)
+                .contains(&d.trunc())
+                .then_some(d as i64 as u64)
+        }
         Neg if i.ty == MirType::F32 => Some((-a).to_bits().into()),
         Neg => Some((-d).to_bits()),
         Cmp => {
@@ -264,7 +268,7 @@ fn constant_float(i: MirInst, lhs_ty: MirType, x: u64, y: Option<u64>) -> Option
     }
 }
 
-fn infer(f: &MirFunc, i: MirInst, bits: &[KnownBits]) -> KnownBits {
+fn infer(space: ExecSpace, types: &[MirType], i: MirInst, bits: &[KnownBits]) -> KnownBits {
     use MirOp::*;
     let w = width(i.ty);
     let mask = low_mask(w);
@@ -281,7 +285,7 @@ fn infer(f: &MirFunc, i: MirInst, bits: &[KnownBits]) -> KnownBits {
     if n == 0 || i.ty.is_v128() {
         return unknown;
     }
-    let lhs_ty = f.vreg_types[i.src0 as usize];
+    let lhs_ty = types[i.src0 as usize];
     let x = bits[i.src0 as usize];
     let y = if n >= 2 {
         bits[i.src1 as usize]
@@ -359,7 +363,7 @@ fn infer(f: &MirFunc, i: MirInst, bits: &[KnownBits]) -> KnownBits {
             }
         }
         Shl | LShr | AShr => {
-            let Some(s) = b.and_then(|v| shift_amount(f, i, v)) else {
+            let Some(s) = b.and_then(|v| shift_amount(space, i, v)) else {
                 return truncate(unknown, mask);
             };
             match i.op {
@@ -471,7 +475,7 @@ fn transfer(
                 },
             )
         }
-        Shl if let Some(s) = c(i.src1).and_then(|v| shift_amount(f, i, v)) => {
+        Shl if let Some(s) = c(i.src1).and_then(|v| shift_amount(f.exec_space, i, v)) => {
             (i.src0, affine(1i64 << s, 0))
         }
         _ => return clobber(),
@@ -524,10 +528,56 @@ impl MirDataflow {
     }
 }
 
+// The emitters branch to the terminator operands; liveness follows succs.
+// Never solve on a graph missing a real edge (especially a loop latch).
+// Well-formed MIR takes the borrowed path, with no copy of the function.
+fn checked_cfg(f: &MirFunc) -> Result<Cow<'_, MirFunc>, CfgError> {
+    let n = f.blocks.len();
+    // Validate even dead edges before indexing successor liveness.
+    for (edge_index, &node) in f.blocks.iter().flat_map(|bb| &bb.succs).enumerate() {
+        if node as usize >= n {
+            return Err(CfgError::NodeOutOfBounds {
+                edge_index,
+                node,
+                num_nodes: n,
+            });
+        }
+    }
+    let mut cfg = Cow::Borrowed(f);
+    for (b, bb) in f.blocks.iter().enumerate() {
+        let Some(term) = f.insts[range(bb)].last() else {
+            continue;
+        };
+        let targets = match term.op {
+            MirOp::Br => [Some(term.src0), None],
+            MirOp::BrCond => [Some(term.src1), Some(term.aux.into())],
+            _ => continue,
+        };
+        for (arm, node) in targets.into_iter().flatten().enumerate() {
+            if node as usize >= n {
+                return Err(CfgError::NodeOutOfBounds {
+                    edge_index: b * 2 + arm,
+                    node,
+                    num_nodes: n,
+                });
+            }
+            if !cfg.blocks[b].succs.contains(&node) {
+                let succs = &mut cfg.to_mut().blocks[b].succs;
+                succs.insert(arm.min(succs.len()), node);
+            }
+        }
+    }
+    Ok(cfg)
+}
+
 /// Solve reaching-value equations on the actual MIR CFG. Keep the edge to
 /// each landing pad, with *unknown* inputs: it may be entered from any call
 /// in the block, before its result (or subsequent writes) is available.
 pub fn analyze_mir<B: ComputeBackend>(f: &MirFunc, backend: &B) -> Result<MirDataflow, CfgError> {
+    analyze_checked(checked_cfg(f)?.as_ref(), backend)
+}
+
+fn analyze_checked<B: ComputeBackend>(f: &MirFunc, backend: &B) -> Result<MirDataflow, CfgError> {
     let n = f.blocks.len();
     // A straight line needs no Tarjan graph, liveness sets or iteration.
     // Use precisely the same transfer and refinement, in definition order.
@@ -543,7 +593,7 @@ pub fn analyze_mir<B: ComputeBackend>(f: &MirFunc, backend: &B) -> Result<MirDat
             if i.dst == NO_VREG {
                 continue;
             }
-            let proof = infer(f, i, &bits);
+            let proof = infer(f.exec_space, &f.vreg_types, i, &bits);
             let (src, weight) = transfer(f, i, &bits, proof);
             let source = src.map_or(0, |v| reaching[v as usize]);
             let summary = values[source].0.mul(&weight);
@@ -555,16 +605,6 @@ pub fn analyze_mir<B: ComputeBackend>(f: &MirFunc, backend: &B) -> Result<MirDat
             entries: vec![vec![]],
             values,
         });
-    }
-    // Validate even dead edges before indexing successor liveness.
-    for (edge_index, &node) in f.blocks.iter().flat_map(|bb| &bb.succs).enumerate() {
-        if node as usize >= n {
-            return Err(CfgError::NodeOutOfBounds {
-                edge_index,
-                node,
-                num_nodes: n,
-            });
-        }
     }
     let mut nodes = n + f.insts.len();
     let live = compute_mir_block_liveness(f, backend);
@@ -617,7 +657,7 @@ pub fn analyze_mir<B: ComputeBackend>(f: &MirFunc, backend: &B) -> Result<MirDat
                     continue;
                 }
                 let node = n + idx;
-                let proof = infer(f, i, &bits).meet_const(hint[node]);
+                let proof = infer(f.exec_space, &f.vreg_types, i, &bits).meet_const(hint[node]);
                 let (src, weight) = transfer(f, i, &bits, proof);
                 edge(src.map_or(b, |v| reaching[v as usize]), node, weight);
                 reaching[i.dst as usize] = node;
@@ -810,7 +850,7 @@ impl Sweep {
                     ..i
                 };
             }
-            Shl | AShr | LShr if k.and_then(|v| shift_amount(f, i, v)) == Some(0) => {
+            Shl | AShr | LShr if k.and_then(|v| shift_amount(f.exec_space, i, v)) == Some(0) => {
                 return copy(x);
             }
             _ => {}
@@ -837,8 +877,8 @@ impl Sweep {
                 (Shl | AShr | LShr, op)
                     if d.op == op
                         && let (Some(a), Some(b)) = (
-                            c(d.src1).and_then(|v| shift_amount(f, d, v)),
-                            k.and_then(|v| shift_amount(f, i, v)),
+                            c(d.src1).and_then(|v| shift_amount(f.exec_space, d, v)),
+                            k.and_then(|v| shift_amount(f.exec_space, i, v)),
                         ) =>
                 {
                     if a + b >= w && op != AShr {
@@ -866,7 +906,10 @@ pub fn rewrite_mir<B: ComputeBackend>(
     f: &mut MirFunc,
     backend: &B,
 ) -> Result<MirDataflow, CfgError> {
-    let facts = analyze_mir(f, backend)?;
+    if let Cow::Owned(repaired) = checked_cfg(f)? {
+        *f = repaired;
+    }
+    let facts = analyze_checked(f, backend)?;
     if f.blocks.is_empty() {
         return Ok(facts);
     }
@@ -904,21 +947,16 @@ pub fn rewrite_mir<B: ComputeBackend>(
             if i.op == MirOp::BrCond
                 && let Some(target) = branch(i, sweep.bits[i.src0 as usize])
             {
-                let dropped = if target == i.src1 {
-                    u32::from(i.aux)
-                } else {
-                    i.src1
-                };
-                if dropped != target
-                    && !f.blocks.get(dropped as usize).is_some_and(|bb| {
-                        f.insts[range(bb)]
+                // The two arms can coincide, with unwind successors in
+                // between. Rebuild the normal edge exactly once, keeping
+                // landing pads even when a normal arm is eliminated.
+                succs.retain(|&s| {
+                    s != target
+                        && f.insts[range(&f.blocks[s as usize])]
                             .first()
                             .is_some_and(|i| i.op == MirOp::EhPad)
-                    })
-                {
-                    succs.retain(|&s| s != dropped);
-                }
-                succs.dedup();
+                });
+                succs.insert(0, target);
                 i = MirInst {
                     op: MirOp::Br,
                     ty: MirType::Void,
@@ -930,7 +968,8 @@ pub fn rewrite_mir<B: ComputeBackend>(
             } else if i.dst != NO_VREG {
                 let d = i.dst as usize;
                 let proof = facts.definition(idx).known_bits().unwrap_or_default();
-                let bits = infer(f, i, &sweep.bits).meet_const(proof);
+                // Copy resolution can expose a fresh reassociation literal.
+                let bits = infer(f.exec_space, &sweep.types, i, &sweep.bits).meet_const(proof);
                 i = sweep.simplify(f, i, bits);
                 sweep.bits[d] = if i.op == MirOp::Copy {
                     truncate(sweep.bits[i.src0 as usize], low_mask(width(i.ty)))
