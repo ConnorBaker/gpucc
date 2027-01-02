@@ -58,18 +58,19 @@ pub struct InitFiniEntry {
     pub priority: Option<u16>,
 }
 
-/// AAPCS64 register return placement of a `1..=16`-byte trivially-copyable struct.
+/// AAPCS64 register return placement of a trivially-copyable struct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AapcsSmallRet {
     /// General `1..=16`-byte composite returned in `x0` (`1`) or `x0`+`x1` (`2`).
     Gprs(u8),
     /// Homogeneous Floating-Point Aggregate of `1..=4` `float`s returned in `s0..s[n-1]`.
     HfaF32(u8),
-    /// Homogeneous Floating-Point Aggregate of `1..=2` `double`s returned in `d0..d[n-1]`.
+    /// Homogeneous Floating-Point Aggregate of `1..=4` `double`s returned in `d0..d[n-1]`.
     HfaF64(u8),
 }
 
-/// Target-neutral `1..=16`-byte register struct return descriptor (fits in a non-zero `u16`).
+/// Register struct return descriptor, also used for PTX `.param` returns.
+/// Larger PTX values and AAPCS64 double HFAs use the extended encoding below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmallStructRetDesc {
     pub byte_size: u8,
@@ -87,10 +88,19 @@ impl SmallStructRetDesc {
 
     #[inline]
     pub fn encode_u16(self) -> u16 {
-        debug_assert!((1..=16).contains(&self.byte_size));
+        // Bit 15 selects extended size, bit 14 distinguishes a 3/4-double
+        // AAPCS64 HFA from PTX .param. Keep the high (slot) u16 intact.
+        if self.byte_size > 16 {
+            let hfa = matches!(self.aapcs, AapcsSmallRet::HfaF64(3 | 4));
+            return 0x8000
+                | (u16::from(hfa) << 14)
+                | (u16::from(self.align_log2) << 8)
+                | u16::from(self.byte_size);
+        }
+        debug_assert!(self.byte_size != 0);
         let aapcs_code: u16 = match self.aapcs {
             AapcsSmallRet::Gprs(_) => 0,
-            AapcsSmallRet::HfaF32(n) => n as u16, // 1..=4
+            AapcsSmallRet::HfaF32(n) => n as u16,       // 1..=4
             AapcsSmallRet::HfaF64(n) => 4 + (n as u16), // 5..=6
         };
         (self.byte_size as u16)
@@ -102,6 +112,19 @@ impl SmallStructRetDesc {
 
     #[inline]
     pub fn decode_u16(bits: u16) -> Self {
+        if bits & 0x8000 != 0 {
+            return Self {
+                byte_size: bits as u8,
+                align_log2: ((bits >> 8) & 0x1f) as u8,
+                aapcs: if bits & 0x4000 != 0 {
+                    AapcsSmallRet::HfaF64((bits as u8) / 8)
+                } else {
+                    AapcsSmallRet::Gprs(0)
+                },
+                sysv_eb0_sse: false,
+                sysv_eb1_sse: false,
+            };
+        }
         let byte_size = (bits & 0x1F) as u8;
         let align_log2 = ((bits >> 5) & 0x7) as u8;
         let aapcs_code = (bits >> 8) & 0x7;
@@ -490,7 +513,7 @@ pub enum MirOp {
     BitIntrinsic = 45,
 
     // Memory & Atomics
-    /// `dst = *(src0 + imm_byte_offset(src1))`
+    /// `dst = *(src0 + imm_byte_offset(src1))`; nonzero `aux` marks a volatile load.
     Load = 50,
     /// `*(src0 + imm_byte_offset(aux)) = src1` (`dst = NO_VREG`)
     Store = 51,
@@ -716,6 +739,9 @@ impl MirInst {
 
     #[inline]
     pub fn has_side_effects(&self) -> bool {
+        if self.op == MirOp::Load && self.aux != 0 {
+            return true;
+        }
         matches!(
             self.op,
             MirOp::Store
@@ -905,7 +931,7 @@ pub struct MirFunc {
     /// `x8` (explicit parameters still start at `x0`) or SysV AMD64 `%rdi`; the function returns
     /// that pointer (`%rax`, as SysV AMD64 §3.2.3 requires).
     pub has_sret: bool,
-    /// `Some(desc)` when this function returns a `1..=16`-byte struct directly in ABI registers.
+    /// `Some(desc)` for a struct returned in ABI registers or PTX `.param` memory.
     pub ret_struct_desc: Option<SmallStructRetDesc>,
     /// Optional CUDA `__launch_bounds__(max_threads[, min_blocks])` on `__global__` kernels.
     pub launch_bounds: Option<(u32, Option<u32>)>,
@@ -934,7 +960,7 @@ pub struct EmbeddedFatbin {
     pub global_wrapper: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MirModule {
     pub funcs: Vec<MirFunc>,
     /// Object definitions and extern declarations. `section` carries TLS storage
@@ -1187,8 +1213,8 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
             ctors: Vec::new(),
             dtors: Vec::new(),
             symbol_aliases: Vec::new(),
-            sym_visibilities: std::collections::HashMap::new(),
-            weak_externs: std::collections::HashSet::new(),
+            sym_visibilities: Default::default(),
+            weak_externs: Default::default(),
             embedded_fatbin: None,
             unwind_tables: false,
         },
@@ -1602,7 +1628,11 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
                         }
                     }
                     MirOp::Copy => {
-                        if def_counts[inst.dst as usize] == 1 && def_counts[inst.src0 as usize] == 1
+                        // A same-width cast can change signedness (notably for PTX comparisons).
+                        if def_counts[inst.dst as usize] == 1
+                            && def_counts[inst.src0 as usize] == 1
+                            && func.vreg_types[inst.dst as usize]
+                                == func.vreg_types[inst.src0 as usize]
                         {
                             global_copies[inst.dst as usize] = Some(inst.src0);
                         }
