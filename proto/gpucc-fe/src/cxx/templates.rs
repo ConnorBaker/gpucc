@@ -155,7 +155,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         };
         let explicit_ck = explicit_uty.and_then(|b| CxxType::Builtin(b).const_int_kind());
 
-        self.before_declaration();
         let eid = EnumId(self.enums.len() as u32);
         self.enums.push(ConcreteEnum {
             ns_path: enum_ast.ns_path.clone(),
@@ -166,7 +165,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             underlying_ty: explicit_uty.unwrap_or(BuiltinType::Int),
             enumerators: FxHashMap::default(),
         });
-        self.enum_by_fq.insert(canonical_key.clone(), eid);
+        self.cache_enum(canonical_key.clone(), eid);
 
         let mut locals = subst_env.to_constexpr_locals();
         let mut next_val: i128 = 0;
@@ -268,27 +267,27 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let mut enumerators =
             FxHashMap::with_capacity_and_hasher(raw_pairs.len(), Default::default());
 
+        if !enum_ast.is_scoped && let Some(cid) = enclosing_class {
+            self.before_class_change(cid);
+        }
         for (ename, raw_val) in raw_pairs {
             let cv = ConstVal::typed_int(raw_val, final_ck);
             enumerators.insert(ename.clone(), cv.clone());
 
-            self.const_env
-                .insert_const(format!("{canonical_key}::{ename}"), cv.clone());
-            self.const_decl_tys
-                .insert(format!("{canonical_key}::{ename}"), CxxType::Enum(eid));
+            self.set_const(format!("{canonical_key}::{ename}"), cv.clone());
+            self.set_const_type(format!("{canonical_key}::{ename}"), CxxType::Enum(eid));
 
             if !enum_ast.is_scoped {
                 if let Some(cid) = enclosing_class {
                     let cls_key = self.classes[cid.0 as usize].canonical_key.clone();
-                    self.const_env
-                        .insert_const(format!("{cls_key}::{ename}"), cv.clone());
+                    self.set_const(format!("{cls_key}::{ename}"), cv.clone());
                     self.classes[cid.0 as usize]
                         .static_consts
                         .insert(ename, (CxxType::Enum(eid), cv));
                 } else {
                     let fq = join_ns_name(&enum_ast.ns_path, &ename);
-                    self.const_decl_tys.insert(fq.clone(), CxxType::Enum(eid));
-                    self.const_env.insert_const(fq, cv);
+                    self.set_const_type(fq.clone(), CxxType::Enum(eid));
+                    self.set_const(fq, cv);
                 }
             }
         }
@@ -699,7 +698,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             self.class_template_owners.get(fq_name).copied(),
         );
         if result.is_err() {
-            self.class_cache.remove(&cache_key);
+            self.uncache_class(cache_key);
         }
         result
     }
@@ -733,6 +732,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         // Reserve before resolving bases (CRTP). Use a real incomplete HIR
         // type so recursive pointer types refer to the eventual definition.
+        // All writes to this new class and its freshly appended method ASTs
+        // are covered by the current watermarks. Nested probes may of course
+        // see them as pre-existing (e.g. when looking up a deferred alias).
         let cid = ClassId(self.classes.len() as u32);
         let hir_struct_name = format!("cxx_{}_{}", cid.0, cls_ast.name);
         let placeholder = if cls_ast.is_union {
@@ -782,7 +784,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             method_ast_ids: Vec::new(),
             subst_env: subst_env.clone(),
         });
-        self.class_cache.insert(cache_key, cid);
+        self.cache_class(cache_key, cid);
 
         let mut bases = Vec::with_capacity(cls_ast.bases.len());
         let mut virtual_bases = Vec::new();
@@ -915,14 +917,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             let mut ast = nested.clone();
             ast.ns_path = cls_ast.ns_path.clone();
             self.class_asts.push(ast);
-            self.class_template_owners.insert(key.clone(), cid);
-            self.class_groups.entry(key).or_default().push(idx);
+            self.set_class_owner(key.clone(), cid);
+            self.push_class_decl(key, idx);
         }
         for vt in cls_ast.member_var_templates {
             let key = format!("{canonical_key}::{}", vt.name);
             let idx = self.var_template_asts.len();
             self.var_template_asts.push(vt);
-            self.var_template_groups.entry(key).or_default().push(idx);
+            self.push_var_decl(key, idx);
         }
         // Respect declaration order: a static constant can use an earlier
         // alias and a later alias can use that constant (std::ratio::type).
@@ -973,7 +975,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             class_locals.insert(sc.name.clone(), val.clone());
             let member_fq = format!("{canonical_key}::{}", sc.name);
-            self.const_env.insert_const(member_fq, val.clone());
+            self.set_const(member_fq, val.clone());
             self.classes[cid.0 as usize]
                 .static_consts
                 .insert(sc.name.clone(), (sc_ty, val));
@@ -1261,7 +1263,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         if let Some(&pending) = virtual_bases.iter().find(|b| !self.classes[b.0 as usize].is_complete) {
-            self.pending_base_layouts.entry(pending).or_default().push((cid, member_specs.clone()));
+            self.push_base_layout(pending, (cid, member_specs.clone()));
         }
         let hir_ty = if cls_ast.is_union {
             self.types
@@ -1317,12 +1319,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         for mut f_ast in cls_ast.friends {
             f_ast.enclosing_class = None;
             let f_idx = self.func_asts.len();
-            self.func_by_short_name
-                .entry(f_ast.name.clone())
-                .or_default()
-                .push(f_idx);
+            self.push_func_decl(f_ast.name.clone(), f_idx);
             self.func_asts.push(f_ast);
-            self.func_friend_class.insert(f_idx, cid);
+            self.set_friend(f_idx, cid);
         }
 
         // Synthesize bodies for `= default` constructors when needed.
@@ -1404,7 +1403,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if !d_ast.is_pure_virtual || self.func_asts[dmid].body.is_some() {
                     let d_inst = self.get_or_queue_func_instance(dmid, Some(cid), &[])?;
                     if d_ast.is_defaulted {
-                        self.func_instances[d_inst.0 as usize].linkage = SymLinkage::Weak;
+                        self.function_mut(d_inst).linkage = SymLinkage::Weak;
                     }
                     let d1 = self.func_instances[d_inst.0 as usize].mangled_name.clone();
                     let d2 = self.func_instances[d_inst.0 as usize]
@@ -1463,7 +1462,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             self.func_asts.push(implicit_dtor);
             self.classes[cid.0 as usize].method_ast_ids.push(mid);
             let d_inst = self.get_or_queue_func_instance(mid, Some(cid), &[])?;
-            self.func_instances[d_inst.0 as usize].linkage = SymLinkage::Weak;
+            self.function_mut(d_inst).linkage = SymLinkage::Weak;
             let d1 = self.func_instances[d_inst.0 as usize].mangled_name.clone();
             let d2 = self.func_instances[d_inst.0 as usize]
                 .secondary_alias_name
@@ -1480,8 +1479,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         self.classes[cid.0 as usize].is_complete = true;
-        if let Some(pending) = self.pending_base_layouts.remove(&cid) {
+        if let Some(pending) = self.take_base_layouts(cid) {
             for (derived, specs) in pending {
+                self.before_class_change(derived);
                 let cls = &mut self.classes[derived.0 as usize];
                 let def = &mut self.types.structs[cls.struct_id.0 as usize];
                 def.is_complete = false;
@@ -1582,7 +1582,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             ));
                         }
                         if let Some(di) = d_inst {
-                            self.func_instances[di.0 as usize].vtable_slot_idx = Some(sidx as u16);
+                            self.function_mut(di).vtable_slot_idx = Some(sidx as u16);
                         }
                         for off in [0usize, 1usize] {
                             if let Some(slot) = slots.get_mut(sidx + off) {
@@ -1596,7 +1596,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     } else {
                         let sidx = slots.len() as u16;
                         if let Some(di) = d_inst {
-                            self.func_instances[di.0 as usize].vtable_slot_idx = Some(sidx);
+                            self.function_mut(di).vtable_slot_idx = Some(sidx);
                         }
                         // Itanium C++ ABI §2.5.2: a virtual destructor occupies TWO vtable entries:
                         // slot `sidx` = complete object destructor (`D1`),
@@ -1668,7 +1668,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             )?
                         };
                         let inst_id = self.get_or_queue_func_instance(mid, Some(cid), &[])?;
-                        self.func_instances[inst_id.0 as usize].vtable_slot_idx = Some(sidx as u16);
+                        self.function_mut(inst_id).vtable_slot_idx = Some(sidx as u16);
                         if m_ast.is_pure_virtual {
                             slots[sidx].is_pure = true;
                             slots[sidx].is_final = m_ast.is_final;
@@ -1691,7 +1691,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     } else if m_ast.is_virtual || m_ast.is_pure_virtual {
                         let sidx = slots.len();
                         let inst_id = self.get_or_queue_func_instance(mid, Some(cid), &[])?;
-                        self.func_instances[inst_id.0 as usize].vtable_slot_idx = Some(sidx as u16);
+                        self.function_mut(inst_id).vtable_slot_idx = Some(sidx as u16);
                         let ret_ty = self.func_instances[inst_id.0 as usize].ret_cxx_ty.clone();
                         let (target_sym, target_inst) = if m_ast.is_pure_virtual {
                             (None, None)
@@ -1735,7 +1735,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         let rtti_sym = self.ensure_rtti_type_info(&CxxType::Class(cid));
 
-        if self.emitted_vtables.insert(vtable_sym.clone()) {
+        if self.mark_vtable(&vtable_sym) {
             // Primary vtable layout:
             //   qword 0 (`offset 0`):  offset-to-top = 0
             //   qword 1 (`offset 8`):  RTTI pointer  = &_ZTI<Class>
@@ -1781,7 +1781,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn ensure_dw_ref_slot(&mut self, target_sym: &str) -> String {
         let slot_name = format!("DW.ref.{target_sym}");
         if !self.globals.iter().any(|g| g.name == slot_name) {
-            let void_ptr = self.types.intern_ptr(HirTypeTable::I8);
+            let void_ptr = self.intern_hir_ptr(HirTypeTable::I8);
             self.globals.push(HirGlobalVar {
                 name: slot_name.clone(),
                 ty: void_ptr,
@@ -1824,7 +1824,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             },
             _ => false,
         };
-        if provided_by_runtime || !self.emitted_rtti.insert(zti_sym.clone()) {
+        if provided_by_runtime || !self.mark_rtti(&zti_sym) {
             return zti_sym;
         }
 
@@ -1833,6 +1833,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         zts_bytes.extend_from_slice(type_code.as_bytes());
         zts_bytes.push(0);
         let zts_len = zts_bytes.len() as u32;
+        self.before_declaration();
         let zts_ty = self.types.intern_array(HirTypeTable::I8, zts_len);
         self.globals.push(HirGlobalVar {
             name: zts_sym.clone(),
@@ -2181,7 +2182,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         if self.classes[cid.0 as usize].is_complete {
-            self.classes[cid.0 as usize].copy_info = Some(info);
+            self.cache_copy_info(cid, info);
         }
         info
     }
@@ -4677,7 +4678,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         })();
         self.inst_nest_depth -= 1;
         if let Ok(ref pair) = res {
-            self.var_template_cache.insert(cache_key, pair.clone());
+            self.cache_variable(cache_key, pair.clone());
         }
         res
     }

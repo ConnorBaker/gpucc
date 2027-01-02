@@ -27,8 +27,6 @@ mod templates;
 mod traits;
 mod types;
 
-use std::collections::HashMap as StdHashMap;
-
 use crate::dyck::{DyckTree, analyze_delimiters};
 use crate::hir::{
     HirConstantVar, HirFunc, HirModule, HirOpKind, HirType, HirTypeTable, MonomorphStats, TypeId,
@@ -217,7 +215,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             let fq = join_ns_name(&vt.ns_path, &vt.name);
             let idx = compiler.var_template_asts.len();
             compiler.var_template_asts.push(vt);
-            compiler.var_template_groups.entry(fq).or_default().push(idx);
+            compiler.push_var_decl(fq, idx);
         }
         for (ns, target_ns) in unit.using_namespaces {
             compiler
@@ -230,7 +228,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             let fq = join_ns_name(&cls.ns_path, &cls.name);
             let idx = compiler.class_asts.len();
             compiler.class_asts.push(cls);
-            compiler.class_groups.entry(fq).or_default().push(idx);
+            compiler.push_class_decl(fq, idx);
         }
         for mut fn_ast in unit.funcs {
             // [dcl.fct.default] A definition can follow a prototype spelling
@@ -261,11 +259,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 }
             }
             let idx = compiler.func_asts.len();
-            compiler
-                .func_by_short_name
-                .entry(fn_ast.name.clone())
-                .or_default()
-                .push(idx);
+            compiler.push_func_decl(fn_ast.name.clone(), idx);
             compiler.func_asts.push(fn_ast);
         }
         all_enums.extend(unit.enums);
@@ -327,7 +321,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                     ns,
                     None,
                     &empty_env,
-                    &StdHashMap::new(),
+                    &FxHashMap::default(),
                 )?;
                 let align = compiler.eval_align_specs(&var.align_specs, ns, None, &empty_env)?;
                 compiler.register_const_aggregate(
@@ -338,7 +332,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                     var.symbol_linkage(true),
                     align,
                 )?;
-                compiler.const_env.insert_const(fq_name, value);
+                compiler.set_const(fq_name, value);
                 continue;
             }
             // Other class constants (`inline constexpr in_place_t in_place{};`)
@@ -354,12 +348,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             ns,
             None,
             &empty_env,
-            &StdHashMap::new(),
+            &FxHashMap::default(),
         )?;
         if let Some(ik) = cty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64) {
             val = val.cast_to_int(ik)?;
         }
-        compiler.const_env.insert_const(fq_name, val);
+        compiler.set_const(fq_name, val);
     }
 
     let top_level_func_count = compiler.func_asts.len();
@@ -418,7 +412,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         // An extern declaration doesn't require a complete object type.
         // Resolve the type and create the HIR import only on first use.
         if gvar.is_extern && gvar.init.is_none() {
-            compiler.pending_extern_vars.insert(
+            compiler.defer_extern(
                 join_ns_name(&gvar.ns_path, &gvar.name), gvar.clone(),
             );
             continue;
@@ -435,11 +429,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         for (k, (ns_path, init_stmt)) in pending_dyn_init_stmts.into_iter().enumerate() {
             let init_fn_name = format!("__cxx_global_var_init_{k}");
             let idx = compiler.func_asts.len();
-            compiler
-                .func_by_short_name
-                .entry(init_fn_name.clone())
-                .or_default()
-                .push(idx);
+            compiler.push_func_decl(init_fn_name.clone(), idx);
             compiler.func_asts.push(CxxFuncAst {
                 tu_idx: 0,
                 ns_path: ns_path.clone(),
@@ -481,7 +471,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     for (ns, sa_cond, sa_msg) in &all_static_asserts {
-        let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &StdHashMap::new())?;
+        let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &FxHashMap::default())?;
         if !compiler.const_val_as_bool(val)? {
             return Err(if sa_msg.is_empty() {
                 "static_assert failed".to_string()
@@ -548,6 +538,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                                 && m.is_const_method == ast.is_const_method
                         });
                     if !already_on_cls {
+                        compiler.before_class_change(cid);
                         compiler.classes[cid.0 as usize].method_ast_ids.push(idx);
                         let _ = compiler.get_or_queue_func_instance(idx, Some(cid), &[])?;
                     }
@@ -700,8 +691,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         monomorph_stats,
         unwind_tables: true,
         symbol_aliases: Vec::new(),
-        sym_visibilities: StdHashMap::new(),
-        weak_externs: std::collections::HashSet::new(),
+        sym_visibilities: Default::default(),
+        weak_externs: Default::default(),
         ctors: compiler.ctors,
         dtors: compiler.dtors,
     })
@@ -735,7 +726,7 @@ fn register_cxx_constant_var<B: ComputeBackend + Clone>(
         None => (false, 1u32),
         Some(Some(len_e)) => {
             let n = compiler
-                .eval_cxx_constexpr(len_e, &cvar.ns_path, None, env, &StdHashMap::new())?
+                .eval_cxx_constexpr(len_e, &cvar.ns_path, None, env, &FxHashMap::default())?
                 .as_i64()?;
             if n <= 0 {
                 return Err(format!("invalid `__constant__` array size {n} on `{}`", cvar.name));
@@ -899,12 +890,10 @@ fn register_integral_constant<B: ComputeBackend + Clone>(
         CxxExpr::InitList(items) if items.len() == 1 => &items[0],
         other => other,
     };
-    if let Ok(cv) = compiler.eval_cxx_constexpr(scalar, &var.ns_path, None, env, &StdHashMap::new())
+    if let Ok(cv) = compiler.eval_cxx_constexpr(scalar, &var.ns_path, None, env, &FxHashMap::default())
         && let Ok(value) = cv.cast_to_int(kind)
     {
-        compiler
-            .const_env
-            .insert_const(join_ns_name(&var.ns_path, &var.name), value);
+        compiler.set_const(join_ns_name(&var.ns_path, &var.name), value);
     }
 }
 
@@ -962,7 +951,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let idx = self.cxx_global_vars.len() as u32;
         self.cxx_global_vars
             .push((symbol.clone(), ty.with_const(), hir));
-        self.cxx_global_var_by_fq.insert(key, idx);
+        self.cache_global(key, idx);
         self.globals.push(crate::hir::HirGlobalVar {
             name: symbol,
             ty: hir,
@@ -1066,14 +1055,13 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         if gvar.is_extern && gvar.init.is_none() {
             return Ok(());
         }
-        compiler.cxx_global_vars[existing_idx as usize] =
-            (sym_name.clone(), cxx_ty.clone(), hir_ty);
+        compiler.replace_global(existing_idx, (sym_name.clone(), cxx_ty.clone(), hir_ty));
     } else {
         let gidx = compiler.cxx_global_vars.len() as u32;
         compiler
             .cxx_global_vars
             .push((sym_name.clone(), cxx_ty.clone(), hir_ty));
-        compiler.cxx_global_var_by_fq.insert(fq.clone(), gidx);
+        compiler.cache_global(fq.clone(), gidx);
     }
 
     if gvar.is_extern && gvar.init.is_none() {
@@ -1400,7 +1388,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
                 -*v
             }
             other => {
-                let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &StdHashMap::new())?;
+                let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &FxHashMap::default())?;
                 match cv {
                     gpucc_ir::constexpr_eval::ConstVal::Float(f) => f64::from(f),
                     other_cv => other_cv.as_i64()? as f64,
@@ -1410,7 +1398,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
         dst[..8].copy_from_slice(&d.to_le_bytes());
         return Ok(());
     }
-    let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &StdHashMap::new())?;
+    let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &FxHashMap::default())?;
     write_const_value_bytes(&compiler.types, &cv, elem_hir, dst)
 }
 

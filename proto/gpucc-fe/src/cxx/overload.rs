@@ -30,11 +30,11 @@ const ELLIPSIS_CONVERSION_COST: u32 = 1000;
 impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn compute_param_abi(&mut self, ty: &CxxType, is_global_kernel: bool) -> ParamAbi {
         if ty.is_ref() {
-            let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+            let hty = self.query_hir_type(ty);
             return ParamAbi::Scalar(hty);
         }
         if ty.is_member_fn_ptr() {
-            let pmf_ty = CxxType::pmf_hir_type(&mut self.types);
+            let pmf_ty = self.query_hir_type(ty);
             return ParamAbi::TrivialByValStruct(pmf_ty);
         }
         if let CxxType::Class(cid) = *ty.unqualified() {
@@ -47,7 +47,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             return ParamAbi::TrivialByValStruct(struct_ty);
         }
-        let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+        let hty = self.query_hir_type(ty);
         ParamAbi::Scalar(hty)
     }
 
@@ -56,11 +56,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return RetAbi::Void;
         }
         if ty.is_ref() {
-            let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+            let hty = self.query_hir_type(ty);
             return RetAbi::Scalar(hty);
         }
         if ty.is_member_fn_ptr() {
-            let pmf_ty = CxxType::pmf_hir_type(&mut self.types);
+            let pmf_ty = self.query_hir_type(ty);
             return RetAbi::RegStruct { struct_ty: pmf_ty };
         }
         if let CxxType::Class(cid) = *ty.unqualified() {
@@ -73,7 +73,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             return RetAbi::SretPtr { struct_ty };
         }
-        let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+        let hty = self.query_hir_type(ty);
         RetAbi::Scalar(hty)
     }
 
@@ -698,15 +698,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         if let Some(&existing) = self.func_inst_by_key.get(&mangled_name) {
             if !self.func_instances[existing.0 as usize].has_body && has_body {
-                self.before_declaration();
-                self.func_instances[existing.0 as usize].ast_idx = ast_idx;
-                self.func_instances[existing.0 as usize].has_body = true;
+                let instance = self.function_mut(existing);
+                instance.ast_idx = ast_idx;
+                instance.has_body = true;
                 // The defining declaration decides: `inline R C::f() { ... }` after a plain
                 // in-class declaration is still an inline function.
                 if (ast.is_inline || ast.in_class)
-                    && self.func_instances[existing.0 as usize].linkage == SymLinkage::Global
+                    && instance.linkage == SymLinkage::Global
                 {
-                    self.func_instances[existing.0 as usize].linkage = SymLinkage::Weak;
+                    instance.linkage = SymLinkage::Weak;
                 }
                 self.pending_func_queue.push(existing);
             }
@@ -734,11 +734,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             SymLinkage::Global
         };
 
-        self.before_declaration();
         let has_this = enclosing_class.is_some() && !ast.is_static;
         let this_hir_ty = if let Some(cid) = enclosing_class.filter(|_| has_this) {
             let s_ty = self.classes[cid.0 as usize].hir_ty;
-            Some(self.types.intern_ptr(s_ty))
+            Some(self.intern_hir_ptr(s_ty))
         } else {
             None
         };
@@ -790,7 +789,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             has_body,
             inst_depth,
         });
-        self.func_inst_by_key.insert(mangled_name.clone(), fid);
+        self.cache_function(mangled_name.clone(), fid);
 
         if has_body {
             self.pending_func_queue.push(fid);
@@ -820,7 +819,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             RetAbi::Scalar(t) => t,
             RetAbi::RegStruct { struct_ty } => struct_ty,
             RetAbi::SretPtr { struct_ty } => {
-                let pty = self.types.intern_ptr(struct_ty);
+                let pty = self.intern_hir_ptr(struct_ty);
                 params.push(pty);
                 pty
             }
@@ -832,7 +831,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             match *pabi {
                 ParamAbi::Scalar(t) | ParamAbi::TrivialByValStruct(t) => params.push(t),
                 ParamAbi::IndirectStruct { struct_ty } => {
-                    params.push(self.types.intern_ptr(struct_ty));
+                    params.push(self.intern_hir_ptr(struct_ty));
                 }
             }
         }
