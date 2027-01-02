@@ -1,0 +1,2477 @@
+//! Checked CIR → MIR. Scalars and V128 values live in registers; aggregate
+//! values are addresses. `Place` distinguishes an object (possibly a bitfield)
+//! from its value. All layout and calling-convention decisions come from CIR.
+//!
+//! The input type table must already describe the target data model. Lowering
+//! runs the normalizing nanopasses on private copies, preserving caller IDs.
+
+use crate::mir::simd::{
+    SimdBinOp, SimdLaneKind, SimdUnaryOp, pack_shuffle32, pack_simd_lane_idx, pack_simd_op,
+};
+use crate::mir::*;
+use crate::{MirPipeline, TargetArch};
+use gpucc_algebra::ComputeBackend;
+use gpucc_cir::{
+    Aapcs64Abi, AbiArgPlan, AbiRegClass, AbiReturnPlan, AddrSpace, AssignOp, BinOp, BitfieldLayout,
+    BuiltinId, BytesId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind as E, CirStmtKind as S,
+    CirType, CirTypeId as Ty, CirTypeTable as Types, CleanupAction, CleanupSlice, DeclId,
+    EightbyteClass as Eb, ExecSpace as Space, ExprId, FuncSig, InitDesignator, InitElemSlice,
+    Linkage, NanopassPipeline, NvptxAbi, OwnedConstFoldPass, OwnedDesugarCompoundOpPass, RecordId,
+    RecordMemberIndex as Member, Span, StmtId, StmtSlice, StrId, SysvAmd64Abi, TargetAbi, UnaryOp,
+    ValueCat, VarId,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+mod data;
+use data::Literals;
+
+type Result<T> = std::result::Result<T, String>;
+type Reg = u32;
+type Block = usize;
+
+/// Lower every declaration in arena order.
+pub fn lower_cir_module_to_mir<B: ComputeBackend>(
+    types: &Types,
+    arena: &CirArena,
+    target: TargetArch,
+    backend: &B,
+) -> Result<MirPipeline> {
+    let decls: Vec<_> = (0..arena.decls.len() as u32).map(DeclId).collect();
+    lower_cir_to_mir(types, arena, &decls, target, backend)
+}
+
+/// Lower the selected declarations, keeping the arena available for resolving
+/// references (e.g. to a prototype outside the selection). `Common` denotes a
+/// tentative definition; `External` without an initializer denotes an extern.
+pub fn lower_cir_to_mir<B: ComputeBackend>(
+    types: &Types,
+    arena: &CirArena,
+    decls: &[DeclId],
+    target: TargetArch,
+    backend: &B,
+) -> Result<MirPipeline> {
+    lower_cir_with_symbols(types, arena, decls, target, backend, &Default::default())
+}
+
+/// Optional symbol information not encoded by `CirDecl` itself. In particular,
+/// an uninitialized, externally linked definition need not be a common symbol.
+#[derive(Default)]
+pub struct CirSymbols {
+    pub visibilities: FxHashMap<DeclId, SymVisibility>,
+    pub extern_globals: FxHashMap<DeclId, bool>,
+}
+
+/// Like [`lower_cir_to_mir`] with per-declaration ELF annotations.
+pub fn lower_cir_with_symbols<B: ComputeBackend>(
+    types: &Types,
+    arena: &CirArena,
+    decls: &[DeclId],
+    target: TargetArch,
+    backend: &B,
+    symbols: &CirSymbols,
+) -> Result<MirPipeline> {
+    let mut types = types.clone();
+    let mut arena = arena.clone();
+    let selected: FxHashSet<_> = decls.iter().copied().collect();
+    // A different translation unit or a still unchecked function may share
+    // these pools. Do not normalize it or change the meaning of DeclIds.
+    for (i, decl) in arena.decls.iter_mut().enumerate() {
+        if !selected.contains(&DeclId(i as u32)) {
+            match decl {
+                CirDecl::GlobalVar { init, .. } => *init = None,
+                CirDecl::Function { body, .. } => *body = None,
+            }
+        }
+    }
+    NanopassPipeline::new()
+        .add_pass(OwnedDesugarCompoundOpPass)
+        .add_pass(OwnedConstFoldPass)
+        .run(&mut arena, &mut types);
+    let cx = Context {
+        types: &types,
+        arena: &arena,
+        target,
+    };
+    let mut mir = MirModule::default();
+    let mut literals = Literals::default();
+    let mut device_variants = MirModule::default();
+    let mut kernels = FxHashSet::default();
+    // Retain the strongest declaration of each symbol, in source order.
+    let mut chosen = FxHashMap::default();
+    for &id in decls {
+        let Some(decl) = arena.decls.get(id.0 as usize) else {
+            return Err(format!("invalid CIR declaration {id:?}"));
+        };
+        let (name, rank) = match decl {
+            CirDecl::Function { name, body, .. } => (*name, if body.is_some() { 2 } else { 0 }),
+            CirDecl::GlobalVar {
+                name,
+                init,
+                linkage,
+                ..
+            } => {
+                let ext = symbols
+                    .extern_globals
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(*linkage == Linkage::External && init.is_none());
+                if ext && init.is_some() {
+                    return Err("extern-only object has an initializer".into());
+                }
+                (
+                    *name,
+                    if ext {
+                        0
+                    } else if init.is_some() {
+                        2
+                    } else {
+                        1
+                    },
+                )
+            }
+        };
+        if let Some(&visibility) = symbols.visibilities.get(&id) {
+            mir.sym_visibilities
+                .insert(arena.get_str(name).into(), visibility);
+        }
+        let (prev, strength) = chosen.entry(name).or_insert((id, rank));
+        if *strength == 2 && rank == 2 && *prev != id {
+            return Err(format!("multiple definitions of {}", arena.get_str(name)));
+        }
+        if rank > *strength {
+            (*prev, *strength) = (id, rank);
+        }
+    }
+    for &id in decls {
+        let decl = arena.decl(id);
+        let (name, linkage) = match *decl {
+            CirDecl::Function { name, linkage, .. } | CirDecl::GlobalVar { name, linkage, .. } => {
+                (name, linkage)
+            }
+        };
+        let Some(&(chosen_id, strength)) = chosen.get(&name) else {
+            continue;
+        };
+        if id != chosen_id {
+            continue;
+        }
+        chosen.remove(&name);
+        let name = arena.get_str(name);
+        let linkage = match linkage {
+            Linkage::Internal => SymLinkage::Local,
+            Linkage::WeakODR | Linkage::LinkOnceODR => SymLinkage::Weak,
+            Linkage::External | Linkage::Common => SymLinkage::Global,
+        };
+        if strength == 0 && linkage == SymLinkage::Weak {
+            mir.weak_externs.insert(name.into());
+        }
+        match decl {
+            CirDecl::GlobalVar { .. } => cx.global(
+                decl,
+                name.into(),
+                linkage,
+                strength == 0,
+                &mut literals,
+                &mut mir,
+            )?,
+            CirDecl::Function { exec_space, .. } => {
+                let mut cx = cx;
+                if *exec_space == Space::GlobalKernel {
+                    kernels.insert(name);
+                }
+                if matches!(exec_space, Space::Device | Space::GlobalKernel) {
+                    cx.target = TargetArch::Ptx;
+                }
+                cx.lower_function(id, linkage, &mut literals, &mut mir, backend)?;
+                if *exec_space == Space::HostDevice && target != TargetArch::Ptx {
+                    // Both the signature and the calls inside the body can
+                    // differ (e.g. host sret vs a by-value .param result).
+                    cx.target = TargetArch::Ptx;
+                    cx.lower_function(id, linkage, &mut literals, &mut device_variants, backend)?;
+                }
+            }
+        }
+    }
+    literals.finish(&mut mir);
+    mir.has_cuda_launches = mir.funcs.iter().any(|f| {
+        matches!(f.exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+            && f.insts.iter().any(|i| {
+                i.op == MirOp::Call && kernels.contains(f.call_symbols[i.src0 as usize].as_str())
+            })
+    });
+    let mut split = split_host_device(&mir);
+    // split_host_device preserves declaration order in both lists.
+    for (f, variant) in split
+        .device
+        .funcs
+        .iter_mut()
+        .filter(|f| f.exec_space == ExecSpace::HostDevice)
+        .zip(device_variants.funcs)
+    {
+        *f = variant;
+    }
+    for (e, variant) in split
+        .device
+        .externs
+        .iter_mut()
+        .filter(|e| e.exec_space == ExecSpace::HostDevice)
+        .zip(device_variants.externs)
+    {
+        *e = variant;
+    }
+    Ok(MirPipeline { mir, split })
+}
+
+// The current CIR dialect has no native label/goto statement. Keep these
+// markers as impure, typed statements across both nanopasses. A label denotes
+// the position immediately before the following statement in its scope.
+const LABEL: &str = "__gpucc_cir.label:";
+const GOTO: &str = "__gpucc_cir.goto:";
+
+fn marker(arena: &mut CirArena, prefix: &str, label: &str, span: Span) -> StmtId {
+    let id = arena.intern_str(&format!("{prefix}{label}"));
+    let e = arena.push_expr(CirExpr {
+        kind: E::Builtin(BuiltinId::Custom(id), Default::default()),
+        ty: Types::VOID,
+        value_cat: ValueCat::PRValue,
+        span,
+    });
+    arena.push_stmt(S::Expr(e), span)
+}
+
+/// Define a function-local label at this statement position.
+pub fn cir_label(arena: &mut CirArena, label: &str, span: Span) -> StmtId {
+    marker(arena, LABEL, label, span)
+}
+
+/// Branch to a function-local label, running all exited scope cleanups.
+pub fn cir_goto(arena: &mut CirArena, label: &str, span: Span) -> StmtId {
+    marker(arena, GOTO, label, span)
+}
+
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    types: &'a Types,
+    arena: &'a CirArena,
+    target: TargetArch,
+}
+
+fn unsigned(ty: MirType) -> bool {
+    matches!(
+        ty,
+        MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 | MirType::Ptr
+    )
+}
+
+fn narrow_index(n: usize) -> Result<u16> {
+    n.try_into()
+        .map_err(|_| format!("MIR index {n} exceeds u16"))
+}
+
+#[derive(Clone, Copy)]
+enum Passing {
+    Scalar(MirType),
+    // A transparent union or single-vector wrapper with scalar ABI.
+    Wrapped(MirType),
+    Aggregate(u32, u32, Option<SmallStructRetDesc>),
+    ByRef { copy: bool },
+    Ignore,
+}
+
+impl Passing {
+    fn reg_type(self) -> MirType {
+        match self {
+            Self::Scalar(t) | Self::Wrapped(t) => t,
+            Self::Aggregate(_, _, d) => MirType::encode_struct_param_abi(d),
+            Self::ByRef { .. } => MirType::Ptr,
+            Self::Ignore => MirType::Void,
+        }
+    }
+}
+
+struct Signature {
+    result: Ty,
+    ret: MirType,
+    sret: bool,
+    desc: Option<SmallStructRetDesc>,
+    params: Vec<(Ty, Passing)>,
+}
+
+impl Signature {
+    fn incoming(&self) -> impl Iterator<Item = Passing> + '_ {
+        self.sret
+            .then_some(Passing::Scalar(MirType::Ptr))
+            .into_iter()
+            .chain(
+                self.params
+                    .iter()
+                    .filter_map(|&(_, p)| (!matches!(p, Passing::Ignore)).then_some(p)),
+            )
+    }
+    fn param_types(&self) -> Vec<MirType> {
+        self.incoming().map(Passing::reg_type).collect()
+    }
+    fn layouts(&self) -> Vec<Option<(u32, u32)>> {
+        self.incoming()
+            .map(|p| match p {
+                Passing::Aggregate(s, a, _) => Some((s, a)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl<'a> Context<'a> {
+    fn lower_function<B: ComputeBackend>(
+        self,
+        id: DeclId,
+        linkage: SymLinkage,
+        literals: &mut Literals,
+        mir: &mut MirModule,
+        backend: &B,
+    ) -> Result<()> {
+        let CirDecl::Function {
+            sig,
+            params,
+            body,
+            exec_space,
+            ..
+        } = self.arena.decl(id)
+        else {
+            unreachable!()
+        };
+        let space = match exec_space {
+            Space::Host => ExecSpace::Host,
+            Space::Device => ExecSpace::Device,
+            Space::HostDevice => ExecSpace::HostDevice,
+            Space::GlobalKernel => ExecSpace::GlobalKernel,
+        };
+        let name = self.name(id);
+        let sig = self.types.func_sig(*sig);
+        let abi = self
+            .signature(sig, &[])
+            .map_err(|e| format!("{name}: {e}"))?;
+        if let Some(body) = *body {
+            let builder = Builder::new(self, literals, name.to_owned(), space, linkage, &abi);
+            let mut f = builder
+                .function(&abi, params, body)
+                .map_err(|e| format!("{name}: {e}"))?;
+            optimize_and_analyze_mir_func(&mut f, backend);
+            mir.funcs.push(f);
+        } else {
+            mir.externs.push(MirExtern {
+                name: name.to_owned(),
+                exec_space: space,
+                ret_ty: abi.ret,
+                param_tys: abi.param_types(),
+                param_struct_layouts: abi.layouts(),
+                variadic: sig.is_variadic,
+                ret_struct_desc: abi.desc,
+            });
+        }
+        Ok(())
+    }
+    fn name(self, id: DeclId) -> &'a str {
+        match *self.arena.decl(id) {
+            CirDecl::Function { name, .. } | CirDecl::GlobalVar { name, .. } => {
+                self.arena.get_str(name)
+            }
+        }
+    }
+    fn kind(self, ty: Ty) -> CirType {
+        *self.types.get(self.types.unqualified(ty))
+    }
+    fn size(self, ty: Ty) -> Result<u32> {
+        self.types
+            .size_of(ty)
+            .try_into()
+            .map_err(|_| format!("object {ty:?} exceeds MIR size limit"))
+    }
+    fn layout(self, record: RecordId) -> Result<&'a gpucc_cir::RecordLayout> {
+        self.types
+            .record_layout(record)
+            .ok_or_else(|| format!("incomplete {record:?}"))
+    }
+    fn aggregate(self, ty: Ty) -> bool {
+        matches!(
+            self.kind(ty),
+            CirType::Array { .. }
+                | CirType::Record(_)
+                | CirType::Complex { .. }
+                | CirType::MemberFuncPtr { .. }
+        )
+    }
+    fn pointee(self, ty: Ty) -> Option<Ty> {
+        match self.kind(ty) {
+            CirType::Ptr { pointee, .. } | CirType::Array { elem: pointee, .. } => Some(pointee),
+            _ => None,
+        }
+    }
+    fn stride(self, ty: Ty) -> Result<u64> {
+        let elem = self.pointee(ty).ok_or("pointer operand expected")?;
+        if self.types.is_void(elem) {
+            return Ok(1);
+        }
+        let n = self.types.size_of(elem);
+        if n == 0 {
+            return Err("zero pointer stride".into());
+        }
+        Ok(n)
+    }
+    fn reg(self, ty: Ty) -> Result<MirType> {
+        use MirType::*;
+        if !ty.is_known() {
+            return Err("untyped expression in CIR lowering".into());
+        }
+        Ok(match self.kind(ty) {
+            CirType::Void => Void,
+            CirType::Bool => U8,
+            CirType::Enum(id) => return self.reg(self.types.enum_def(id).underlying_ty),
+            CirType::Int { bits, signed } => match (bits, signed) {
+                (8, true) => I8,
+                (8, false) => U8,
+                (16, true) => I16,
+                (16, false) => U16,
+                (32, true) => I32,
+                (32, false) => U32,
+                (64, true) => I64,
+                (64, false) => U64,
+                _ => return Err(format!("unsupported MIR integer width {bits}")),
+            },
+            CirType::Float { bits: 32, .. } => F32,
+            CirType::Float { bits: 64, .. } => F64,
+            CirType::Float { bits, .. } => {
+                return Err(format!("unsupported MIR float width {bits}"));
+            }
+            CirType::Vector { .. } => {
+                self.lane(ty)?;
+                V128
+            }
+            CirType::MemberDataPtr { .. } => I64,
+            _ => Ptr,
+        })
+    }
+    fn lane(self, ty: Ty) -> Result<SimdLaneKind> {
+        use SimdLaneKind::*;
+        let CirType::Vector { elem, lanes } = self.kind(ty) else {
+            return Err("expected a vector".into());
+        };
+        Ok(match (self.reg(elem)?, lanes) {
+            (MirType::I8, 16) => I8x16,
+            (MirType::U8, 16) => U8x16,
+            (MirType::I16, 8) => I16x8,
+            (MirType::U16, 8) => U16x8,
+            (MirType::I32, 4) => I32x4,
+            (MirType::U32, 4) => U32x4,
+            (MirType::I64, 2) => I64x2,
+            (MirType::U64, 2) => U64x2,
+            (MirType::F32, 4) => F32x4,
+            (MirType::F64, 2) => F64x2,
+            _ => return Err(format!("unsupported V128 lane layout {:?}", self.kind(ty))),
+        })
+    }
+
+    // MIR carries both host classifications. Ask the classifiers about the
+    // value in isolation so a register-bank spill at this call site doesn't
+    // change the descriptor seen by the callee.
+    fn aggregate_abi(self, ty: Ty) -> Result<Passing> {
+        let size = self.size(ty)?;
+        let align = self.types.align_of(ty);
+        let sig = FuncSig {
+            ret_ty: ty,
+            params: Vec::new(),
+            is_variadic: false,
+        };
+        let arm = Aapcs64Abi.classify_function(self.types, &sig).ret;
+        let sysv = SysvAmd64Abi.classify_function(self.types, &sig).ret;
+        use AbiRegClass::*;
+        use AbiReturnPlan::DirectReg;
+        if size == 0
+            || (self.target == TargetArch::X86_64
+                && matches!(sysv, DirectReg(SysvEightbytes([Eb::NoClass, Eb::NoClass]))))
+        {
+            return Ok(Passing::Ignore);
+        }
+        if (self.target == TargetArch::AArch64
+            && matches!(
+                arm,
+                DirectReg(Hva {
+                    elem_bits: 128,
+                    count: 1
+                })
+            ))
+            || (self.target == TargetArch::X86_64
+                && matches!(sysv, DirectReg(SysvEightbytes([Eb::Sse, Eb::SseUp]))))
+        {
+            return Ok(Passing::Wrapped(MirType::V128));
+        }
+        if size > 16
+            || (self.target == TargetArch::X86_64
+                && matches!(sysv, AbiReturnPlan::IndirectSret { .. }))
+        {
+            if self.target == TargetArch::AArch64
+                && matches!(arm, DirectReg(Hfa { .. } | Hva { .. }))
+            {
+                return Err(
+                    "MIR cannot encode a homogeneous aggregate larger than 16 bytes".into(),
+                );
+            }
+            return Ok(Passing::Aggregate(size, align, None));
+        }
+        let aapcs = match arm {
+            DirectReg(Hfa {
+                elem_bits: 32,
+                count,
+            }) => AapcsSmallRet::HfaF32(count),
+            DirectReg(Hfa {
+                elem_bits: 64,
+                count,
+            }) => AapcsSmallRet::HfaF64(count),
+            _ => AapcsSmallRet::Gprs(size.div_ceil(8) as u8),
+        };
+        let eb = match sysv {
+            DirectReg(SysvEightbytes(eb)) => eb,
+            _ => [Eb::Integer; 2],
+        };
+        let bytes = if self.target == TargetArch::X86_64 && eb[1] == Eb::NoClass {
+            size.min(8)
+        } else {
+            size
+        };
+        Ok(Passing::Aggregate(
+            bytes,
+            align,
+            Some(SmallStructRetDesc {
+                byte_size: bytes as u8,
+                align_log2: align.trailing_zeros().min(7) as u8,
+                aapcs,
+                sysv_eb0_sse: eb[0] == Eb::Sse,
+                sysv_eb1_sse: eb[1] == Eb::Sse,
+            }),
+        ))
+    }
+    fn signature(self, sig: &FuncSig, extras: &[Ty]) -> Result<Signature> {
+        let abi: &dyn TargetAbi = match self.target {
+            TargetArch::AArch64 => &Aapcs64Abi,
+            TargetArch::X86_64 => &SysvAmd64Abi,
+            TargetArch::Ptx => &NvptxAbi,
+        };
+        let plan = abi
+            .classify_call(self.types, sig, extras)
+            .ok_or("too many call arguments")?;
+        let result = sig.ret_ty;
+        let mut ret = self.reg(result)?;
+        let mut desc = None;
+        let sret = matches!(plan.ret, AbiReturnPlan::IndirectSret { .. });
+        if sret {
+            ret = MirType::Ptr;
+        } else if let AbiReturnPlan::ParamMemory { size, align } = plan.ret
+            && (size > 16 || self.size(result)? == 0)
+        {
+            // NVPTX returns trivial composites in `.param` memory, *not* by
+            // hidden pointer. The call and definition carry identical sizes.
+            ret = MirType::Ptr;
+            desc = Some(SmallStructRetDesc {
+                byte_size: size
+                    .try_into()
+                    .map_err(|_| "PTX .param return exceeds 255 bytes")?,
+                align_log2: align.trailing_zeros() as u8,
+                aapcs: AapcsSmallRet::Gprs(if size > 16 { 0 } else { 1 }),
+                sysv_eb0_sse: false,
+                sysv_eb1_sse: false,
+            });
+        } else if self.aggregate(result) {
+            match self.aggregate_abi(result)? {
+                Passing::Ignore => ret = MirType::Void,
+                Passing::Wrapped(t) => ret = t,
+                Passing::Aggregate(_, _, Some(d)) => desc = Some(d),
+                _ => return Err(format!("MIR cannot encode direct return {:?}", plan.ret)),
+            }
+        }
+        let mut params = Vec::with_capacity(plan.args.len());
+        for (&ty, p) in sig.params.iter().chain(extras).zip(plan.args) {
+            let arg = if matches!(self.kind(ty), CirType::Array { .. } | CirType::Func(_)) {
+                Passing::Scalar(MirType::Ptr)
+            } else if let AbiArgPlan::IndirectByRef { caller_copy } = p {
+                Passing::ByRef { copy: caller_copy }
+            } else if let Some(member) = self
+                .types
+                .transparent_union_layout(ty)
+                .and_then(|l| l.member_type(0))
+            {
+                if self.aggregate(member) {
+                    self.aggregate_abi(member)?
+                } else {
+                    Passing::Wrapped(self.reg(member)?)
+                }
+            } else if self.target == TargetArch::Ptx && self.aggregate(ty) && self.size(ty)? == 0 {
+                Passing::Aggregate(1, self.types.align_of(ty), None)
+            } else if self.aggregate(ty) {
+                self.aggregate_abi(ty)?
+            } else {
+                Passing::Scalar(self.reg(ty)?)
+            };
+            params.push((ty, arg));
+        }
+        Ok(Signature {
+            result,
+            ret,
+            sret,
+            desc,
+            params,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    addr: Reg,
+    ty: Ty,
+    bit: Option<&'a BitfieldLayout>,
+}
+impl Place<'_> {
+    fn plain(addr: Reg, ty: Ty) -> Self {
+        Self {
+            addr,
+            ty,
+            bit: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Stack(u32, u32), // slot, actual alignment
+    Shared(u32),
+    Indirect(Reg),
+}
+
+#[derive(Clone, Copy)]
+struct Exit {
+    block: Block,
+    depth: usize,
+}
+
+struct Builder<'a, 'm> {
+    cx: Context<'a>,
+    a: &'a CirArena,
+    literals: &'m mut Literals,
+    f: MirFunc,
+    result: Ty,
+    sret: Option<Reg>,
+    symbols: FxHashMap<&'a str, u32>,
+    vars: FxHashMap<VarId, Storage>,
+    shared: FxHashMap<StrId, u32>,
+    blocks: Vec<Vec<MirInst>>,
+    current: Block,
+    scopes: Vec<CleanupSlice>,
+    breaks: Vec<Exit>,
+    continues: Vec<Exit>,
+    labels: FxHashMap<&'a str, (Block, Vec<CleanupAction>)>,
+    gotos: Vec<(&'a str, Block, Vec<CleanupAction>)>,
+}
+
+impl<'a, 'm> Builder<'a, 'm> {
+    fn new(
+        cx: Context<'a>,
+        literals: &'m mut Literals,
+        name: String,
+        exec_space: ExecSpace,
+        linkage: SymLinkage,
+        abi: &Signature,
+    ) -> Self {
+        Self {
+            cx,
+            a: cx.arena,
+            literals,
+            result: abi.result,
+            sret: None,
+            f: MirFunc {
+                name,
+                exec_space,
+                linkage,
+                ret_ty: abi.ret,
+                param_tys: abi.param_types(),
+                param_struct_layouts: abi.layouts(),
+                vreg_types: Vec::new(),
+                stack_slots: Vec::new(),
+                shared_vars: Vec::new(),
+                inline_asms: Vec::new(),
+                insts: Vec::new(),
+                blocks: Vec::new(),
+                call_symbols: Vec::new(),
+                has_sret: abi.sret,
+                ret_struct_desc: abi.desc,
+                launch_bounds: None,
+            },
+            symbols: FxHashMap::default(),
+            vars: FxHashMap::default(),
+            shared: FxHashMap::default(),
+            blocks: vec![Vec::new()],
+            current: 0,
+            scopes: Vec::new(),
+            breaks: Vec::new(),
+            continues: Vec::new(),
+            labels: FxHashMap::default(),
+            gotos: Vec::new(),
+        }
+    }
+    fn function(mut self, abi: &Signature, params: &[VarId], body: StmtId) -> Result<MirFunc> {
+        if params.len() != abi.params.len() {
+            return Err("parameter count does not match signature".into());
+        }
+        narrow_index(self.f.param_tys.len())?;
+        let mut index = 0;
+        if abi.sret {
+            self.sret = Some(self.op(MirOp::Param, MirType::Ptr, 0, 0));
+            index += 1;
+        }
+        for (&var, &(ty, pass)) in params.iter().zip(&abi.params) {
+            let reg = pass.reg_type();
+            if matches!(pass, Passing::ByRef { .. }) {
+                let p = self.op(MirOp::Param, MirType::Ptr, index, 0);
+                self.vars.insert(var, Storage::Indirect(p));
+            } else {
+                let v = self.a.var(var);
+                let adjusted = matches!(self.cx.kind(ty), CirType::Array { .. } | CirType::Func(_));
+                let (size, align) = if adjusted {
+                    (8, 8)
+                } else {
+                    (self.cx.size(ty)?, self.cx.types.align_of(ty))
+                };
+                let storage = self.stack(
+                    size,
+                    align.max(v.align_override.unwrap_or(1)),
+                    matches!(pass, Passing::Aggregate(..)),
+                )?;
+                self.vars.insert(var, storage);
+                if matches!(pass, Passing::Ignore) {
+                    continue;
+                }
+                let dest = self.addr(storage);
+                if let Passing::Aggregate(bytes, _, _) = pass {
+                    self.effect(
+                        MirOp::ParamStructCopy,
+                        MirType::Ptr,
+                        dest,
+                        bytes,
+                        index as u16,
+                    );
+                } else {
+                    let arg = self.op(MirOp::Param, reg, index, 0);
+                    self.store(dest, arg, reg);
+                }
+            }
+            index += 1;
+        }
+        self.stmt(body)?;
+        if !self.terminated() {
+            self.return_value(None)?;
+        }
+        // Postpone goto edges until the target's lexical cleanup stack is
+        // known (including forward jumps). No jumps into live destructors.
+        for (label, source, active) in std::mem::take(&mut self.gotos) {
+            let (dest, target) = self
+                .labels
+                .get(label)
+                .ok_or_else(|| format!("undefined label {label}"))?;
+            if !active.starts_with(target) {
+                return Err(format!("goto {label} enters a cleanup scope"));
+            }
+            let (dest, n) = (*dest, target.len());
+            self.current = source;
+            self.blocks[source].pop();
+            self.cleanup(&active[n..])?;
+            self.br(dest);
+        }
+        self.flatten()
+    }
+
+    fn symbol(&mut self, name: &'a str) -> u32 {
+        *self.symbols.entry(name).or_insert_with(|| {
+            let idx = self.f.call_symbols.len() as u32;
+            self.f.call_symbols.push(name.into());
+            idx
+        })
+    }
+    fn reg(&mut self, ty: MirType) -> Reg {
+        if ty == MirType::Void {
+            return NO_VREG;
+        }
+        let dst = self.f.vreg_types.len() as Reg;
+        self.f.vreg_types.push(ty);
+        dst
+    }
+    fn ty(&self, reg: Reg) -> MirType {
+        if reg == NO_VREG {
+            MirType::Void
+        } else {
+            self.f.vreg_types[reg as usize]
+        }
+    }
+    fn emit(&mut self, inst: MirInst) {
+        debug_assert!(!self.terminated());
+        self.blocks[self.current].push(inst);
+    }
+    fn effect(&mut self, op: MirOp, ty: MirType, src0: u32, src1: u32, aux: u16) {
+        self.emit(MirInst {
+            op,
+            ty,
+            dst: NO_VREG,
+            src0,
+            src1,
+            aux,
+        });
+    }
+    fn value(&mut self, op: MirOp, ty: MirType, src0: u32, src1: u32, aux: u16) -> Reg {
+        let dst = self.reg(ty);
+        self.emit(MirInst {
+            op,
+            ty,
+            dst,
+            src0,
+            src1,
+            aux,
+        });
+        dst
+    }
+    fn op(&mut self, op: MirOp, ty: MirType, src0: u32, src1: u32) -> Reg {
+        self.value(op, ty, src0, src1, 0)
+    }
+    fn int(&mut self, ty: MirType, n: i64) -> Reg {
+        let r = self.reg(ty);
+        let n = match ty {
+            MirType::I8 => n as i8 as i64,
+            MirType::U8 => n as u8 as i64,
+            MirType::I16 => n as i16 as i64,
+            MirType::U16 => n as u16 as i64,
+            MirType::I32 => n as i32 as i64,
+            MirType::U32 => n as u32 as i64,
+            _ => n,
+        };
+        self.emit(MirInst::const_int(r, ty, n));
+        r
+    }
+    fn zero(&mut self, ty: MirType) -> Reg {
+        match ty {
+            MirType::F32 => self.op(MirOp::ConstF32, ty, 0, 0),
+            MirType::F64 => self.op(MirOp::ConstF64, ty, 0, 0),
+            MirType::V128 => self.op(MirOp::SimdZero, ty, 0, 0),
+            MirType::Void => NO_VREG,
+            _ => self.int(ty, 0),
+        }
+    }
+    fn copy_to(&mut self, dst: Reg, src: Reg) {
+        if dst != NO_VREG {
+            self.emit(MirInst {
+                op: MirOp::Copy,
+                ty: self.ty(dst),
+                dst,
+                src0: src,
+                src1: 0,
+                aux: 0,
+            });
+        }
+    }
+    fn block(&mut self) -> Block {
+        let b = self.blocks.len();
+        self.blocks.push(Vec::new());
+        b
+    }
+    fn terminated(&self) -> bool {
+        self.blocks[self.current]
+            .last()
+            .is_some_and(MirInst::is_terminator)
+    }
+    fn br(&mut self, b: Block) {
+        if !self.terminated() {
+            self.effect(MirOp::Br, MirType::Void, b as u32, 0, 0);
+        }
+    }
+    fn branch(&mut self, cond: Reg, yes: Block, no: Block) -> Result<()> {
+        self.effect(
+            MirOp::BrCond,
+            MirType::Void,
+            cond,
+            yes as u32,
+            narrow_index(no)?,
+        );
+        Ok(())
+    }
+    // Empty continuations after a return/break can still contain a label.
+    // Only decide reachability after all branches have been resolved.
+    fn flatten(mut self) -> Result<MirFunc> {
+        let mut live = vec![false; self.blocks.len()];
+        let mut todo = vec![0];
+        while let Some(b) = todo.pop() {
+            if live[b] {
+                continue;
+            }
+            live[b] = true;
+            let t = self.blocks[b].last().ok_or("empty block in MIR")?;
+            match t.op {
+                MirOp::Br => todo.push(t.src0 as usize),
+                MirOp::BrCond => {
+                    todo.push(t.src1 as usize);
+                    todo.push(t.aux as usize);
+                }
+                MirOp::Ret => (),
+                _ => return Err("unterminated block in MIR".into()),
+            }
+        }
+        let mut next = 0;
+        let ids: Vec<u32> = live
+            .iter()
+            .map(|&reachable| {
+                let id = next;
+                next += u32::from(reachable);
+                id
+            })
+            .collect();
+        for (mut insts, keep) in self.blocks.into_iter().zip(live) {
+            if !keep {
+                continue;
+            }
+            let t = insts.last_mut().unwrap();
+            let succs = match t.op {
+                MirOp::Br => {
+                    t.src0 = ids[t.src0 as usize];
+                    vec![t.src0]
+                }
+                MirOp::BrCond => {
+                    t.src1 = ids[t.src1 as usize];
+                    t.aux = ids[t.aux as usize] as u16;
+                    vec![t.src1, u32::from(t.aux)]
+                }
+                _ => Vec::new(),
+            };
+            self.f.blocks.push(MirBlock {
+                start_inst: self.f.insts.len() as u32,
+                inst_len: insts.len() as u32,
+                succs,
+            });
+            self.f.insts.extend(insts);
+        }
+        Ok(self.f)
+    }
+
+    fn stack(&mut self, size: u32, align: u32, padded: bool) -> Result<Storage> {
+        if !align.is_power_of_two() {
+            return Err("bad stack alignment".into());
+        }
+        let mut size = size.max(1);
+        let mut align = align;
+        if padded {
+            size = size
+                .checked_next_multiple_of(8)
+                .ok_or("ABI slot overflow")?;
+            align = align.max(8);
+        }
+        let id = self.f.stack_slots.len() as u32;
+        let slot_align = if matches!(self.f.exec_space, ExecSpace::Host | ExecSpace::HostDevice) {
+            align.min(16)
+        } else {
+            align
+        };
+        if align > slot_align {
+            size = size.checked_add(align - 1).ok_or("stack slot overflow")?;
+        }
+        self.f.stack_slots.push(MirStackSlot {
+            size,
+            align: slot_align,
+        });
+        Ok(Storage::Stack(id, align))
+    }
+    fn addr(&mut self, storage: Storage) -> Reg {
+        match storage {
+            Storage::Shared(index) => self.op(MirOp::SharedAddr, MirType::Ptr, index, 0),
+            Storage::Indirect(r) => r,
+            Storage::Stack(slot, align) => {
+                let raw = self.op(MirOp::StackAddr, MirType::Ptr, slot, 0);
+                if self.f.stack_slots[slot as usize].align >= align {
+                    return raw;
+                }
+                let sum = self.offset(raw, u64::from(align - 1));
+                let mask = self.int(MirType::I64, -i64::from(align));
+                self.op(MirOp::And, MirType::Ptr, sum, mask)
+            }
+        }
+    }
+    fn temp(&mut self, ty: Ty) -> Result<Reg> {
+        let slot = self.stack(self.cx.size(ty)?, self.cx.types.align_of(ty), false)?;
+        Ok(self.addr(slot))
+    }
+    fn shared(&mut self, name: StrId, size: u32, align: u32) -> Storage {
+        let id = *self.shared.entry(name).or_insert_with(|| {
+            let id = self.f.shared_vars.len() as u32;
+            self.f.shared_vars.push(MirSharedVar {
+                name: self.a.get_str(name).into(),
+                size,
+                align,
+                is_extern_dynamic: size == 0,
+            });
+            id
+        });
+        Storage::Shared(id)
+    }
+    fn declare(&mut self, var: VarId, init: Option<ExprId>) -> Result<()> {
+        let v = self.a.var(var);
+        let size = self.cx.size(v.ty)?;
+        let align = self
+            .cx
+            .types
+            .align_of(v.ty)
+            .max(v.align_override.unwrap_or(1));
+        let storage = if v.addr_space == AddrSpace::Shared {
+            self.shared(v.name, size, align)
+        } else {
+            self.stack(size, align, false)?
+        };
+        self.vars.insert(var, storage);
+        if let Some(id) = init {
+            let addr = self.addr(storage);
+            if let CirType::Ref { .. } = self.cx.kind(v.ty) {
+                let address = self.reference(id)?;
+                self.store(addr, address, MirType::Ptr);
+            } else {
+                self.init(Place::plain(addr, v.ty), id)?;
+            }
+        }
+        Ok(())
+    }
+    fn local(&mut self, var: VarId) -> Result<Reg> {
+        let storage = *self
+            .vars
+            .get(&var)
+            .ok_or_else(|| format!("unbound variable {var:?}"))?;
+        Ok(self.addr(storage))
+    }
+    fn offset(&mut self, base: Reg, bytes: u64) -> Reg {
+        if bytes == 0 {
+            return base;
+        }
+        let off = self.int(MirType::I64, bytes as i64);
+        self.op(MirOp::PtrAdd, MirType::Ptr, base, off)
+    }
+    fn indexed(&mut self, base: Reg, index: Reg, stride: u64, sub: bool) -> Result<Reg> {
+        let mut index = self.cast(index, MirType::I64)?;
+        if stride != 1 {
+            let scale = self.int(MirType::I64, stride as i64);
+            index = self.op(MirOp::Mul, MirType::I64, index, scale);
+        }
+        if sub {
+            index = self.op(MirOp::Neg, MirType::I64, index, 0);
+        }
+        Ok(self.op(MirOp::PtrAdd, MirType::Ptr, base, index))
+    }
+    fn store(&mut self, dest: Reg, val: Reg, ty: MirType) {
+        self.effect(MirOp::Store, ty, dest, val, 0);
+    }
+    // Never rely on Load.src1 or Store.aux offsets: the native emitters
+    // consume an already adjusted pointer. Large copies use a bounded CFG
+    // instead of generating thousands of temporaries for the liveness pass.
+    fn memory(&mut self, dest: Reg, src: Option<Reg>, size: u32, volatile: bool) -> Result<()> {
+        let mut off = 0;
+        // PTX generic ld/st instructions require natural alignment. Copies
+        // can come from packed records, so use byte transfers on the device.
+        let device = self.cx.target == TargetArch::Ptx;
+        if size > 128 || (device && size > 16) {
+            let i = self.reg(MirType::I64);
+            self.emit(MirInst::const_int(i, MirType::I64, 0));
+            let loop_bb = self.block();
+            let end = self.block();
+            self.br(loop_bb);
+            self.current = loop_bb;
+            let val = if let Some(src) = src {
+                let p = self.op(MirOp::PtrAdd, MirType::Ptr, src, i);
+                self.value(MirOp::Load, MirType::U8, p, 0, volatile.into())
+            } else {
+                self.zero(MirType::U8)
+            };
+            let p = self.op(MirOp::PtrAdd, MirType::Ptr, dest, i);
+            self.store(p, val, MirType::U8);
+            let one = self.int(MirType::I64, 1);
+            self.emit(MirInst {
+                op: MirOp::Add,
+                ty: MirType::I64,
+                dst: i,
+                src0: i,
+                src1: one,
+                aux: 0,
+            });
+            let n = self.int(MirType::I64, size.into());
+            let again = self.compare(MirCond::Ne, i, n);
+            self.branch(again, loop_bb, end)?;
+            self.current = end;
+            return Ok(());
+        }
+        for ty in [MirType::U64, MirType::U32, MirType::U16, MirType::U8] {
+            if device && ty != MirType::U8 {
+                continue;
+            }
+            while size - off >= ty.byte_size() {
+                let val = if let Some(src) = src {
+                    let from = self.offset(src, off.into());
+                    self.value(MirOp::Load, ty, from, 0, volatile.into())
+                } else {
+                    self.zero(ty)
+                };
+                let to = self.offset(dest, off.into());
+                self.store(to, val, ty);
+                off += ty.byte_size();
+            }
+        }
+        Ok(())
+    }
+    fn snapshot(&mut self, src: Reg, ty: Ty) -> Result<Reg> {
+        let size = self.cx.size(ty)?;
+        let slot = self.stack(size, self.cx.types.align_of(ty), true)?;
+        let dest = self.addr(slot);
+        if !size.is_multiple_of(8) {
+            let tail = self.offset(dest, (size & !7).into());
+            let zero = self.zero(MirType::U64);
+            self.store(tail, zero, MirType::U64);
+        }
+        self.memory(
+            dest,
+            Some(src),
+            size,
+            self.cx.types.top_quals(ty).is_volatile(),
+        )?;
+        Ok(dest)
+    }
+
+    fn active(&self, depth: usize) -> Vec<CleanupAction> {
+        self.scopes[depth..]
+            .iter()
+            .flat_map(|&scope| self.a.get_cleanup_slice(scope))
+            .copied()
+            .filter(|action| match action {
+                CleanupAction::RaiiDtor { var, .. } | CleanupAction::AttrCleanup { var, .. } => {
+                    self.vars.contains_key(var)
+                }
+                CleanupAction::UnwindLandingPad { .. } => false,
+            })
+            .collect()
+    }
+    fn cleanup(&mut self, actions: &[CleanupAction]) -> Result<()> {
+        for &action in actions.iter().rev() {
+            let (var, fn_id) = match action {
+                CleanupAction::RaiiDtor { var, dtor } => (var, dtor),
+                CleanupAction::AttrCleanup { var, cleanup_fn } => (var, cleanup_fn),
+                CleanupAction::UnwindLandingPad { .. } => continue,
+            };
+            let arg = self.local(var)?;
+            let sym = self.symbol(self.cx.name(fn_id));
+            self.effect(MirOp::CallArg, MirType::Ptr, arg, 0, 0);
+            self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
+        }
+        Ok(())
+    }
+    fn exit(&mut self, target: Exit) -> Result<()> {
+        self.cleanup(&self.active(target.depth))?;
+        self.br(target.block);
+        Ok(())
+    }
+    fn return_value(&mut self, value: Option<ExprId>) -> Result<()> {
+        // Snapshot the result *before* calling any cleanup. Returning a pointer
+        // to a cleaned-up local as a small-struct result would be too late.
+        let value = value
+            .map(|id| {
+                if matches!(self.cx.kind(self.result), CirType::Ref { .. }) {
+                    self.reference(id)
+                } else {
+                    self.expr(id)
+                }
+            })
+            .transpose()?;
+        let t = self.f.ret_ty;
+        let rv = if let Some(p) = self.sret {
+            self.memory(p, value, self.cx.size(self.result)?, false)?;
+            p
+        } else if t == MirType::Void {
+            NO_VREG
+        } else if self.f.ret_struct_desc.is_some() {
+            if let Some(src) = value {
+                self.snapshot(src, self.result)?
+            } else {
+                let size = self.cx.size(self.result)?;
+                let slot = self.stack(size, self.cx.types.align_of(self.result), true)?;
+                let p = self.addr(slot);
+                self.memory(p, None, size.next_multiple_of(8), false)?;
+                p
+            }
+        } else if let Some(v) = value {
+            if self.cx.aggregate(self.result) {
+                self.op(MirOp::Load, t, v, 0)
+            } else {
+                self.cast(v, t)?
+            }
+        } else {
+            self.zero(t)
+        };
+        self.cleanup(&self.active(0))?;
+        let pack = self.f.ret_struct_desc.map_or(0, |d| d.encode_u16().into());
+        self.effect(MirOp::Ret, t, rv, pack, 0);
+        Ok(())
+    }
+    fn stmts(&mut self, body: StmtSlice) -> Result<()> {
+        for &s in self.a.get_stmt_slice(body) {
+            self.stmt(s)?;
+        }
+        Ok(())
+    }
+    fn scope(
+        &mut self,
+        body: StmtSlice,
+        cleanups: CleanupSlice,
+        result: Option<ExprId>,
+    ) -> Result<Reg> {
+        let depth = self.scopes.len();
+        self.scopes.push(cleanups);
+        self.stmts(body)?;
+        let mut value = NO_VREG;
+        if !self.terminated() {
+            if let Some(e) = result {
+                value = self.expr(e)?;
+                if self.cx.aggregate(self.a.expr(e).ty) {
+                    value = self.snapshot(value, self.a.expr(e).ty)?;
+                }
+            }
+            self.cleanup(&self.active(depth))?;
+        }
+        self.scopes.pop();
+        Ok(value)
+    }
+    fn stmt(&mut self, id: StmtId) -> Result<()> {
+        if self.terminated() {
+            self.current = self.block();
+        }
+        match self.a.stmt(id).kind {
+            S::Scope { body, cleanups } => {
+                self.scope(body, cleanups, None)?;
+            }
+            S::VarDecl { var, init } => self.declare(var, init)?,
+            S::Expr(e) => {
+                if let E::Builtin(BuiltinId::Custom(name), args) = self.a.expr(e).kind
+                    && args.is_empty()
+                {
+                    let name = self.a.get_str(name);
+                    if let Some(label) = name.strip_prefix(LABEL) {
+                        let b = self.block();
+                        if self.labels.insert(label, (b, self.active(0))).is_some() {
+                            return Err(format!("duplicate label {label}"));
+                        }
+                        self.br(b);
+                        self.current = b;
+                        return Ok(());
+                    }
+                    if let Some(label) = name.strip_prefix(GOTO) {
+                        self.gotos.push((label, self.current, self.active(0)));
+                        self.br(self.current); // patched by function()
+                        return Ok(());
+                    }
+                }
+                self.expr(e)?;
+            }
+            S::Return(v) => self.return_value(v)?,
+            S::Break => self.exit(*self.breaks.last().ok_or("break outside loop or switch")?)?,
+            S::Continue => self.exit(*self.continues.last().ok_or("continue outside loop")?)?,
+            S::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let yes = self.block();
+                let end = self.block();
+                let no = if else_branch.is_some() {
+                    self.block()
+                } else {
+                    end
+                };
+                let test = self.condition(cond)?;
+                self.branch(test, yes, no)?;
+                self.current = yes;
+                self.stmt(then_branch)?;
+                self.br(end);
+                if let Some(other) = else_branch {
+                    self.current = no;
+                    self.stmt(other)?;
+                    self.br(end);
+                }
+                self.current = end;
+            }
+            S::While {
+                cond,
+                body,
+                is_do_while,
+            } => self.loop_body(Some(cond), None, body, is_do_while)?,
+            S::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(s) = init {
+                    self.stmt(s)?;
+                }
+                self.loop_body(cond, step, body, false)?;
+            }
+            S::Switch { cond, cases } => {
+                let v = self.expr(cond)?;
+                let end = self.block();
+                let arms = self.a.get_switch_cases(cases);
+                let labels: Vec<_> = arms.iter().map(|_| self.block()).collect();
+                let mut default = None;
+                let mut seen = FxHashSet::default();
+                for (arm, &label) in arms.iter().zip(&labels) {
+                    if let Some(n) = arm.value {
+                        if !seen.insert(n) {
+                            return Err("duplicate switch case".into());
+                        }
+                        let next = self.block();
+                        let case = self.int(self.ty(v), n as i64);
+                        let eq = self.compare(MirCond::Eq, v, case);
+                        self.branch(eq, label, next)?;
+                        self.current = next;
+                    } else if default.replace(label).is_some() {
+                        return Err("duplicate default".into());
+                    }
+                }
+                self.br(default.unwrap_or(end));
+                self.breaks.push(Exit {
+                    block: end,
+                    depth: self.scopes.len(),
+                });
+                for (i, arm) in arms.iter().enumerate() {
+                    self.current = labels[i];
+                    self.stmts(arm.body)?;
+                    self.br(labels.get(i + 1).copied().unwrap_or(end));
+                }
+                self.breaks.pop();
+                self.current = end;
+            }
+            S::TryCatch { .. } | S::Throw(_) => {
+                return Err("CIR exception regions require EH lowering".into());
+            }
+        }
+        Ok(())
+    }
+    fn loop_body(
+        &mut self,
+        cond: Option<ExprId>,
+        step: Option<ExprId>,
+        body: StmtId,
+        do_first: bool,
+    ) -> Result<()> {
+        let test = self.block();
+        let start = self.block();
+        let end = self.block();
+        let update = if step.is_some() { self.block() } else { test };
+        self.br(if do_first { start } else { test });
+        let depth = self.scopes.len();
+        self.breaks.push(Exit { block: end, depth });
+        self.continues.push(Exit {
+            block: update,
+            depth,
+        });
+        self.current = test;
+        if let Some(e) = cond {
+            let c = self.condition(e)?;
+            self.branch(c, start, end)?;
+        } else {
+            self.br(start);
+        }
+        self.current = start;
+        self.stmt(body)?;
+        self.br(update);
+        if let Some(e) = step {
+            self.current = update;
+            self.expr(e)?;
+            self.br(test);
+        }
+        self.breaks.pop();
+        self.continues.pop();
+        self.current = end;
+        Ok(())
+    }
+
+    fn compare(&mut self, cond: MirCond, x: Reg, y: Reg) -> Reg {
+        self.value(MirOp::Cmp, MirType::I32, x, y, cond as u16)
+    }
+    fn truth(&mut self, reg: Reg, negate: bool) -> Result<Reg> {
+        let ty = self.ty(reg);
+        if ty == MirType::Void || ty.is_v128() {
+            return Err("non-scalar condition".into());
+        }
+        let zero = self.zero(ty);
+        Ok(self.compare(if negate { MirCond::Eq } else { MirCond::Ne }, reg, zero))
+    }
+    fn condition(&mut self, id: ExprId) -> Result<Reg> {
+        let r = self.expr(id)?;
+        if let Some(elem) = self.cx.types.complex_element_ty(self.a.expr(id).ty) {
+            let t = self.cx.reg(elem)?;
+            let x = self.op(MirOp::Load, t, r, 0);
+            let p = self.offset(r, u64::from(t.byte_size()));
+            let y = self.op(MirOp::Load, t, p, 0);
+            let x = self.truth(x, false)?;
+            let y = self.truth(y, false)?;
+            return Ok(self.op(MirOp::Or, MirType::I32, x, y));
+        }
+        self.truth(r, false)
+    }
+    fn cast(&mut self, reg: Reg, to: MirType) -> Result<Reg> {
+        use MirType::*;
+        let from = self.ty(reg);
+        if to == Void {
+            return Ok(NO_VREG);
+        }
+        if from == to {
+            return Ok(reg);
+        }
+        if from == Void || from.is_v128() || to.is_v128() {
+            return Err(format!("invalid scalar cast {from:?} to {to:?}"));
+        }
+        let op = match (from, to) {
+            (F32, F64) => MirOp::F32ToF64,
+            (F64, F32) => MirOp::F64ToF32,
+            (_, F32) if unsigned(from) => MirOp::UIToF32,
+            (_, F32) => MirOp::SIToF32,
+            (_, F64) if unsigned(from) => MirOp::UIToF64,
+            (_, F64) => MirOp::SIToF64,
+            (F32 | F64, I8 | I16 | U8 | U16) => {
+                let wide = self.cast(reg, if unsigned(to) { U32 } else { I32 })?;
+                return self.cast(wide, to);
+            }
+            (F32, _) if unsigned(to) => MirOp::F32ToUI,
+            (F32, _) => MirOp::F32ToSI,
+            (F64, _) if unsigned(to) => MirOp::F64ToUI,
+            (F64, _) => MirOp::F64ToSI,
+            (_, I8) => MirOp::SExt8,
+            (_, U8) => MirOp::ZExt8,
+            (_, I16) => MirOp::SExt16,
+            (_, U16) => MirOp::ZExt16,
+            (I8, _) => MirOp::SExt8,
+            (U8, _) => MirOp::ZExt8,
+            (I16, _) => MirOp::SExt16,
+            (U16, _) => MirOp::ZExt16,
+            (I32, _) if to.is_64bit() => MirOp::SExt32To64,
+            (U32, _) if to.is_64bit() => MirOp::ZExt32To64,
+            (_, I32 | U32) if from.is_64bit() => MirOp::Trunc64To32,
+            _ => MirOp::Copy,
+        };
+        Ok(self.op(op, to, reg, 0))
+    }
+    fn select(
+        &mut self,
+        cond: ExprId,
+        yes: ExprId,
+        no: ExprId,
+        ty: MirType,
+        as_place: bool,
+    ) -> Result<Reg> {
+        let c = self.condition(cond)?;
+        let t = self.block();
+        let f = self.block();
+        let end = self.block();
+        self.branch(c, t, f)?;
+        let result = self.reg(ty);
+        for (block, id) in [(t, yes), (f, no)] {
+            self.current = block;
+            let v = if as_place {
+                self.place(id)?.addr
+            } else {
+                self.expr(id)?
+            };
+            let val = self.cast(v, ty)?;
+            self.copy_to(result, val);
+            self.br(end);
+        }
+        self.current = end;
+        Ok(result)
+    }
+    fn logical(&mut self, lhs: ExprId, rhs: ExprId, and: bool, ty: MirType) -> Result<Reg> {
+        let c = self.condition(lhs)?;
+        let eval = self.block();
+        let end = self.block();
+        let result = self.int(ty, i64::from(!and));
+        if and {
+            self.branch(c, eval, end)?;
+        } else {
+            self.branch(c, end, eval)?;
+        }
+        self.current = eval;
+        let right = self.condition(rhs)?;
+        self.copy_to(result, right);
+        self.br(end);
+        self.current = end;
+        Ok(result)
+    }
+
+    fn reference(&mut self, id: ExprId) -> Result<Reg> {
+        let expr = self.a.expr(id);
+        if expr.value_cat.is_glvalue() {
+            return Ok(self.place(id)?.addr);
+        }
+        let value = self.expr(id)?;
+        if self.cx.aggregate(expr.ty) {
+            return Ok(value);
+        }
+        let addr = self.temp(expr.ty)?;
+        self.store(addr, value, self.ty(value));
+        Ok(addr)
+    }
+    fn place(&mut self, id: ExprId) -> Result<Place<'a>> {
+        let e = self.a.expr(id);
+        let addr = match e.kind {
+            E::VarRef(v) => {
+                let p = self.local(v)?;
+                let var = self.a.var(v);
+                let kind = self.cx.kind(var.ty);
+                if matches!(kind, CirType::Ref { .. })
+                    || var.is_param && matches!(kind, CirType::Array { .. } | CirType::Func(_))
+                {
+                    self.op(MirOp::Load, MirType::Ptr, p, 0)
+                } else {
+                    p
+                }
+            }
+            E::Call { callee, args } if e.value_cat.is_glvalue() => {
+                self.call(callee, self.a.get_expr_slice(args))?
+            }
+            E::GlobalRef(d) => match *self.a.decl(d) {
+                CirDecl::GlobalVar {
+                    addr_space: AddrSpace::Shared,
+                    name,
+                    ty,
+                    align_override,
+                    ..
+                } => {
+                    let s = self.shared(
+                        name,
+                        self.cx.size(ty)?,
+                        align_override.unwrap_or(self.cx.types.align_of(ty)),
+                    );
+                    self.addr(s)
+                }
+                ref decl => {
+                    let op = if matches!(
+                        decl,
+                        CirDecl::GlobalVar {
+                            addr_space: AddrSpace::Constant,
+                            ..
+                        }
+                    ) {
+                        MirOp::ConstVarAddr
+                    } else {
+                        MirOp::SymbolAddr
+                    };
+                    let sym = self.symbol(self.cx.name(d));
+                    self.op(op, MirType::Ptr, sym, 0)
+                }
+            },
+            E::StringLit(b) => {
+                let s = self.literals.intern(self.a, b);
+                self.op(MirOp::GlobalAddr, MirType::Ptr, s, 0)
+            }
+            E::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.expr(operand)?,
+            E::Unary {
+                op: op @ (UnaryOp::ComplexReal | UnaryOp::ComplexImag),
+                operand,
+            } => {
+                let src = self.a.expr(operand);
+                let p = if src.value_cat.is_glvalue() {
+                    self.place(operand)?.addr
+                } else {
+                    self.expr(operand)?
+                };
+                self.offset(
+                    p,
+                    if op == UnaryOp::ComplexImag {
+                        self.cx.types.size_of(e.ty)
+                    } else {
+                        0
+                    },
+                )
+            }
+            E::MemberAccess {
+                base,
+                record,
+                field_idx,
+                is_arrow,
+            }
+            | E::BitfieldAccess {
+                base,
+                record,
+                bitfield_idx: field_idx,
+                is_arrow,
+            } => {
+                let p = if is_arrow || !self.a.expr(base).value_cat.is_glvalue() {
+                    self.expr(base)?
+                } else {
+                    self.place(base)?.addr
+                };
+                let key = if matches!(e.kind, E::BitfieldAccess { .. }) {
+                    Member::Bitfield(field_idx)
+                } else {
+                    Member::Field(field_idx)
+                };
+                let obj = self.cx.member(record, key)?;
+                return Ok(Place {
+                    addr: self.offset(p, obj.offset),
+                    ty: e.ty,
+                    bit: obj.bit,
+                });
+            }
+            E::Subscript { base, index } => {
+                let base = self.expr(base)?;
+                let idx = self.expr(index)?;
+                self.indexed(base, idx, self.cx.types.size_of(e.ty), false)?
+            }
+            E::VectorSubscript {
+                vec_expr,
+                lane_index,
+            } => {
+                let p = self.place(vec_expr)?.addr;
+                let idx = self.expr(lane_index)?;
+                self.indexed(p, idx, self.cx.types.size_of(e.ty), false)?
+            }
+            E::CompoundLiteral { ty, init } => {
+                let p = self.temp(ty)?;
+                self.init(Place::plain(p, ty), init)?;
+                p
+            }
+            E::Select {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.select(cond, then_expr, else_expr, MirType::Ptr, true)?,
+            E::LetTmp {
+                tmp_var,
+                init,
+                body,
+            } => {
+                self.declare(tmp_var, Some(init))?;
+                return self.place(body);
+            }
+            E::Binary {
+                op: BinOp::Comma,
+                lhs,
+                rhs,
+            } => {
+                self.expr(lhs)?;
+                return self.place(rhs);
+            }
+            E::Assign {
+                op: AssignOp::Assign,
+                lhs,
+                rhs,
+            } => return self.assign(lhs, rhs).map(|(p, _)| p),
+            E::Cast {
+                kind: CastKind::DerivedToBase,
+                ..
+            } => self.expr(id)?,
+            _ => return Err(format!("not an addressable place: {:?}", e.kind)),
+        };
+        Ok(Place::plain(addr, e.ty))
+    }
+    fn load(&mut self, p: Place<'a>) -> Result<Reg> {
+        let q = self.cx.types.top_quals(p.ty);
+        if let Some(b) = p.bit {
+            return self.bitfield(p, b, None);
+        }
+        if self.cx.aggregate(p.ty) || matches!(self.cx.kind(p.ty), CirType::Func(_)) {
+            if q.is_volatile() && !matches!(self.cx.kind(p.ty), CirType::Array { .. }) {
+                return self.snapshot(p.addr, p.ty);
+            }
+            return Ok(p.addr);
+        }
+        let op = if q.is_atomic() {
+            MirOp::AtomicLoad
+        } else {
+            MirOp::Load
+        };
+        Ok(self.value(op, self.cx.reg(p.ty)?, p.addr, 0, q.is_volatile().into()))
+    }
+    fn write(&mut self, p: Place<'a>, v: Reg) -> Result<Reg> {
+        if let Some(b) = p.bit {
+            return self.bitfield(p, b, Some(v));
+        }
+        if self.cx.aggregate(p.ty) {
+            self.memory(p.addr, Some(v), self.cx.size(p.ty)?, false)?;
+            return Ok(p.addr);
+        }
+        let ty = self.cx.reg(p.ty)?;
+        let v = self.cast(v, ty)?;
+        let op = if self.cx.types.top_quals(p.ty).is_atomic() {
+            MirOp::AtomicStore
+        } else {
+            MirOp::Store
+        };
+        self.effect(op, ty, p.addr, v, 0);
+        Ok(v)
+    }
+    fn assign(&mut self, lhs: ExprId, rhs: ExprId) -> Result<(Place<'a>, Reg)> {
+        let p = self.place(lhs)?;
+        let value = self.expr(rhs)?;
+        let stored = self.write(p, value)?;
+        Ok((p, stored))
+    }
+    // Work in fragments of a byte. Even a packed 64-bit field at bit 7
+    // (9 bytes touched) fits; no unaligned word loads or tail overreads. A
+    // store returns the truncated/sign-extended value without a volatile reread.
+    fn bitfield(&mut self, p: Place<'a>, b: &BitfieldLayout, input: Option<Reg>) -> Result<Reg> {
+        use MirType::{I64, U8, U64};
+        let ty = self.cx.reg(b.storage_ty)?;
+        let width = u32::from(b.bit_width).min(8 * ty.byte_size());
+        if width == 0 || width > 64 {
+            return Err("invalid bitfield width".into());
+        }
+        let mut raw = if let Some(r) = input {
+            if b.is_bool {
+                let v = self.truth(r, false)?;
+                self.cast(v, U64)?
+            } else {
+                self.cast(r, U64)?
+            }
+        } else {
+            self.zero(U64)
+        };
+        let mut done = 0;
+        while done < width {
+            let at = u32::from(b.bit_offset_in_byte) + done;
+            let start = at % 8;
+            let n = (8 - start).min(width - done);
+            let mask = (1_i64 << n) - 1;
+            let ptr = self.offset(p.addr, u64::from(at / 8));
+            let old = if input.is_none() || n != 8 {
+                let v = self.value(
+                    MirOp::Load,
+                    U8,
+                    ptr,
+                    0,
+                    self.cx.types.top_quals(p.ty).is_volatile().into(),
+                );
+                self.cast(v, U64)?
+            } else {
+                self.zero(U64)
+            };
+            let (part, right, left) = if input.is_some() {
+                (raw, done, start)
+            } else {
+                (old, start, done)
+            };
+            let right = self.int(I64, right.into());
+            let shifted = self.op(MirOp::LShr, U64, part, right);
+            let m = self.int(U64, mask);
+            let chunk = self.op(MirOp::And, U64, shifted, m);
+            let left = self.int(I64, left.into());
+            let bits = self.op(MirOp::Shl, U64, chunk, left);
+            if input.is_some() {
+                let keep = self.int(U64, !(mask << start));
+                let rest = self.op(MirOp::And, U64, old, keep);
+                let byte = self.op(MirOp::Or, U64, bits, rest);
+                let byte = self.cast(byte, U8)?;
+                self.store(ptr, byte, U8);
+            } else {
+                raw = self.op(MirOp::Or, U64, raw, bits);
+            }
+            done += n;
+        }
+        if width != 64 {
+            let shift = self.int(I64, i64::from(64 - width));
+            let high = self.op(MirOp::Shl, U64, raw, shift);
+            raw = if b.is_signed {
+                self.op(MirOp::AShr, I64, high, shift)
+            } else {
+                self.op(MirOp::LShr, U64, high, shift)
+            };
+        }
+        self.cast(raw, ty)
+    }
+    fn init(&mut self, p: Place<'a>, id: ExprId) -> Result<()> {
+        match self.a.expr(id).kind {
+            E::InitList { elems } => {
+                let items = self.cx.items(p.ty, elems)?;
+                if self.cx.types.is_vector(p.ty) {
+                    let kind = self.cx.lane(p.ty)?;
+                    let mut vec = self.zero(MirType::V128);
+                    for (item, value) in items {
+                        let val = self.expr(value)?;
+                        let index = item.offset as u8 / kind.lane_bytes();
+                        vec = self.value(
+                            MirOp::SimdInsertLane,
+                            MirType::V128,
+                            vec,
+                            val,
+                            pack_simd_lane_idx(index, kind),
+                        );
+                    }
+                    self.store(p.addr, vec, MirType::V128);
+                } else {
+                    self.memory(p.addr, None, self.cx.size(p.ty)?, false)?;
+                    for (item, value) in items {
+                        let addr = self.offset(p.addr, item.offset);
+                        self.init(
+                            Place {
+                                addr,
+                                ty: item.ty,
+                                bit: item.bit,
+                            },
+                            value,
+                        )?;
+                    }
+                }
+            }
+            E::ComplexMake { real, imag } => {
+                let elem = self
+                    .cx
+                    .types
+                    .complex_element_ty(p.ty)
+                    .ok_or("expected complex type")?;
+                let x = self.expr(real)?;
+                let y = self.expr(imag)?;
+                let other = self.offset(p.addr, self.cx.types.size_of(elem));
+                self.write(Place::plain(p.addr, elem), x)?;
+                self.write(Place::plain(other, elem), y)?;
+            }
+            E::StringLit(id) if matches!(self.cx.kind(p.ty), CirType::Array { .. }) => {
+                let size = self.cx.size(p.ty)?;
+                let count = size.min(self.a.get_bytes(id).len() as u32);
+                let s = self.literals.intern(self.a, id);
+                let from = self.op(MirOp::GlobalAddr, MirType::Ptr, s, 0);
+                self.memory(p.addr, Some(from), count, false)?;
+                let tail = self.offset(p.addr, count.into());
+                self.memory(tail, None, size - count, false)?;
+            }
+            _ => {
+                let val = self.expr(id)?;
+                self.write(p, val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, id: ExprId) -> Result<Reg> {
+        let e = self.a.expr(id);
+        let t = self.cx.reg(e.ty)?;
+        let result = match e.kind {
+            E::IntLit(n) => self.int(t, n as i64),
+            E::BoolLit(v) => self.int(t, v.into()),
+            E::FloatLit(n) if t == MirType::F32 => self.op(MirOp::ConstF32, t, n as u32, 0),
+            E::FloatLit(n) => self.op(MirOp::ConstF64, t, n as u32, (n >> 32) as u32),
+            E::NullPtrLit => self.zero(MirType::Ptr),
+            E::VarRef(_)
+            | E::GlobalRef(_)
+            | E::StringLit(_)
+            | E::MemberAccess { .. }
+            | E::BitfieldAccess { .. }
+            | E::Subscript { .. }
+            | E::CompoundLiteral { .. }
+            | E::Unary {
+                op: UnaryOp::Deref | UnaryOp::ComplexReal | UnaryOp::ComplexImag,
+                ..
+            } => {
+                let p = self.place(id)?;
+                self.load(p)?
+            }
+            E::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => {
+                let place = self.place(operand)?;
+                if place.bit.is_some() {
+                    return Err("cannot take address of bitfield".into());
+                }
+                place.addr
+            }
+            E::Unary { op, operand } => {
+                let src = self.expr(operand)?;
+                match op {
+                    UnaryOp::Plus => src,
+                    UnaryOp::LogicalNot => {
+                        let v = self.truth(src, true)?;
+                        self.cast(v, t)?
+                    }
+                    UnaryOp::Neg | UnaryOp::BitNot if t.is_v128() => {
+                        let kind = self.cx.lane(e.ty)?;
+                        let simd = if op == UnaryOp::Neg {
+                            SimdUnaryOp::Neg
+                        } else {
+                            SimdUnaryOp::BitNot
+                        };
+                        self.value(MirOp::SimdUnary, t, src, 0, pack_simd_op(simd as u8, kind))
+                    }
+                    UnaryOp::Neg => self.op(MirOp::Neg, t, src, 0),
+                    UnaryOp::BitNot => self.op(MirOp::BitNot, t, src, 0),
+                    _ => {
+                        return Err(format!(
+                            "unexpected unary operator after normalization: {op:?}"
+                        ));
+                    }
+                }
+            }
+            E::LetTmp {
+                tmp_var,
+                init,
+                body,
+            } => {
+                self.declare(tmp_var, Some(init))?;
+                self.expr(body)?
+            }
+            E::StmtExpr { body, result } => {
+                let value = if let S::Scope { body, cleanups } = self.a.stmt(body).kind {
+                    self.scope(body, cleanups, result)?
+                } else {
+                    self.stmt(body)?;
+                    if let Some(r) = result
+                        && !self.terminated()
+                    {
+                        self.expr(r)?
+                    } else {
+                        NO_VREG
+                    }
+                };
+                if self.terminated() {
+                    self.current = self.block();
+                    self.zero(t)
+                } else {
+                    value
+                }
+            }
+            E::InitList { .. } | E::ComplexMake { .. } => {
+                let p = Place::plain(self.temp(e.ty)?, e.ty);
+                self.init(p, id)?;
+                self.load(p)?
+            }
+            E::VectorSubscript {
+                vec_expr,
+                lane_index,
+            } => self.vector_lane(vec_expr, lane_index, None)?,
+            E::VectorInsertLane {
+                vec_expr,
+                lane_index,
+                value,
+            } => self.vector_lane(vec_expr, lane_index, Some(value))?,
+            E::VectorShuffle { lhs, rhs, mask } => {
+                self.shuffle(lhs, rhs, self.a.get_shuffle_mask(mask))?
+            }
+            E::Select {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.select(cond, then_expr, else_expr, t, false)?,
+            E::Binary {
+                op: BinOp::Comma,
+                lhs,
+                rhs,
+            } => {
+                self.expr(lhs)?;
+                self.expr(rhs)?
+            }
+            E::Binary {
+                op: op @ (BinOp::LogicalAnd | BinOp::LogicalOr),
+                lhs,
+                rhs,
+            } => self.logical(lhs, rhs, op == BinOp::LogicalAnd, t)?,
+            E::Binary { op, lhs, rhs } => self.binary(op, lhs, rhs, t)?,
+            E::PtrDiff { lhs, rhs, stride } => {
+                let l = self.expr(lhs)?;
+                let r = self.expr(rhs)?;
+                self.difference(l, r, stride)?
+            }
+            E::Assign {
+                op: AssignOp::Assign,
+                lhs,
+                rhs,
+            } => self.assign(lhs, rhs)?.1,
+            E::Assign { .. } => return Err("compound assignment survived desugaring".into()),
+            E::Cast {
+                kind,
+                src,
+                target_ty,
+            } => self.conversion(kind, src, target_ty)?,
+            E::Call { callee, args } => {
+                let result = self.call(callee, self.a.get_expr_slice(args))?;
+                if e.value_cat.is_glvalue() {
+                    self.load(Place::plain(result, e.ty))?
+                } else {
+                    result
+                }
+            }
+            E::Builtin(b, args) => self.builtin(b, self.a.get_expr_slice(args), t)?,
+            E::VaArg { .. } => return Err("CIR va_arg requires target varargs lowering".into()),
+            E::SizeOfExpr(_)
+            | E::SizeOfType(_)
+            | E::AlignOfExpr(_)
+            | E::AlignOfType(_)
+            | E::OffsetOf { .. } => return Err(format!("unresolved layout query: {:?}", e.kind)),
+        };
+        Ok(result)
+    }
+    fn conversion(&mut self, kind: CastKind, src: ExprId, dest: Ty) -> Result<Reg> {
+        let t = self.cx.reg(dest)?;
+        let src_ty = self.a.expr(src).ty;
+        match kind {
+            CastKind::ArrayToPtrDecay | CastKind::FuncToPtrDecay => return self.expr(src),
+            CastKind::ToBool => {
+                let v = self.condition(src)?;
+                return self.cast(v, t);
+            }
+            CastKind::VectorSplat => {
+                let v = self.expr(src)?;
+                let kind = self.cx.lane(dest)?;
+                return Ok(self.value(MirOp::SimdSplat, t, v, 0, kind as u16));
+            }
+            CastKind::NullToMemberPointer => {
+                self.expr(src)?;
+                if matches!(self.cx.kind(dest), CirType::MemberDataPtr { .. }) {
+                    return Ok(self.int(MirType::I64, -1));
+                }
+                let p = self.temp(dest)?;
+                self.memory(p, None, self.cx.size(dest)?, false)?;
+                return Ok(p);
+            }
+            CastKind::TransparentUnionWrap { member_index } => {
+                let rid = self
+                    .cx
+                    .types
+                    .as_record_id(dest)
+                    .ok_or("expected transparent union")?;
+                let member = *self
+                    .cx
+                    .layout(rid)?
+                    .member_order
+                    .get(member_index as usize)
+                    .ok_or("invalid union member")?;
+                let obj = self.cx.member(rid, member)?;
+                let addr = self.temp(dest)?;
+                self.init(
+                    Place {
+                        addr,
+                        ty: obj.ty,
+                        bit: obj.bit,
+                    },
+                    src,
+                )?;
+                return Ok(addr);
+            }
+            _ => (),
+        }
+        let v = self.expr(src)?;
+        if kind == CastKind::NullToPointer {
+            return Ok(self.zero(t));
+        }
+        if kind == CastKind::DerivedToBase {
+            let record = |ty| {
+                self.cx
+                    .types
+                    .as_record_id(self.cx.pointee(ty).unwrap_or(ty))
+                    .ok_or("expected record in base conversion")
+            };
+            let bytes = self
+                .cx
+                .types
+                .derived_to_base_offset(record(src_ty)?, record(dest)?)
+                .ok_or("ambiguous base conversion")?;
+            if bytes == 0 || !self.cx.types.is_pointer(src_ty) {
+                return Ok(self.offset(v, bytes));
+            }
+            let present = self.truth(v, false)?;
+            let mask = self.op(MirOp::Neg, MirType::I32, present, 0);
+            let mask = self.cast(mask, MirType::I64)?;
+            let off = self.int(MirType::I64, bytes as i64);
+            let offset = self.op(MirOp::And, MirType::I64, mask, off);
+            return Ok(self.op(MirOp::PtrAdd, MirType::Ptr, v, offset));
+        }
+        if kind == CastKind::BitCast
+            && t.is_float() != self.ty(v).is_float()
+            && t.byte_size() == self.ty(v).byte_size()
+        {
+            let p = self.temp(dest)?;
+            self.store(p, v, self.ty(v));
+            return Ok(self.op(MirOp::Load, t, p, 0));
+        }
+        self.cast(v, t)
+    }
+
+    fn difference(&mut self, x: Reg, y: Reg, stride: u64) -> Result<Reg> {
+        if stride == 0 {
+            return Err("zero pointer-difference stride".into());
+        }
+        let bytes = self.op(MirOp::Sub, MirType::I64, x, y);
+        if stride == 1 {
+            return Ok(bytes);
+        }
+        let size = self.int(MirType::I64, stride as i64);
+        Ok(self.op(MirOp::SDiv, MirType::I64, bytes, size))
+    }
+    fn binary(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, ty: MirType) -> Result<Reg> {
+        use BinOp::*;
+        let lt = self.a.expr(lhs).ty;
+        let rt = self.a.expr(rhs).ty;
+        let x = self.expr(lhs)?;
+        let y = self.expr(rhs)?;
+        if self.ty(x).is_v128() || self.ty(y).is_v128() {
+            let vec = if self.ty(x).is_v128() { lt } else { rt };
+            return self.simd_binary(op, x, y, vec);
+        }
+        let u = unsigned(self.ty(x));
+        if op.is_comparison() {
+            let c = match op {
+                Eq => MirCond::Eq,
+                Ne => MirCond::Ne,
+                Lt if u => MirCond::ULt,
+                Le if u => MirCond::ULe,
+                Gt if u => MirCond::UGt,
+                Ge if u => MirCond::UGe,
+                Lt => MirCond::SLt,
+                Le => MirCond::SLe,
+                Gt => MirCond::SGt,
+                Ge => MirCond::SGe,
+                _ => unreachable!(),
+            };
+            let v = self.compare(c, x, y);
+            return self.cast(v, ty);
+        }
+        if matches!(op, Add | Sub) {
+            if self.cx.pointee(lt).is_some() {
+                let stride = self.cx.stride(lt)?;
+                if self.cx.pointee(rt).is_some() && op == Sub {
+                    return self.difference(x, y, stride);
+                }
+                return self.indexed(x, y, stride, op == Sub);
+            }
+            if self.cx.pointee(rt).is_some() && op == Add {
+                return self.indexed(y, x, self.cx.stride(rt)?, false);
+            }
+        }
+        let code = match op {
+            Add => MirOp::Add,
+            Sub => MirOp::Sub,
+            Mul => MirOp::Mul,
+            Div if u => MirOp::UDiv,
+            Div => MirOp::SDiv,
+            Rem if u => MirOp::URem,
+            Rem => MirOp::SRem,
+            Shl => MirOp::Shl,
+            Shr if u => MirOp::LShr,
+            Shr => MirOp::AShr,
+            BitAnd => MirOp::And,
+            BitOr => MirOp::Or,
+            BitXor => MirOp::Xor,
+            _ => return Err(format!("unexpected binary {op:?}")),
+        };
+        Ok(self.op(code, ty, x, y))
+    }
+    fn simd_binary(&mut self, op: BinOp, mut x: Reg, mut y: Reg, vec: Ty) -> Result<Reg> {
+        use SimdBinOp as V;
+        let kind = self.cx.lane(vec)?;
+        let code = match op {
+            BinOp::Add => V::Add,
+            BinOp::Sub => V::Sub,
+            BinOp::Mul => V::Mul,
+            BinOp::Div | BinOp::Rem => V::Div,
+            BinOp::BitAnd => V::And,
+            BinOp::BitOr => V::Or,
+            BinOp::BitXor => V::Xor,
+            BinOp::Shl if !self.ty(y).is_v128() => V::ShlScalar,
+            BinOp::Shr if !self.ty(y).is_v128() => V::ShrScalar,
+            BinOp::Shl => V::Shl,
+            BinOp::Shr => V::Shr,
+            BinOp::Eq => V::CmpEq,
+            BinOp::Ne => V::CmpNe,
+            BinOp::Gt | BinOp::Lt => V::CmpGt,
+            BinOp::Ge | BinOp::Le => V::CmpGe,
+            _ => return Err(format!("unsupported vector operator {op:?}")),
+        };
+        if !self.ty(x).is_v128() {
+            x = self.value(MirOp::SimdSplat, MirType::V128, x, 0, kind as u16);
+        }
+        if matches!(code, V::ShlScalar | V::ShrScalar) {
+            y = self.cast(y, MirType::I32)?;
+        } else if !self.ty(y).is_v128() {
+            y = self.value(MirOp::SimdSplat, MirType::V128, y, 0, kind as u16);
+        }
+        if matches!(op, BinOp::Lt | BinOp::Le) {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let mut emit = |code: V, x, y| {
+            self.value(
+                MirOp::SimdBinary,
+                MirType::V128,
+                x,
+                y,
+                pack_simd_op(code as u8, kind),
+            )
+        };
+        let result = emit(code, x, y);
+        if op == BinOp::Rem {
+            let product = emit(V::Mul, result, y);
+            return Ok(emit(V::Sub, x, product));
+        }
+        Ok(result)
+    }
+    fn vector_lane(
+        &mut self,
+        vector: ExprId,
+        index: ExprId,
+        insert: Option<ExprId>,
+    ) -> Result<Reg> {
+        let ty = self.a.expr(vector).ty;
+        let kind = self.cx.lane(ty)?;
+        let CirType::Vector { elem, .. } = self.cx.kind(ty) else {
+            unreachable!()
+        };
+        let v = self.expr(vector)?;
+        let lane = self.cx.reg(elem)?;
+        if let E::IntLit(n) = self.a.expr(index).kind {
+            if n >= u128::from(kind.lanes()) {
+                return Err("vector index out of bounds".into());
+            }
+            let aux = pack_simd_lane_idx(n as u8, kind);
+            return if let Some(id) = insert {
+                let value = self.expr(id)?;
+                Ok(self.value(MirOp::SimdInsertLane, MirType::V128, v, value, aux))
+            } else {
+                Ok(self.value(MirOp::SimdExtractLane, lane, v, 0, aux))
+            };
+        }
+        let address = self.temp(ty)?;
+        self.store(address, v, MirType::V128);
+        let idx = self.expr(index)?;
+        let p = self.indexed(address, idx, kind.lane_bytes().into(), false)?;
+        if let Some(id) = insert {
+            let value = self.expr(id)?;
+            self.store(p, value, lane);
+            Ok(self.op(MirOp::Load, MirType::V128, address, 0))
+        } else {
+            Ok(self.op(MirOp::Load, lane, p, 0))
+        }
+    }
+    fn shuffle(&mut self, lhs: ExprId, rhs: ExprId, mask: &[i32]) -> Result<Reg> {
+        let ty = self.a.expr(lhs).ty;
+        let kind = self.cx.lane(ty)?;
+        let n = i32::from(kind.lanes());
+        if mask.len() != n as usize || mask.iter().any(|&i| i < -1 || i >= 2 * n) {
+            return Err("invalid vector shuffle mask".into());
+        }
+        let x = self.expr(lhs)?;
+        let y = self.expr(rhs)?;
+        if n == 4 {
+            let lanes = std::array::from_fn(|i| mask[i].max(0) as u8);
+            return Ok(self.value(
+                MirOp::SimdShuffle32,
+                MirType::V128,
+                x,
+                y,
+                pack_shuffle32(lanes),
+            ));
+        }
+        let CirType::Vector { elem, .. } = self.cx.kind(ty) else {
+            unreachable!()
+        };
+        let mut result = self.zero(MirType::V128);
+        for (i, &j) in mask.iter().enumerate() {
+            if j < 0 {
+                continue;
+            }
+            let src = if j < n { x } else { y };
+            let lane = self.value(
+                MirOp::SimdExtractLane,
+                self.cx.reg(elem)?,
+                src,
+                0,
+                pack_simd_lane_idx((j % n) as u8, kind),
+            );
+            result = self.value(
+                MirOp::SimdInsertLane,
+                MirType::V128,
+                result,
+                lane,
+                pack_simd_lane_idx(i as u8, kind),
+            );
+        }
+        Ok(result)
+    }
+
+    fn direct(&self, callee: ExprId) -> Option<DeclId> {
+        match self.a.expr(callee).kind {
+            E::GlobalRef(id) if matches!(self.a.decl(id), CirDecl::Function { .. }) => Some(id),
+            E::Cast {
+                kind: CastKind::FuncToPtrDecay,
+                src,
+                ..
+            }
+            | E::Unary {
+                op: UnaryOp::AddrOf,
+                operand: src,
+            } => self.direct(src),
+            _ => None,
+        }
+    }
+    fn call(&mut self, callee: ExprId, args: &[ExprId]) -> Result<Reg> {
+        let mut cx = self.cx;
+        let (op, fn_reg, sig) = if let Some(d) = self.direct(callee) {
+            let CirDecl::Function {
+                sig, exec_space, ..
+            } = *self.a.decl(d)
+            else {
+                unreachable!()
+            };
+            if matches!(exec_space, Space::Device | Space::GlobalKernel) {
+                cx.target = TargetArch::Ptx;
+            }
+            (MirOp::Call, self.symbol(cx.name(d)), sig)
+        } else {
+            let ty = self.a.expr(callee).ty;
+            let CirType::Func(sig) = cx.kind(cx.pointee(ty).unwrap_or(ty)) else {
+                return Err("not a function pointer".into());
+            };
+            (MirOp::CallIndirect, self.expr(callee)?, sig)
+        };
+        let sig = cx.types.func_sig(sig);
+        let extras: Vec<_> = args
+            .get(sig.params.len()..)
+            .ok_or("too few call arguments")?
+            .iter()
+            .map(|&id| {
+                let ty = self.a.expr(id).ty;
+                match cx.kind(ty) {
+                    CirType::Float { bits: 32, .. } => Types::F64,
+                    CirType::Int { bits: 8 | 16, .. } | CirType::Bool => Types::I32,
+                    _ => ty,
+                }
+            })
+            .collect();
+        let abi = cx.signature(sig, &extras)?;
+        let mut staged = Vec::with_capacity(args.len() + 1);
+        let mut sret = None;
+        if abi.sret {
+            let buffer = self.temp(abi.result)?;
+            sret = Some(buffer);
+            staged.push(Self::argument(buffer, MirType::Ptr, 0, true));
+        }
+        // Capture all argument values first. In particular a nested Call
+        // must not overwrite an earlier argument's physical register.
+        for (&expr, &(ty, pass)) in args.iter().zip(&abi.params) {
+            let i = narrow_index(staged.len())?;
+            let mut v = if matches!(cx.kind(ty), CirType::Ref { .. }) {
+                self.reference(expr)?
+            } else {
+                self.expr(expr)?
+            };
+            if let Passing::Aggregate(size, align, desc) = pass {
+                if size > MirInst::MAX_CALL_ARG_STRUCT_BYTES {
+                    return Err("oversize by-value call argument".into());
+                }
+                let ptr = self.snapshot(v, ty)?;
+                staged.push(MirInst::call_arg_struct_with_abi(ptr, i, size, align, desc));
+                continue;
+            }
+            let mt = pass.reg_type();
+            v = match pass {
+                Passing::Scalar(_) => self.cast(v, mt)?,
+                Passing::ByRef { copy: true } => self.snapshot(v, ty)?,
+                Passing::ByRef { copy: false } => v,
+                Passing::Wrapped(_) => self.op(MirOp::Load, mt, v, 0),
+                Passing::Aggregate(..) => unreachable!(),
+                Passing::Ignore => continue,
+            };
+            staged.push(Self::argument(v, mt, i, false));
+        }
+        // Call.src1 combines a 16-bit slot ID with the small return descriptor.
+        let mut packed = 0;
+        if let Some(d) = abi.desc {
+            let slot = narrow_index(self.f.stack_slots.len())?;
+            self.stack(cx.size(abi.result)?, d.align(), true)?;
+            packed = (u32::from(slot) << 16) | u32::from(d.encode_u16());
+        }
+        let count = narrow_index(staged.len())?;
+        for inst in staged {
+            self.emit(inst);
+        }
+        let dst = self.value(op, abi.ret, fn_reg, packed, count);
+        if let Some(p) = sret {
+            return Ok(p);
+        }
+        if cx.aggregate(abi.result) && abi.desc.is_none() {
+            let p = self.temp(abi.result)?;
+            if dst != NO_VREG {
+                self.store(p, dst, abi.ret);
+            }
+            return Ok(p);
+        }
+        Ok(dst)
+    }
+    fn argument(src0: Reg, ty: MirType, aux: u16, sret: bool) -> MirInst {
+        MirInst {
+            op: MirOp::CallArg,
+            ty,
+            dst: NO_VREG,
+            src0,
+            src1: sret.into(),
+            aux,
+        }
+    }
+    fn builtin(&mut self, b: BuiltinId, args: &[ExprId], ty: MirType) -> Result<Reg> {
+        use crate::cuda_abi::*;
+        use BitIntrinsicKind as Bit;
+        use BuiltinId::*;
+        if let Expect = b
+            && let Some(&first) = args.first()
+        {
+            return self.expr(first);
+        }
+        let op = match b {
+            Clz => Some(Bit::Clz32),
+            Clzll => Some(Bit::Clz64),
+            Ctz => Some(Bit::Ctz32),
+            Ctzll => Some(Bit::Ctz64),
+            Popcount => Some(Bit::Popcnt32),
+            Popcountll => Some(Bit::Popcnt64),
+            Bswap32 => Some(Bit::Bswap32),
+            Bswap64 => Some(Bit::Bswap64),
+            _ => None,
+        };
+        if let Some(op) = op
+            && let [arg] = args
+        {
+            let v = self.expr(*arg)?;
+            return Ok(self.value(MirOp::BitIntrinsic, ty, v, 0, op as u16));
+        }
+        let name = match b {
+            Custom(id) => self.a.get_str(id),
+            CudaSyncThreads => PTX_INTRIN_SYNCTHREADS,
+            CudaSyncWarp => PTX_INTRIN_SYNCWARP,
+            Memcpy => "memcpy",
+            Memmove => "memmove",
+            Memset => "memset",
+            Fabs => "fabs",
+            Fabsf => "fabsf",
+            Sqrt => "sqrt",
+            Sqrtf => "sqrtf",
+            Fma => "fma",
+            Fmaf => "fmaf",
+            _ => return Err(format!("unsupported CIR builtin: {b:?}")),
+        };
+        let sym = self.symbol(name);
+        let mut staged = Vec::with_capacity(args.len());
+        for &arg in args {
+            let v = self.expr(arg)?;
+            staged.push(Self::argument(
+                v,
+                self.ty(v),
+                narrow_index(staged.len())?,
+                false,
+            ));
+        }
+        for inst in staged {
+            self.emit(inst);
+        }
+        Ok(self.value(MirOp::Call, ty, sym, 0, narrow_index(args.len())?))
+    }
+}

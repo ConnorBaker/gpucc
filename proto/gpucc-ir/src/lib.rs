@@ -4,7 +4,10 @@
 
 pub mod constexpr_eval;
 pub mod cuda_abi;
+pub mod lower_cir;
 pub mod mir;
+
+pub use lower_cir::{lower_cir_module_to_mir, lower_cir_to_mir};
 
 use gpucc_cir::TargetLayoutConfig;
 use mir::{MirModule, SplitMirModules};

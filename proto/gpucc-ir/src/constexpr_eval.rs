@@ -6,6 +6,7 @@
 //! variadic C++17 fold expressions (`(xs + ...)`, `(... * xs)`, `(init + ... + xs)`),
 //! `static constexpr` struct/template members, and `static_assert` diagnostics.
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 /// Exact C++ integer width and signedness for `constexpr` arithmetic & NTTP values.
@@ -364,9 +365,9 @@ pub struct ConstFuncDef {
 #[derive(Clone, Debug)]
 pub struct ConstEnv {
     /// Global, namespace-scoped, and `static constexpr` class member constants (`"ns::kVal"`, `"Size<Shape<4,8>>::value"`).
-    pub constants: HashMap<String, ConstVal>,
+    pub constants: FxHashMap<String, ConstVal>,
     /// `constexpr` functions keyed by canonical/mangled symbol name (plus unmangled lookup alias when unambiguous).
-    pub funcs: HashMap<String, ConstFuncDef>,
+    pub funcs: FxHashMap<String, ConstFuncDef>,
     /// Maximum evaluation steps per top-level `constexpr` query (guards infinite loops).
     pub max_steps: usize,
     /// Maximum call recursion depth (guards infinite recursion).
@@ -399,8 +400,8 @@ impl EvalBudget {
 impl ConstEnv {
     pub fn new() -> Self {
         Self {
-            constants: HashMap::new(),
-            funcs: HashMap::new(),
+            constants: FxHashMap::default(),
+            funcs: FxHashMap::default(),
             max_steps: 200_000,
             max_depth: 128,
         }
@@ -419,10 +420,12 @@ impl ConstEnv {
     }
 
     /// Evaluate a compile-time `ConstExpr` with optional local `constexpr` bindings.
+    /// Borrow any hasher so frontend-owned locals need no conversion or copying;
+    /// the evaluator's own environments and call frames use `FxHashMap`.
     pub fn eval_expr(
         &self,
         expr: &ConstExpr,
-        locals: &HashMap<String, ConstVal>,
+        locals: &HashMap<String, ConstVal, impl std::hash::BuildHasher>,
     ) -> Result<ConstVal, String> {
         let mut budget = EvalBudget {
             steps_left: self.max_steps,
@@ -447,7 +450,7 @@ impl ConstEnv {
         &self,
         cond: &ConstExpr,
         message: &str,
-        locals: &HashMap<String, ConstVal>,
+        locals: &HashMap<String, ConstVal, impl std::hash::BuildHasher>,
     ) -> Result<(), String> {
         let val = self.eval_expr(cond, locals)?;
         if val.as_bool()? {
@@ -463,7 +466,7 @@ impl ConstEnv {
     pub fn eval_if_constexpr(
         &self,
         cond: &ConstExpr,
-        locals: &HashMap<String, ConstVal>,
+        locals: &HashMap<String, ConstVal, impl std::hash::BuildHasher>,
     ) -> Result<bool, String> {
         self.eval_expr(cond, locals)?.as_bool()
     }
@@ -471,7 +474,7 @@ impl ConstEnv {
     fn eval_expr_inner(
         &self,
         expr: &ConstExpr,
-        locals: &HashMap<String, ConstVal>,
+        locals: &HashMap<String, ConstVal, impl std::hash::BuildHasher>,
         budget: &mut EvalBudget,
     ) -> Result<ConstVal, String> {
         budget.tick()?;
@@ -697,7 +700,7 @@ impl ConstEnv {
         }
 
         budget.depth += 1;
-        let mut frame: HashMap<String, ConstVal> = HashMap::with_capacity(def.params.len() + 2);
+        let mut frame = FxHashMap::with_capacity_and_hasher(def.params.len() + 2, Default::default());
         if let Some(ConstVal::Struct { ref fields, .. }) = this_obj {
             for (fname, fval) in fields {
                 frame.insert(fname.clone(), fval.clone());
@@ -731,7 +734,7 @@ impl ConstEnv {
     fn exec_block(
         &self,
         stmts: &[ConstStmt],
-        frame: &mut HashMap<String, ConstVal>,
+        frame: &mut FxHashMap<String, ConstVal>,
         budget: &mut EvalBudget,
     ) -> Result<Option<ConstFlow>, String> {
         for stmt in stmts {
@@ -746,7 +749,7 @@ impl ConstEnv {
     fn exec_stmt(
         &self,
         stmt: &ConstStmt,
-        frame: &mut HashMap<String, ConstVal>,
+        frame: &mut FxHashMap<String, ConstVal>,
         budget: &mut EvalBudget,
     ) -> Result<Option<ConstFlow>, String> {
         budget.tick()?;
