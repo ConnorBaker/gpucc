@@ -540,7 +540,8 @@ struct PreparedJob {
 enum PreparedStage {
     PreprocessOnly,
     MemoHit((Vec<u8>, usize)),
-    Wave(WaveInput),
+    // No Stage 2 input for C++, CUDA, assembly, or device-only emission.
+    Compile(Option<WaveInput>),
 }
 
 impl ParsedDaemonJob {
@@ -800,14 +801,23 @@ fn execute_coalesced_wave(
                             Ok(job) => {
                                 let mut ready = preprocess_daemon_job(job, header_cache)?;
                                 let parsed = &ready.job.inv.parsed;
+                                let bypass = ready.tu.is_cxx
+                                    || ready.tu.kind.is_assembly()
+                                    || parsed.target == CliTargetArch::Nvptx64
+                                    || matches!(
+                                        parsed.nvcc_phase,
+                                        NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+                                    );
                                 let stage =
                                     if parsed.preprocess_only || parsed.depfile.preprocess_only {
                                         PreparedStage::PreprocessOnly
                                     } else if let Some(artifact) = memo_lookup(&mut ready, state) {
                                         PreparedStage::MemoHit(artifact)
+                                    } else if bypass {
+                                        PreparedStage::Compile(None)
                                     } else {
                                         match WaveInput::prepare(&ready.tu, &ready.clock) {
-                                            Ok(input) => PreparedStage::Wave(input),
+                                            Ok(input) => PreparedStage::Compile(Some(input)),
                                             Err(e) => {
                                                 return Err((
                                                     req_idx,
@@ -849,7 +859,7 @@ fn execute_coalesced_wave(
         include_guard_skips: after.include_guard_skips - before.include_guard_skips,
     };
     let mut inputs = Vec::with_capacity(preproc_outcomes.len());
-    let mut ready_jobs: Vec<PreprocessedDaemonJob> = Vec::with_capacity(preproc_outcomes.len());
+    let mut ready_jobs = Vec::with_capacity(preproc_outcomes.len());
     for outcome in preproc_outcomes {
         match outcome {
             Ok(PreparedJob { mut ready, stage }) => {
@@ -879,9 +889,13 @@ fn execute_coalesced_wave(
                         state.compiled_tus.fetch_add(1, Ordering::Relaxed);
                         hit
                     }
-                    PreparedStage::Wave(input) => {
-                        inputs.push(input);
-                        ready_jobs.push(ready);
+                    PreparedStage::Compile(input) => {
+                        let lane = input.map(|input| {
+                            let lane = inputs.len();
+                            inputs.push(input);
+                            lane
+                        });
+                        ready_jobs.push((ready, lane));
                         continue;
                     }
                 };
@@ -898,20 +912,33 @@ fn execute_coalesced_wave(
     }
 
     if !ready_jobs.is_empty() {
-        // Stage 2: one submission, indexed like ready_jobs. Empty assembly
-        // lanes keep subsequent indices stable. Never fall back on GPU error.
-        let wave_inputs: Vec<_> = inputs.iter().map(|input| input.source.as_bytes()).collect();
-        let parse_wave = {
+        // Stage 2: exactly one submission across C misses. A failure here
+        // affects only clients consuming those columns; memo hits, raw
+        // assembly and other languages never depend on this submission.
+        let parse_wave = if inputs.is_empty() {
+            None
+        } else {
             let _timers: Vec<_> = ready_jobs
                 .iter()
-                .filter(|j| !j.tu.kind.is_assembly())
-                .map(|j| j.clock.start(Phase::FrontendMir))
+                .filter(|(_, lane)| lane.is_some())
+                .map(|(j, _)| j.clock.start(Phase::FrontendMir))
                 .collect();
-            run_in_daemon_pool(daemon_pool, || {
-                backend.gpu_parse_frontend_wave(&wave_inputs)
-            })
+            let wave_inputs: Vec<_> = inputs.iter().map(|input| input.source.as_bytes()).collect();
+            Some(
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    run_in_daemon_pool(daemon_pool, || {
+                        backend.gpu_parse_frontend_wave(&wave_inputs)
+                    })
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(format!(
+                        "internal compiler panic during parse wave: {}",
+                        panic_payload_message(&*payload)
+                    ))
+                }),
+            )
         };
-        if let Ok(wave) = &parse_wave
+        if let Some(Ok(wave)) = &parse_wave
             && wave.report.source_bytes != 0
         {
             state.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
@@ -938,8 +965,7 @@ fn execute_coalesced_wave(
             run_in_daemon_pool(daemon_pool, || {
                 ready_jobs
                     .into_par_iter()
-                    .enumerate()
-                    .map(|(tu_idx, ready)| {
+                    .map(|(ready, lane)| {
                         let req_idx = ready.job.req_idx;
                         let prog_name = ready.job.prog_name.clone();
                         let banner = ready.job.inv.verbose_banner.clone();
@@ -947,10 +973,19 @@ fn execute_coalesced_wave(
                         let res = match panic::catch_unwind(AssertUnwindSafe(|| {
                             #[cfg(test)]
                             maybe_trigger_test_panic(3, &src_label);
-                            let lane = parse_wave
-                                .as_ref()
-                                .map_err(Clone::clone)
-                                .and_then(|wave| inputs[tu_idx].lane(wave, tu_idx));
+                            let lane = lane
+                                .map(|idx| {
+                                    let _phase = ready.clock.start(Phase::FrontendMir);
+                                    let wave = parse_wave
+                                        .as_ref()
+                                        .ok_or("missing parse wave")?
+                                        .as_ref()
+                                        .map_err(Clone::clone)?;
+                                    let lane = inputs[idx].lane(wave, idx)?;
+                                    Ok::<_, String>(lane.uses_cir(&ready.tu).then_some(lane))
+                                })
+                                .transpose()
+                                .map(Option::flatten);
                             match lane {
                                 Ok(view) if use_hal => {
                                     compile_daemon_job(ready, view, &**backend, state)
@@ -1080,7 +1115,7 @@ fn memo_lookup(ready: &mut PreprocessedDaemonJob, state: &DaemonState) -> Option
 
 fn compile_daemon_job<B: ComputeBackend>(
     mut ready: PreprocessedDaemonJob,
-    lane: WaveTu<'_>,
+    lane: Option<WaveTu<'_>>,
     backend: &B,
     state: &DaemonState,
 ) -> TuCompileResult {
@@ -1099,7 +1134,7 @@ fn compile_daemon_job<B: ComputeBackend>(
 
 fn compile_artifact<B: ComputeBackend>(
     ready: &PreprocessedDaemonJob,
-    lane: WaveTu<'_>,
+    lane: Option<WaveTu<'_>>,
     backend: &B,
     tool_diagnostics: &mut String,
     state: &DaemonState,
@@ -1113,7 +1148,9 @@ fn compile_artifact<B: ComputeBackend>(
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    if h.syntax_only && lane.uses_cir(&ready.tu) {
+    if h.syntax_only
+        && let Some(lane) = lane
+    {
         lane.compile(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
         state.cir_tus.fetch_add(1, Ordering::Relaxed);
         return Ok((Vec::new(), 0));
@@ -1147,11 +1184,10 @@ fn compile_artifact<B: ComputeBackend>(
         .map(|(bytes, images, _)| (bytes, images));
     }
 
-    let use_cir = lane.uses_cir(&ready.tu);
     let result = compile_single_tu_object(
         &ready.tu,
         0,
-        use_cir.then_some(lane),
+        lane,
         ir_arch,
         host_elf_arch,
         &fe_opts,
@@ -1163,7 +1199,7 @@ fn compile_artifact<B: ComputeBackend>(
         backend,
         &ready.clock,
     );
-    if use_cir && result.is_ok() {
+    if lane.is_some() && result.is_ok() {
         state.cir_tus.fetch_add(1, Ordering::Relaxed);
     }
     result
@@ -1486,7 +1522,7 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    fn preprocess(cache: &Arc<HeaderCache>, src: &str, flags: &[&str]) -> PreprocessedDaemonJob {
+    fn request(src: &str, flags: &[&str]) -> CompileRequest {
         let env = DriverEnv {
             nix_cc_wrapper_active: true,
             args_preexpanded: true,
@@ -1494,10 +1530,10 @@ mod tests {
         };
         let mut argv = vec!["gcc".to_string()];
         argv.extend(env.encode_to_synthetic_args());
-        argv.push("--freestanding".to_string());
         argv.extend(flags.iter().map(|s| s.to_string()));
+        argv.push("--freestanding".to_string());
         argv.push(src.to_string());
-        let req = CompileRequest {
+        CompileRequest {
             cwd: "/client".into(),
             source_path: src.into(),
             output_path: "test.o".into(),
@@ -1505,9 +1541,108 @@ mod tests {
             codegen_abi_flags_digest: ContentDigest128::ZERO,
             tu_closure_digest: ContentDigest128::ZERO,
             argv,
-        };
-        let job = parse_single_daemon_request(0, &req).unwrap();
+        }
+    }
+
+    fn preprocess(cache: &Arc<HeaderCache>, src: &str, flags: &[&str]) -> PreprocessedDaemonJob {
+        let job = parse_single_daemon_request(0, &request(src, flags)).unwrap();
         preprocess_daemon_job(job, cache).unwrap()
+    }
+
+    #[test]
+    fn mixed_wave_keeps_lane_indices_and_charges_only_participants() {
+        let cache = Arc::new(HeaderCache::new());
+        let backend = Arc::new(HybridBackend::cpu_only(ParallelCpuBackend::default()));
+        let state = DaemonState::default();
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let run = |requests: &[CompileRequest]| {
+            execute_coalesced_wave(requests, &cache, &backend, &state, &signal, None)
+        };
+        let inputs = [
+            ("hit.c", "int cached(void){return 41;}"),
+            ("broken.c", "int bad(void){return missing;}"),
+            ("data.s", ".data\n.long 42\n"),
+            ("ok.c", "int fresh(void){return 42;}"),
+            (
+                "vla.c",
+                "int dyn(int n){int x=2, buf[n];buf[0]=x;return sizeof buf+buf[0];}",
+            ),
+            ("pp.c", "#define N 5\nint n=N;"),
+            ("bad_norm.c", "#pragma pack(push,1)\nint n;"),
+            ("other.cpp", "extern \"C\" int other(){return 3;}"),
+        ];
+        let requests: Vec<_> = inputs
+            .iter()
+            .map(|&(path, src)| {
+                cache.insert_virtual_file(format!("/client/{path}"), src.as_bytes());
+                let mode = if path == "pp.c" { "-E" } else { "-c" };
+                request(path, &[TIMINGS_RECORD_ARG, mode, "-ftime-report"])
+            })
+            .collect();
+        let first = run(&requests[..1]);
+        assert_eq!(first[0].exit_code, 0, "{}", first[0].diagnostics);
+        let before = state.fused_prescan_bytes.load(Ordering::Relaxed);
+        let mut replies = run(&requests);
+        assert_eq!(replies.len(), inputs.len());
+        for (idx, result) in replies.iter_mut().enumerate() {
+            let path = inputs[idx].0;
+            if matches!(path, "broken.c" | "bad_norm.c") {
+                assert_ne!(result.exit_code, 0);
+                assert!(result.diagnostics.contains(if idx == 1 {
+                    "missing"
+                } else {
+                    "pragma pack"
+                }));
+                assert!(result.output_bytes.is_empty());
+                continue;
+            }
+            assert_eq!(result.exit_code, 0, "{path}: {}", result.diagnostics);
+            let (t, _) = PhaseTimings::take_record(&mut result.diagnostics).unwrap();
+            assert!(result.diagnostics.is_empty());
+            assert_eq!(t.memo_hit, idx == 0);
+            assert!(
+                t.preproc_us
+                    + t.token_norm_us
+                    + t.frontend_mir_us
+                    + t.inline_asm_us
+                    + t.codegen_elf_us
+                    <= t.total_wall_us
+            );
+            assert_eq!(t.link_us, 0);
+            if idx == 0 {
+                assert_eq!(
+                    t.token_norm_us + t.frontend_mir_us + t.inline_asm_us + t.codegen_elf_us,
+                    0
+                );
+                assert_eq!(result.output_bytes, first[0].output_bytes);
+            } else if matches!(path, "data.s" | "pp.c") {
+                assert_eq!(t.token_norm_us + t.frontend_mir_us, 0);
+            } else {
+                assert!(t.frontend_mir_us > 0 && t.codegen_elf_us > 0);
+            }
+        }
+        let bytes: usize = [1, 3, 4]
+            .iter()
+            .map(|&i| {
+                let ready = preprocess(&cache, inputs[i].0, &["-c"]);
+                WaveInput::prepare(&ready.tu, &ready.clock)
+                    .unwrap()
+                    .source
+                    .len()
+            })
+            .sum();
+        assert_eq!(
+            state.fused_prescan_bytes.load(Ordering::Relaxed) - before,
+            bytes as u64
+        );
+        assert_eq!(state.memo_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(state.fused_prescan_waves.load(Ordering::Relaxed), 2);
+        assert_eq!(state.cir_tus.load(Ordering::Relaxed), 2);
+        assert_eq!(state.parse_queue_submits.load(Ordering::Relaxed), 0);
+        let again = run(&requests[3..4]);
+        assert_eq!(again[0].output_bytes, replies[3].output_bytes);
+        assert_eq!(state.memo_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(state.fused_prescan_waves.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1571,12 +1706,9 @@ int n = 1+PLUS 2;
             Err(e) => return ready.job.result(Err(e), ready.depfile_bytes, ready.clock),
         };
         let wave = gpucc_vk::cpu_parse_frontend_wave(&[input.source.as_bytes()]).unwrap();
-        compile_daemon_job(
-            ready,
-            input.lane(&wave, 0).unwrap(),
-            &gpucc_algebra::SequentialBackend,
-            state,
-        )
+        let lane = input.lane(&wave, 0).unwrap();
+        let lane = lane.uses_cir(&ready.tu).then_some(lane);
+        compile_daemon_job(ready, lane, &gpucc_algebra::SequentialBackend, state)
     }
 
     #[test]

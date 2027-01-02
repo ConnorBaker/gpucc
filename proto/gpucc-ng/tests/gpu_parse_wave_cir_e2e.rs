@@ -43,10 +43,41 @@ fn parity(backend: &HybridBackend) {
         A<B<int>> x; k<T><<<d, b>>>(v); auto y=R"str([a];)str";"#,
         b"int n = x=y=z+1+2*3; void f(void){ if (x < y && a > b) ++x; }",
         b"float u = .25F; int broken[] = { 1, 2 ];",
+        b"i\\\nnt i\\\r\nd; id >\\\n>= 2; id +\\\n= (id >\\\r\n> 1);",
+        br#"int a<:4:> = <% '1', '\'', '\"', '\\' %>;
+            const char *s = "/* not comment */\" //"; /*'"*/"#,
+        b"double e=1e-5, h=0x1.fp+3; unsigned shift=(a<b && c>>2); shift>>=1;",
+        // Trigraph processing precedes the wire format. The physical input
+        // must still produce identical columns in modes that leave it alone.
+        b"int t??(2??) = ??< 1,2 ??>; int k=a ??! b;",
+        b"int a[2] = { [1] = 0 }; int k = a[0]++ + a[1];",
         b"\n\t",
     ];
     let wave = backend.gpu_parse_frontend_wave(sources).unwrap();
     assert_eq!(wave.report.queue_submits, u32::from(backend.is_vulkan()));
+    assert_eq!(wave.report.gpu_dispatches > 0, backend.is_vulkan());
+    check_columns(sources, &wave);
+    // Exercise an independent software ICD when installed, not just the
+    // HAL fallback (which is the Rust CPU implementation, not lavapipe).
+    if SelectionEnv::from_process_env().forbids_vulkan().is_none()
+        && let Ok(instance) = gpucc_vk::device::VulkanInstance::new()
+        && let Some(device) = instance.probe_devices().unwrap().iter().find(|p| {
+            p.device_kind == gpucc_vk::device::DeviceKind::Cpu && p.supports_gpucc_bda_compute()
+        })
+    {
+        let engine = gpucc_vk::VulkanComputeEngine::new(&instance, device).unwrap();
+        let sw = engine.gpu_parse_frontend_wave(sources).unwrap();
+        eprintln!(
+            "{}: {} dispatches",
+            device.device_name, sw.report.gpu_dispatches
+        );
+        assert_eq!(sw.report.queue_submits, 1);
+        assert!(sw.report.gpu_dispatches > 0);
+        check_columns(sources, &sw);
+    }
+}
+
+fn check_columns(sources: &[&[u8]], wave: &gpucc_hal::ParseWave) {
     for (i, &source) in sources.iter().enumerate() {
         let cols = wave.tu(i).unwrap();
         let live = ParseTuView {
@@ -291,10 +322,36 @@ fn wide_and_variadic_host_abis() {
         typedef unsigned __int128 U;
         U product(U a,U b){return a*b;}
         U shift(int n,U v){return v<<n;}
+        U down(U x,int n){return x>>n;}
+        int narrow(unsigned x,U n){return x>>n;}
+        __int128 sar(__int128 x,int n){return x>>n;}
+        int pick(U x){switch(x){case 1:return 1;case ((U)1<<100)+1:return 42;default:return 2;}}
+        typedef struct {float a,b,c;} Three;
+        typedef struct {long :64;long n;} Padded;
+        typedef struct {} Empty;
+        int padded(int n,...){
+            va_list a;va_start(a,n);
+            Empty ignored=va_arg(a,Empty);Padded p=va_arg(a,Padded);
+            int k=va_arg(a,int);va_end(a);return p.n+k;
+        }
+        typedef struct __attribute__((aligned(16))) {long x,y;} Aligned;
+        int cursors(int n,...){
+            va_list a,b; va_start(a,n);va_copy(b,a);
+            Aligned s=va_arg(b,Aligned); Three f=va_arg(b,Three);
+            U u=va_arg(b,U); int k=va_arg(b,int);va_end(b);va_end(a);
+            return s.x+s.y+f.a+f.b+f.c+(int)(u>>64)+k;
+        }
         int main(void){
             U x=shift(64,10),y=~(U)0;
             if ((long)((x+y)>>64)!=9 || product(y,y)!=1) return 1;
             if (sum(1,(Mixed){2,3.0},(Homogeneous){4.0,5.0},6,21.0)!=42) return 2;
+            if (down(y,64)!=((U)1<<64)-1||down(y,127)!=1||down(y,0)!=y) return 3;
+            if (narrow(84,1)!=42||sar(-3,1)!=-2||sar(-3,127)!=-1) return 4;
+            if (pick(((U)1<<100)+1)!=42) return 5;
+            U a[2]={y,1}; struct W { U n; } w={a[0]};
+            if(w.n+a[1]!=0 || ((x-1)>>64)!=9) return 6;
+            if (cursors(1,(Aligned){1,2},(Three){3,4,5},x,17)!=42) return 7;
+            if (padded(1,(Empty){},(Padded){39},3,1)!=42) return 8;
             return 42;
         }
     "#;
@@ -341,8 +398,20 @@ fn wide_and_variadic_host_abis() {
         fs::write(
             root.join("x87.c"),
             r#"
+            #include <stdarg.h>
             long double scale(long double x,int n){return x*n+0.25L;}
-            int main(void){long double a=scale(21.0L,2);return a==42.25L?(int)a:1;}
+            typedef struct {long a,b,c;} Big;
+            Big big(long double x,int y){return (Big){(long)x,y,(long)x+y};}
+            int sums(int n,...){va_list ap;va_start(ap,n);
+                long double a=va_arg(ap,long double);int b=va_arg(ap,int);
+                long double c=va_arg(ap,long double);double d=va_arg(ap,double);va_end(ap);
+                return (int)a+b+(int)c+(int)d;}
+            unsigned long cvt(long double x){return x;}
+            int main(void){long double (*fp)(long double,int)=scale;
+                long double a=fp(21.0L,2);if(a!=42.25L)return 1;
+                if(cvt(18446744073709551601.L)!=0xfffffffffffffff1UL)return 2;
+                if(big(40.L,2).c!=42)return 3;
+                return sums(2,3.2L,4,5.0L,30.0); }
         "#,
         )
         .unwrap();
@@ -372,5 +441,240 @@ fn wide_and_variadic_host_abis() {
             };
             assert_eq!(result.unwrap().code(), Some(42), "{stem}");
         }
+    }
+}
+
+#[test]
+fn systems_c_objects_keep_c_semantics_on_both_hosts() {
+    let dir =
+        Scratch(std::env::temp_dir().join(format!("gpucc-cir-systems-{}", std::process::id())));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(
+        root.join("systems.c"),
+        r#"
+        typedef char *Stream;
+        int deflate(Stream,int,double,int);
+        int deflate(s,n,x,k) Stream s; register int n; float x; short k; {
+            return s[0]+n+(int)x+k+(sizeof x!=4)+(sizeof k!=2);
+        }
+        struct Pair { int x, y; };
+        struct R { double d; struct { int n; struct Pair arr[3]; } sub; };
+        static const int tbl[]; static const int tbl[]={1,2,3};
+        int fn(int x){return x+39;}
+        int a; int *p=&a, a=3, arr[2]={1,2}, (*fp)(int)=fn;
+        int duff(int n){
+            int x=0;
+            switch(n){ case 1:do{++x;case 2:x++;}while(x<41);break;default:return 1; }
+            return x;
+        }
+        int nested(int n){
+            int x=0;
+            switch(n){int dummy;case 1: if(!n){case 2:dummy=42;x=dummy;}break;default:x=4;}
+            return x;
+        }
+        int main(void){
+            if(deflate("!",2,3.5,4)!=42) return 1;
+            if(duff(1)!=42||duff(2)!=41||nested(2)!=42) return 2;
+            struct Pair pairs[2] = { [1].x=10,20,[0].y=12 };
+            if(pairs[1].x+pairs[1].y+pairs[0].y!=42||pairs[0].x) return 3;
+            char exact[4]="ab" "cd";
+            if(exact[3]!='d'||fp(*p)!=42||sizeof tbl!=12||tbl[2]!=3) return 4;
+            int i=2; int offset=__builtin_offsetof(struct R,sub.arr[i++].y);
+            if(i!=3||offset!=32) return 5;
+            int b=2,c=8;
+            if(!(a<c && c>\
+>2) || !(1e-5>0) || 0x1.fp+3!=15.5) return 6;
+            c>>=2;
+            if(c!=b) return 7;
+            _Atomic int atom=1;
+            int old=atom++; atom+=40;
+            if(old!=1||atom!=42) return 8;
+            signed char byte=-3,expected=0;
+            if(__atomic_fetch_add(&byte,1,5)!=-3) return 9;
+            int w=0,m=4,f=1;
+            if(__atomic_compare_exchange_n(&byte,&expected,42,w++,++m,++f))return 10;
+            if(expected!=-2||w!=1||m!=5||f!=2) return 11;
+            if(!__atomic_compare_exchange_n(&byte,&expected,42,0,5,5)||byte!=42)return 12;
+            struct Word { int value; } word={1}, want={2}, set={42}, result;
+            if(__atomic_compare_exchange(&word,&want,&set,0,5,5)||want.value!=1)return 13;
+            __atomic_exchange(&word,&set,&result,5);
+            if(result.value!=1||word.value!=42)return 14;
+            int count=0;
+            __builtin_prefetch(arr+count++);
+            if(count!=1) return 15;
+            unsigned short sum;unsigned product;unsigned __int128 wide;
+            if(!__builtin_add_overflow(65535U,1U,&sum)||sum) return 16;
+            if(!__builtin_mul_overflow(0xffffffffU,2,&product)||product!=0xfffffffeU) return 17;
+            if(!__builtin_mul_overflow(-16,4,&wide)||wide!=-64) return 18;
+            if(!__atomic_always_lock_free(8,0)||__atomic_always_lock_free(8,&byte))return 19;
+            if(count>1)__builtin_trap();
+            if(count<1)__builtin_trap();
+            return 42;
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("phase.c"),
+        r#"??=define K 42
+        int ma??/
+in(void)??<int a<:2:>=<%1,K%>;return a??(1??);??>"#,
+    )
+    .unwrap();
+    for target in ["aarch64", "x86_64"] {
+        let emulated = std::env::consts::ARCH != target;
+        if emulated
+            && (target != "x86_64"
+                || SelectionEnv::from_process_env().forbids_vulkan().is_some()
+                || Command::new("qemu-x86_64")
+                    .arg("--version")
+                    .output()
+                    .is_err())
+        {
+            continue;
+        }
+        let flag = format!("--target={target}");
+        for (src, mode) in [("systems.c", "-std=gnu11"), ("phase.c", "-std=c11")] {
+            local(
+                root,
+                &["--freestanding", &flag, mode, "-c", src, "-o", "test.o"],
+            );
+            local(root, &["--freestanding", &flag, "test.o", "-o", "test"]);
+            let status = if emulated {
+                Command::new("qemu-x86_64").arg(root.join("test")).status()
+            } else {
+                Command::new(root.join("test")).status()
+            }
+            .unwrap();
+            assert_eq!(status.code(), Some(42), "{src} on {target}: {status}");
+        }
+    }
+}
+
+#[test]
+fn gcc_caller_checks_full_width_results_and_host_argument_banks() {
+    if SelectionEnv::from_process_env().forbids_vulkan().is_some()
+        || Command::new("gcc").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let dir = Scratch(std::env::temp_dir().join(format!("gpucc-cir-diff-{}", std::process::id())));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    let types = r#"
+        typedef unsigned __int128 U;
+        typedef __int128 S;
+        typedef struct {long double x;} L;
+        typedef struct {float a,b,c;} H;
+        typedef struct {int i;double d;} M;
+    "#;
+    fs::write(
+        root.join("ops.c"),
+        [
+            types,
+            r#"
+        #include <stdarg.h>
+        U add(U a,U b){return a+b;}
+        U sub(U a,U b){return a-b;}
+        U mul(U a,U b){return a*b;}
+        U divi(U a,U b){return a/b;}
+        S mods(S a,S b){return a%b;}
+        int lt(S x,S y){return x<y;}
+        int gt(U x,U y){return x>y;}
+        U shl(U x,int i){return x<<i;}
+        U shr(U x,int i){return x>>i;}
+        S sar(S x,int i){return x>>i;}
+        U jump(int n,U x,long m){return n+x+m;}
+        U spill(int n,...){
+            va_list a,b;va_start(a,n);va_copy(b,a);
+            for(int i=0;i<n;i++)va_arg(b,int);
+            U x=va_arg(b,U);int y=va_arg(b,int);va_end(b);va_end(a);return x+y;
+        }
+        int mixed(int n,...){
+            va_list a;va_start(a,n);H h=va_arg(a,H);M m=va_arg(a,M);
+            long double d=va_arg(a,long double);int i=va_arg(a,int);va_end(a);
+            return h.a+h.b+h.c+m.i+m.d+(int)d+i;
+        }
+        L wrap(L x,int n){x.x+=n;return x;}
+        long double extend(S x){return x;}
+        S truncate_ld(long double x){return x;}
+        int kr(a,b,c) float a; short b; char c; {return a+b+c;}
+    "#,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(root.join("caller.c"), [types, r#"
+        extern U add(U,U),sub(U,U),mul(U,U),divi(U,U),shl(U,int),shr(U,int);
+        extern S mods(S,S),sar(S,int),truncate_ld(long double);
+        extern U jump(int,U,long),spill(int,...);
+        extern int lt(S,S),gt(U,U),mixed(int,...),kr(double,int,int);
+        extern L wrap(L,int);
+        extern long double extend(S);
+        int main(void){
+            U x=0xC8EFABE99DECA47EUL, y=~x;
+            for(int i=0;i<4096;i++){
+                x=x*0xfafb89456abcdee1UL+17; y=y*0xfabcdda56437bb23UL+3;
+                int n=i%128;
+                if(add(x,y)!=x+y||sub(x,y)!=x-y||mul(x,y)!=x*y)return 1;
+                if(divi(x,y)!=x/y||mods((S)x,(S)y)!=(S)x%(S)y)return 2;
+                if(lt((S)x,(S)y)!=((S)x<(S)y)||gt(x,y)!=(x>y))return 3;
+                if(shl(x,n)!=(x<<n)||shr(x,n)!=(x>>n)||sar((S)x,n)!=((S)x>>n))return 4;
+                if(jump(i,x,3)!=i+x+3||spill(0,x,3)!=x+3)return 5;
+                if(spill(4,1,2,3,4,x,3)!=x+3||spill(6,1,2,3,4,5,6,x,3)!=x+3)return 6;
+                if(spill(9,1,2,3,4,5,6,7,8,9,x,3)!=x+3)return 7;
+                if(extend((S)x)!=(long double)(S)x||truncate_ld((long double)(S)x)!=(S)(long double)(S)x)return 8;
+            }
+            if(mixed(1,(H){1,2,3},(M){4,5},6.L,21)!=42)return 9;
+            if(wrap((L){40.L},2).x!=42.L)return 10;
+            return kr(20.,17,5);
+        }
+    "#].concat()).unwrap();
+    let mut targets = vec![(std::env::consts::ARCH, "gcc".to_string())];
+    if cfg!(target_arch = "aarch64")
+        && let Ok(cc) = std::env::var("GPUCC_CC")
+        && Command::new("qemu-x86_64")
+            .arg("--version")
+            .output()
+            .is_ok()
+        && Command::new(&cc)
+            .arg("-dumpmachine")
+            .output()
+            .is_ok_and(|o| o.stdout.starts_with(b"x86_64"))
+    {
+        targets.push(("x86_64", cc));
+    }
+    for (target, cc) in targets {
+        local(
+            root,
+            &[
+                &format!("--target={target}"),
+                "-std=gnu11",
+                "-c",
+                "ops.c",
+                "-o",
+                "ops.o",
+            ],
+        );
+        let output = Command::new(cc)
+            .current_dir(root)
+            .args(["-std=gnu11", "-O1", "caller.c", "ops.o", "-o", "caller"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = if target == std::env::consts::ARCH {
+            Command::new(root.join("caller")).status()
+        } else {
+            Command::new("qemu-x86_64")
+                .arg(root.join("caller"))
+                .status()
+        }
+        .unwrap();
+        assert_eq!(status.code(), Some(42), "{target}: {status}");
     }
 }

@@ -15,27 +15,35 @@ impl<B: ComputeBackend> Parser<'_, B> {
     }
     fn offset_of(&mut self, mut ty: Ty, mut i: usize, end: usize) -> Result<ExprId> {
         let start = i;
+        // The index in a GNU member designator need not be constant. Keep
+        // it in CIR so a dynamic offset runs once (unless itself unevaluated)
+        // and ordinary offsetof constants are still folded by CirConstEval.
         let mut off = 0u64;
+        let mut indices = Vec::new();
         while i < end {
-            if self.word(i) == "[" {
+            if i != start && self.word(i) == "[" {
                 let close = self.close(i, end)?;
-                let index = u64::try_from(self.constant(i + 1, close)?)
-                    .map_err(|_| self.err(i, "negative index"))?;
-                ty = self
-                    .pointee(ty)
-                    .ok_or_else(|| self.err(i, "expected array"))?;
-                off = off
-                    .checked_add(
-                        index
-                            .checked_mul(self.t.size_of(ty))
-                            .ok_or("offset overflow")?,
-                    )
-                    .ok_or("offset overflow")?;
+                let index = self.expr(i + 1, close)?;
+                if !self.t.is_integral_or_unscoped_enum(self.a.expr(index).ty) {
+                    return Err(self.err(i, "expected integer index"));
+                }
+                let T::Array { elem, .. } = self.kind(ty) else {
+                    return Err(self.err(i, "expected array"));
+                };
+                ty = elem;
+                let index = self.check(index, Types::U64)?;
+                let stride = self
+                    .a
+                    .uint_lit(self.t.size_of(ty).into(), Types::U64, self.span(i));
+                indices.push(self.bin(Op::Mul, index, stride, i));
                 i = close + 1;
             } else {
                 if i != start {
                     self.expect(i, ".")?;
                     i += 1;
+                }
+                if i >= end || !self.ident(i) {
+                    return Err(self.err(i, "expected member name"));
                 }
                 for (r, m) in self.member_path(ty, i)? {
                     let Member::Field(f) = m else {
@@ -50,7 +58,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 i += 1;
             }
         }
-        Ok(self.a.uint_lit(off.into(), Types::U64, self.span(start)))
+        if i == start {
+            return Err(self.err(start, "missing member designator"));
+        }
+        let mut result = self.a.uint_lit(off.into(), Types::U64, self.span(start));
+        for index in indices {
+            result = self.bin(Op::Add, result, index, start);
+        }
+        Ok(result)
     }
     fn generic(&mut self, parts: &[(usize, usize)], at: usize) -> Result<ExprId> {
         let Some((&(lo, hi), arms)) = parts.split_first() else {
@@ -71,13 +86,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
             if colon == end {
                 return Err(self.err(start, "missing association value"));
             }
-            let value = (colon + 1, end);
+            // The unselected alternatives are unevaluated, not exempt
+            // from C's constraints. Type-check once and retain only the
+            // selected expression as a child of the enclosing expression.
+            let value = self.expr(colon + 1, end)?;
             if self.word(start) == "default" {
                 if fallback.replace(value).is_some() {
                     return Err(self.err(start, "duplicate default association"));
                 }
             } else {
                 let candidate = self.type_name(start, colon)?;
+                if !self.t.is_complete(candidate) {
+                    return Err(self.err(start, "expected complete generic association type"));
+                }
                 if !seen.insert(candidate) {
                     return Err(self.err(start, "duplicate association"));
                 }
@@ -86,10 +107,82 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
             }
         }
-        let (lo, hi) = selected
+        selected
             .or(fallback)
-            .ok_or_else(|| self.err(at, "no matching generic association"))?;
-        self.build(lo, hi)
+            .ok_or_else(|| self.err(at, "no matching generic association"))
+    }
+    // GCC overflow builtins compute in an infinite-precision signed domain,
+    // store the truncated result regardless of overflow, and evaluate all
+    // operands once. A double-width temporary suffices for <=64-bit inputs;
+    // only the product of two unsigned values needs its unsigned high bit.
+    fn checked_integer(&mut self, op: Op, parts: &[(usize, usize)], at: usize) -> Result<ExprId> {
+        let &[(a, b), (c, d), (p, q)] = parts else {
+            return Err(self.err(at, "expected three overflow arguments"));
+        };
+        let lhs = self.expr(a, b)?;
+        let rhs = self.expr(c, d)?;
+        let ptr = self.expr(p, q)?;
+        let dest = self
+            .pointee(self.a.expr(ptr).ty)
+            .ok_or_else(|| self.err(at, "expected result pointer"))?;
+        let T::Int { bits, signed } = self.kind(dest) else {
+            return Err(self.err(at, "expected integer destination"));
+        };
+        let mut width = 32;
+        let mut unsigned = op == Op::Mul;
+        for id in [lhs, rhs] {
+            let ty = self.a.expr(id).ty;
+            if !self.t.is_integral_or_unscoped_enum(ty) || self.t.size_of(ty) > 8 {
+                return Err(self.err(at, "expected integer operands of at most 64 bits"));
+            }
+            if self.t.size_of(ty) > 4 {
+                width = 64;
+            }
+            unsigned &= matches!(self.kind(ty), T::Int { signed: false, .. });
+        }
+        let calc = self.t.intern_int(2 * width, !unsigned);
+        let lhs = self.check(lhs, calc)?;
+        let rhs = self.check(rhs, calc)?;
+        let init = self.bin(op, lhs, rhs, at);
+        let tmp_var = self.a.fresh_temp_var("exact", calc, self.span(at));
+        let value = self.raw(E::VarRef(tmp_var), at);
+        let lhs = self.raw(
+            E::Unary {
+                op: U::Deref,
+                operand: ptr,
+            },
+            at,
+        );
+        let store = self.raw(
+            E::Assign {
+                op: AssignOp::Assign,
+                lhs,
+                rhs: value,
+            },
+            at,
+        );
+        let mut overflow = self.int(0, at);
+        if !unsigned && (!signed || bits < 2 * width) {
+            let min = if signed { -(1i128 << (bits - 1)) } else { 0 };
+            let min = self.a.int_lit(min, calc, self.span(at));
+            overflow = self.bin(Op::Lt, value, min, at);
+        }
+        if bits - u16::from(signed) < 2 * width - u16::from(!unsigned) {
+            let max = (1u128 << (bits - u16::from(signed))) - 1;
+            let max = self.a.uint_lit(max, calc, self.span(at));
+            let high = self.bin(Op::Gt, value, max, at);
+            overflow = self.bin(Op::LogicalOr, overflow, high, at);
+        }
+        let overflow = self.cast(overflow, Types::BOOL, at)?;
+        let body = self.bin(Op::Comma, store, overflow, at);
+        Ok(self.raw(
+            E::LetTmp {
+                tmp_var,
+                init,
+                body,
+            },
+            at,
+        ))
     }
     pub(super) fn builtin(&mut self, at: usize, close: usize) -> Result<Option<ExprId>> {
         let w = self.word(at);
@@ -145,6 +238,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
         };
         let result = match name {
             "_Generic" => self.generic(&parts, at)?,
+            "mul_overflow" => self.checked_integer(Op::Mul, &parts, at)?,
+            "add_overflow" => self.checked_integer(Op::Add, &parts, at)?,
+            "sub_overflow" => self.checked_integer(Op::Sub, &parts, at)?,
             "types_compatible_p" => {
                 let (a, b) = arg(0)?;
                 let (c, d) = arg(1)?;
@@ -216,7 +312,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         self.cast(copy, Types::VOID, at)?
                     }
                     "va_end" => self.cast(ptr, Types::VOID, at)?,
-                    _ => self.custom("__gpucc_va_start", &[ptr], Types::VOID, at),
+                    _ => {
+                        if !self.variadic {
+                            return Err(self.err(at, "va_start requires a variadic function"));
+                        }
+                        self.custom("__gpucc_va_start", &[ptr], Types::VOID, at)
+                    }
                 }
             }
             "shufflevector" => {
@@ -249,7 +350,13 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     self.intrinsic(Builtin::Expect, &[x, expected], Types::I64, at)
                 }
             }
-            "assume" | "prefetch" => {
+            "prefetch" => {
+                // The hint may be elided, but its address is evaluated.
+                let (lo, hi) = arg(0)?;
+                let address = self.expr(lo, hi)?;
+                self.cast(address, Types::VOID, at)?
+            }
+            "assume" => {
                 let zero = self.int(0, at);
                 self.cast(zero, Types::VOID, at)?
             }

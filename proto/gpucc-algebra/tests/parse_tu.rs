@@ -111,3 +111,60 @@ fn assignment_ties_and_inactive_delimiters() {
     assert_eq!(broken.nodes[2], GpuExprNode::EMPTY);
     assert_eq!(cpu_parse_tu(b""), Default::default());
 }
+
+#[test]
+fn c_pp_numbers_escapes_digraphs_and_spliced_compound_shifts() {
+    let src = b"a<:1:> = <%1e-5,0x1.fp+3,'\\'', '\\\"',\"/* x */\"%>; x>\\\n>=2; y>\\\r\n>1;";
+    let p = cpu_parse_tu(src);
+    let words: Vec<_> = p
+        .tokens
+        .iter()
+        .map(|t| {
+            let start = t.offset as usize;
+            std::str::from_utf8(&src[start..start + t.len as usize]).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "a",
+            "<:",
+            "1",
+            ":>",
+            "=",
+            "<%",
+            "1e-5",
+            ",",
+            "0x1.fp+3",
+            ",",
+            "'\\''",
+            ",",
+            "'\\\"'",
+            ",",
+            "\"/* x */\"",
+            "%>",
+            ";",
+            "x",
+            ">\\\n>=",
+            "2",
+            ";",
+            "y",
+            ">\\\r\n>",
+            "1",
+            ";"
+        ]
+    );
+    assert_eq!(p.match_idx[1], 3);
+    assert_eq!(p.match_idx[5], 15);
+    for (i, k) in [
+        (6, NUMBER),
+        (8, NUMBER),
+        (10, CHARACTER),
+        (12, CHARACTER),
+        (14, STRING),
+        (18, SHR_EQ),
+        (22, SHR),
+    ] {
+        assert_eq!(p.tokens[i].kind, k, "token {i}");
+    }
+}

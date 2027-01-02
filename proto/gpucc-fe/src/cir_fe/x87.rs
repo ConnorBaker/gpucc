@@ -10,6 +10,34 @@ pub(super) fn operation(name: &str) -> String {
     format!("{PREFIX}{name}")
 }
 
+// psABI 3.2.3: a single-long-double record has the same MEMORY / ST(0)
+// calling convention as its scalar. INTEGER/SSE unions can classify differently.
+pub(super) fn wrapper(t: &Types, ty: Ty) -> bool {
+    ty.is_known()
+        && t.layout_config().long_double.1 == FloatFormat::X87Extended
+        && t.as_record_id(ty).is_some_and(|r| {
+            t.size_of(ty) == 16
+                && SysvAmd64Abi::classify_aggregate_eightbytes(t, r)
+                    == [EightbyteClass::X87, EightbyteClass::X87Up]
+        })
+}
+
+fn adjust_params(
+    types: &mut [MirType],
+    layouts: &mut [Option<(u32, u32)>],
+    params: &[usize],
+) -> Result<()> {
+    for &n in params {
+        let param = types
+            .get_mut(n)
+            .filter(|p| **p == MirType::V128)
+            .ok_or("invalid x87 parameter slot")?;
+        *param = MirType::encode_struct_param_abi(None);
+        *layouts.get_mut(n).ok_or("missing x87 parameter layout")? = Some((16, 16));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct X87 {
     signatures: FxHashMap<String, (bool, Vec<usize>)>,
@@ -20,13 +48,31 @@ impl X87 {
         for decl in &a.decls {
             if let CirDecl::Function { name, sig, .. } = *decl {
                 let f = t.func_sig(sig);
-                let ret = t.unqualified(f.ret_ty) == Types::F80_X87;
-                let params: Vec<_> = f
-                    .params
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, &ty)| (t.unqualified(ty) == Types::F80_X87).then_some(n))
-                    .collect();
+                let ret = t.unqualified(f.ret_ty) == Types::F80_X87 || wrapper(t, f.ret_ty);
+                if !ret
+                    && !f
+                        .params
+                        .iter()
+                        .any(|&ty| t.unqualified(ty) == Types::F80_X87 || wrapper(t, ty))
+                {
+                    continue;
+                }
+                // Use MIR slot indices: hidden sret consumes the first
+                // integer slot; empty structs consume no slot at all.
+                let plan = SysvAmd64Abi.classify_function(t, f);
+                let mut slot = usize::from(matches!(plan.ret, AbiReturnPlan::IndirectSret { .. }));
+                let mut params = vec![];
+                for &ty in &f.params {
+                    if t.unqualified(ty) == Types::F80_X87 || wrapper(t, ty) {
+                        params.push(slot);
+                    }
+                    if !t.as_record_id(ty).is_some_and(|r| {
+                        SysvAmd64Abi::classify_aggregate_eightbytes(t, r)
+                            == [EightbyteClass::NoClass; 2]
+                    }) {
+                        slot += 1;
+                    }
+                }
                 if ret || !params.is_empty() {
                     signatures.insert(a.get_str(name).to_string(), (ret, params));
                 }
@@ -40,10 +86,7 @@ impl X87 {
                 if *ret {
                     f.ret_ty = MirType::Void;
                 }
-                for &n in params {
-                    f.param_tys[n] = MirType::encode_struct_param_abi(None);
-                    f.param_struct_layouts[n] = Some((16, 16));
-                }
+                adjust_params(&mut f.param_tys, &mut f.param_struct_layouts, params)?;
             }
         }
         for f in &mut module.funcs {
@@ -60,11 +103,9 @@ impl X87 {
                 if *ret {
                     f.ret_ty = MirType::Void;
                 }
-                for &n in params {
-                    f.param_tys[n] = MirType::encode_struct_param_abi(None);
-                    f.param_struct_layouts[n] = Some((16, 16));
-                }
+                adjust_params(&mut f.param_tys, &mut f.param_struct_layouts, params)?;
             }
+            let mut arguments = FxHashMap::default();
             let original = std::mem::take(&mut f.insts);
             for bi in 0..f.blocks.len() {
                 let start = f.blocks[bi].start_inst as usize;
@@ -93,40 +134,48 @@ impl X87 {
                             stub(f, ".byte 0xdb,0x2f", &[p]); // fldt (%rdi)
                             emit(f, MirOp::Ret, MirType::Void, NO_VREG, NO_VREG, 0, 0);
                         }
-                        MirOp::Call => {
-                            let sym = &f.call_symbols[inst.src0 as usize];
-                            if let Some(op) = sym.strip_prefix(PREFIX) {
-                                let asm = template(op)?;
-                                let args = unstage(f, inst)?;
-                                let result = slot(f, None);
-                                let mut ptrs = vec![result];
-                                for v in args {
-                                    ptrs.push(slot(f, Some((v.ty, v.src0))));
+                        MirOp::CallArg if arguments.contains_key(&inst.src0) => {
+                            let p = arguments[&inst.src0];
+                            f.insts.push(MirInst::call_arg_struct(p, inst.aux, 16, 16));
+                        }
+                        MirOp::Call if f.call_symbols[inst.src0 as usize].starts_with(PREFIX) => {
+                            let args = unstage(f, inst)?;
+                            let op = &f.call_symbols[inst.src0 as usize][PREFIX.len()..];
+                            match (op, args.as_slice()) {
+                                ("arg", [arg]) => {
+                                    let p = slot(f, Some((MirType::V128, arg.src0)));
+                                    arguments.insert(inst.dst, p);
                                 }
-                                stub(f, asm, &ptrs);
-                                emit(f, MirOp::Load, inst.ty, inst.dst, result, 0, 0);
-                            } else if let Some((ret, params)) = self.signatures.get(sym) {
-                                let mut args = unstage(f, inst)?;
-                                for &n in params {
-                                    let arg = args.get_mut(n).ok_or("invalid x87 argument slot")?;
-                                    let ptr = slot(f, Some((MirType::V128, arg.src0)));
-                                    *arg = MirInst::call_arg_struct(ptr, n as u16, 16, 16);
-                                }
-                                f.insts.extend(args);
-                                if *ret {
-                                    f.insts.push(MirInst {
-                                        ty: MirType::Void,
-                                        dst: NO_VREG,
-                                        ..inst
-                                    });
+                                ("result" | "record", [value]) => {
+                                    let call = f
+                                        .insts
+                                        .last_mut()
+                                        .filter(|i| {
+                                            matches!(i.op, MirOp::Call | MirOp::CallIndirect)
+                                                && i.dst == value.src0
+                                                && i.ty == MirType::V128
+                                        })
+                                        .ok_or("missing x87 return call")?;
+                                    call.ty = MirType::Void;
+                                    call.dst = NO_VREG;
                                     let p = slot(f, None);
                                     stub(f, ".byte 0xdb,0x3f", &[p]); // fstpt (%rdi)
-                                    emit(f, MirOp::Load, MirType::V128, inst.dst, p, 0, 0);
-                                } else {
-                                    f.insts.push(inst);
+                                    if inst.ty == MirType::Ptr {
+                                        emit(f, MirOp::Copy, inst.ty, inst.dst, p, 0, 0);
+                                    } else {
+                                        emit(f, MirOp::Load, inst.ty, inst.dst, p, 0, 0);
+                                    }
                                 }
-                            } else {
-                                f.insts.push(inst);
+                                _ => {
+                                    let asm = template(op)?;
+                                    let result = slot(f, None);
+                                    let mut ptrs = vec![result];
+                                    for v in args {
+                                        ptrs.push(slot(f, Some((v.ty, v.src0))));
+                                    }
+                                    stub(f, asm, &ptrs);
+                                    emit(f, MirOp::Load, inst.ty, inst.dst, result, 0, 0);
+                                }
                             }
                         }
                         _ => f.insts.push(inst),

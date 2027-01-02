@@ -254,6 +254,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     rhs = self.cast(rhs, self.t.unqualified(ty), at)?;
                 }
             }
+            if let Some(bin) = op.compound_bin_op()
+                && let Some(rmw) = self.atomic_update(lhs, bin, Some(rhs), false, at)?
+            {
+                return Ok(rmw);
+            }
             E::Assign { op, lhs, rhs }
         } else {
             let op = binary(self.word(at)).ok_or_else(|| self.err(at, "expected operator"))?;
@@ -271,7 +276,20 @@ impl<B: ComputeBackend> Parser<'_, B> {
             let at = *i;
             let tok = self.v.tokens[at];
             let node = self.v.nodes[at];
-            let prec = if node.aux == 16 || node.aux == NONE || tok.flags & GpuToken::ANGLE != 0 {
+            // In C the template heuristic can split `>>` in e.g. a<b && c>>2.
+            // Recover only physically adjacent atoms (including phase-2 splices),
+            // without modifying the shared parse columns or their indices.
+            let split_shift = tok.kind == k::GT
+                && self.opts.language == Language::C
+                && at + 1 < end
+                && self.v.tokens[at + 1].kind == k::GT
+                && self.v.source
+                    [(tok.offset + tok.len) as usize..self.v.tokens[at + 1].offset as usize]
+                    .split_inclusive(|&b| b == b'\n')
+                    .all(|gap| matches!(gap, b"\\\n" | b"\\\r\n"));
+            let prec = if split_shift {
+                precedence(k::SHR)
+            } else if node.aux == 16 || node.aux == NONE || tok.flags & GpuToken::ANGLE != 0 {
                 precedence(tok.kind)
             } else {
                 node.aux
@@ -323,12 +341,16 @@ impl<B: ComputeBackend> Parser<'_, B> {
             if binary(self.word(at)).is_none() && assign(self.word(at)).is_none() {
                 break;
             }
-            *i += 1;
+            *i += 1 + usize::from(split_shift);
             let rhs = self.bind(i, end, if prec == 2 { prec } else { prec + 1 })?;
             if prec != 2 {
                 chain = self.shorten(chain, at)?;
             }
-            chain.value = self.infix(chain.value, rhs, at)?;
+            chain.value = if split_shift {
+                self.bin(Op::Shr, chain.value, rhs, at)
+            } else {
+                self.infix(chain.value, rhs, at)?
+            };
             chain.height += 1;
         }
         self.nesting -= 1;
@@ -342,6 +364,17 @@ impl<B: ComputeBackend> Parser<'_, B> {
         if let Some(op) = prefix(self.word(at)) {
             *i += 1;
             let operand = self.bind(i, end, 16)?;
+            if matches!(op, U::PreInc | U::PreDec)
+                && let Some(rmw) = self.atomic_update(
+                    operand,
+                    if op == U::PreInc { Op::Add } else { Op::Sub },
+                    None,
+                    false,
+                    at,
+                )?
+            {
+                return Ok(rmw);
+            }
             return Ok(self.raw(E::Unary { op, operand }, at));
         }
         if self.word(at) == "__extension__" {
@@ -369,6 +402,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     return Err(self.err(at, "invalid query on a bitfield"));
                 }
                 self.synth(e)?;
+                if !size && let Some(align) = self.object_alignment(e) {
+                    return Ok(self.a.uint_lit(align.into(), Types::U64, self.span(at)));
+                }
                 self.a.expr(e).ty
             };
             if self.opts.gnu_extensions && matches!(self.kind(ty), T::Void | T::Func(_)) {
@@ -565,13 +601,39 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     } else {
                         U::PostDec
                     };
-                    lhs = self.raw(E::Unary { op, operand: lhs }, at);
+                    let bin = if op == U::PostInc { Op::Add } else { Op::Sub };
+                    lhs = if let Some(rmw) = self.atomic_update(lhs, bin, None, true, at)? {
+                        rmw
+                    } else {
+                        self.raw(E::Unary { op, operand: lhs }, at)
+                    };
                     *i += 1;
                 }
                 _ => break,
             }
         }
         Ok(lhs)
+    }
+    // GNU expression alignment includes declaration and packed-field attributes,
+    // unlike a query on the unadorned type. Never lower the operand itself.
+    pub(super) fn object_alignment(&self, e: ExprId) -> Option<u32> {
+        let expr = self.a.expr(e);
+        let requested = match expr.kind {
+            E::VarRef(v) => self.a.var(v).align_override,
+            E::GlobalRef(d) => match *self.a.decl(d) {
+                CirDecl::GlobalVar { align_override, .. } => align_override,
+                _ => None,
+            },
+            E::MemberAccess {
+                record, field_idx, ..
+            } => {
+                return Some(
+                    self.t.record_layout(record)?.fields[field_idx as usize].effective_align,
+                );
+            }
+            _ => None,
+        };
+        requested.map(|align| self.t.align_of(expr.ty).max(align))
     }
     pub(super) fn access(
         &mut self,

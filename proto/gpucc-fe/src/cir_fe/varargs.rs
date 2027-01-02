@@ -12,6 +12,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
     }
     pub(super) fn va_pointer(&mut self, list: ExprId, at: usize) -> Result<ExprId> {
         let ty = self.ty(list)?;
+        let expected = self.va_list_type();
+        let adjusted = matches!(self.kind(expected), T::Array { elem, .. }
+            if matches!(self.kind(ty), T::Ptr { pointee, .. } if elem == pointee));
+        if self.t.unqualified(ty) != expected && !adjusted {
+            return Err(self.err(at, "expected va_list"));
+        }
         match self.kind(ty) {
             T::Record(_) => Ok(self.raw(
                 E::Unary {
@@ -29,6 +35,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
         }
     }
     pub(super) fn va_arg(&mut self, list: ExprId, ty: Ty, at: usize) -> Result<ExprId> {
+        if !self.t.is_complete(ty) || matches!(self.kind(ty), T::Func(_) | T::Array { .. }) {
+            return Err(self.err(at, "invalid va_arg type"));
+        }
         let ptr = self.va_pointer(list, at)?;
         let pt = self.ty(ptr)?;
         let record = self
@@ -54,6 +63,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
         let mut elem_bytes = 0;
         let mut stack_only = false;
         let mut mixed = None;
+        let mut pad_slot = None;
         match plan.args[0] {
             AbiArgPlan::IndirectByRef { .. } => indirect = true,
             AbiArgPlan::StackMemory { .. } => stack_only = true,
@@ -74,6 +84,28 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 AbiRegClass::SysvEightbytes(classes) => {
                     use EightbyteClass::*;
+                    if classes == [NoClass, NoClass] {
+                        // GNU empty records consume neither bank and do not
+                        // even advance the overflow cursor. Evaluate ap once.
+                        let empty = self.value(
+                            E::InitList {
+                                elems: InitElemSlice::EMPTY,
+                            },
+                            ty,
+                            at,
+                        );
+                        return Ok(self.raw(
+                            E::LetTmp {
+                                tmp_var: tmp,
+                                init: ptr,
+                                body: empty,
+                            },
+                            at,
+                        ));
+                    }
+                    if classes.contains(&NoClass) && self.t.size_of(ty) > 8 {
+                        pad_slot = Some(u8::from(classes[0] == NoClass));
+                    }
                     if classes.contains(&Sse) && classes.contains(&Integer) {
                         mixed = Some(classes[0] == Integer);
                     } else {
@@ -90,7 +122,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
             },
         }
         let bytes = if indirect { 8 } else { self.t.size_of(ty) };
-        let align = if indirect { 8 } else { self.t.align_of(ty) };
+        // AAPCS64 B.6 uses the *member* alignment before a record-wide
+        // aligned attribute. Match the caller even after bank exhaustion.
+        let align = if indirect {
+            8
+        } else if arm {
+            self.t
+                .as_record_id(ty)
+                .and_then(|r| self.t.record_layout(r))
+                .map_or_else(|| self.t.natural_align_of(ty), |l| l.member_align)
+                .clamp(8, 16)
+        } else {
+            self.t.align_of(ty)
+        };
         let slot = if fp { 16 } else { 8 };
         let gr = if fp { 1 } else { 0 };
         let (stack, top, offset) = if arm { (0, 1 + gr, 3 + gr) } else { (2, 3, gr) };
@@ -156,10 +200,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
         let addr = self.cast(addr, addr_ty, at)?;
         let mut from_stack = self.saved_then(addr, addr_ty, advance, at);
         let mut from_reg = self.saved_then(reg, addr_ty, update, at);
-        if fp && count > 1 && elem_bytes < 16 {
+        if fp && count > 1 && elem_bytes < 16 || pad_slot.is_some() {
             // HFA/HVA and SysV SSE pairs occupy separate 16-byte slots in
             // the save area; gather their low lanes into one contiguous value.
-            let packed = self.a.fresh_temp_var("va_pack", ty, self.span(at));
+            // A 12-byte SysV {float,float,float} still copies *two* full
+            // eightbytes. Never write the trailing four bytes past the slot.
+            // A padded SysV record instead consumes just one register:
+            // place that word in its classified slot without reading the next.
+            let storage = if arm {
+                ty
+            } else {
+                self.t.intern_array(Types::U64, Some(2))
+            };
+            let packed = self.a.fresh_temp_var("va_pack", storage, self.span(at));
             let slot = self.raw(E::VarRef(packed), at);
             let dest = self.raw(
                 E::Unary {
@@ -175,7 +228,10 @@ impl<B: ComputeBackend> Parser<'_, B> {
             for n in (0..count).rev() {
                 let idx = self.int(i128::from(n) * 16, at);
                 let s = self.bin(Op::Add, saved, idx, at);
-                let idx = self.int(i128::from(n) * i128::from(elem_bytes), at);
+                let idx = self.int(
+                    i128::from(n + pad_slot.unwrap_or(0)) * i128::from(elem_bytes),
+                    at,
+                );
                 let d = self.bin(Op::Add, dest, idx, at);
                 let unit = self.t.intern_int(elem_bytes * 8, false);
                 let ptr_ty = self.t.intern_ptr(unit);
@@ -205,13 +261,18 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 );
                 body = self.bin(Op::Comma, copy, body, at);
             }
-            let decl = self.a.push_stmt(
-                S::VarDecl {
-                    var: packed,
-                    init: None,
-                },
-                self.span(at),
-            );
+            let init = pad_slot.map(|_| {
+                self.value(
+                    E::InitList {
+                        elems: InitElemSlice::EMPTY,
+                    },
+                    storage,
+                    at,
+                )
+            });
+            let decl = self
+                .a
+                .push_stmt(S::VarDecl { var: packed, init }, self.span(at));
             let local = self.raw(
                 E::StmtExpr {
                     body: decl,

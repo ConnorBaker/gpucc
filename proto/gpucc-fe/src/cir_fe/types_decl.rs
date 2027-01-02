@@ -329,6 +329,15 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 .try_intern_complex(bits, format)
                 .map_err(|e| self.err(start, e))?;
         }
+        if quals.is_atomic()
+            && (!(self.t.is_integral_or_unscoped_enum(ty) || self.t.is_pointer(ty))
+                || !matches!(self.t.size_of(ty), 1 | 2 | 4 | 8))
+        {
+            return Err(self.err(
+                start,
+                "unsupported _Atomic type; use generic atomic builtins",
+            ));
+        }
         Ok((self.t.intern_qualified(ty, quals), spec))
     }
     fn tag(&mut self, i: &mut usize, end: usize, leading: &Attrs) -> Result<Ty> {
@@ -644,10 +653,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     && self.opts.language == Language::C
                     && self.word(*i) != "{";
                 params.clear();
-                let old_style = !self.opts.c23()
+                // An identifier list is not a prototype. In particular,
+                // `register int x` and `__extension__ T x` aren't lists.
+                // GCC still accepts K&R definitions in GNU23 mode.
+                let old_style = self.opts.standard != Standard::C23
+                    && self.opts.language == Language::C
                     && self.ident(open + 1)
-                    && !self.type_start(open + 1)
-                    && self.opts.language == Language::C;
+                    && !self.decl_start(open + 1)
+                    && matches!(self.word(open + 2), "," | ")");
                 for (mut pos, last) in self.parts(open + 1, close) {
                     if self.word(pos) == "..." && pos + 1 == last && last == close {
                         variadic = true;
@@ -710,7 +723,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
                                 _ => param.ty,
                             };
                             self.a.vars[params[k].0 as usize].ty = adjusted;
-                            param_tys[k] = adjusted;
+                            // Old-style definitions receive default-promoted
+                            // *arguments*, but their local parameter objects
+                            // retain the declared types (C17 6.9.1p10).
+                            param_tys[k] = if self.t.unqualified(adjusted) == Types::F32 {
+                                Types::F64
+                            } else {
+                                self.checker().0.integer_promote_type(adjusted)
+                            };
                             if self.word(*i) != "," {
                                 break;
                             }
@@ -718,6 +738,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         }
                         self.expect(*i, ";")?;
                         *i += 1;
+                    }
+                    if self.word(*i) != "{" {
+                        return Err(self.err(*i, "identifier list requires a function definition"));
                     }
                 }
                 if matches!(self.kind(ty), T::Func(_) | T::Array { .. }) {
@@ -784,16 +807,34 @@ impl<B: ComputeBackend> Parser<'_, B> {
             }
             self.declaration(&mut i, end, &mut vec![])?;
         }
-        for decl in &mut self.a.decls {
-            if let CirDecl::GlobalVar {
-                ty,
-                linkage: Linkage::Common,
-                init: None,
-                ..
-            } = decl
-                && let T::Array { elem, len: None } = *self.t.get(*ty)
+        // lower_cir keeps the first equally strong tentative definition.
+        // Propagate the final composite bound to *all* declarations, even
+        // through a chain of intervening `extern` declarations. Complete an
+        // unbounded tentative only at end of TU, never an extern-only array.
+        let mut bounds = FxHashMap::default();
+        for (i, decl) in self.a.decls.iter().enumerate() {
+            if let CirDecl::GlobalVar { name, ty, .. } = *decl
+                && let T::Array { len, .. } = self.kind(ty)
             {
-                *ty = self.t.intern_array(elem, Some(1));
+                if let Some(n) = len {
+                    bounds.insert(name, n);
+                } else if !self
+                    .symbols
+                    .extern_globals
+                    .get(&DeclId(i as u32))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    bounds.entry(name).or_insert(1);
+                }
+            }
+        }
+        for decl in &mut self.a.decls {
+            if let CirDecl::GlobalVar { name, ty, .. } = decl
+                && let T::Array { elem, len: None } = *self.t.get(*ty)
+                && let Some(&n) = bounds.get(name)
+            {
+                *ty = self.t.intern_array(elem, Some(n));
             }
         }
         Ok(())
@@ -952,11 +993,31 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     if definition && !global {
                         return Err(self.err(*i, "nested function definition"));
                     }
+                    let mut incoming = params.clone();
+                    let mut conversions = vec![];
+                    if definition {
+                        for (idx, arg) in incoming.iter_mut().enumerate() {
+                            let var = self.a.var(*arg);
+                            let slot = *self.t.func_sig(sig).params.get(idx).ok_or_else(|| {
+                                self.err(at, "parameter does not match function declarator")
+                            })?;
+                            if self.t.unqualified(var.ty) != slot {
+                                let local = *arg;
+                                self.a.vars[local.0 as usize].is_param = false;
+                                *arg = self.a.push_var(CirVar { ty: slot, ..var });
+                                let src = self.raw(E::VarRef(*arg), at);
+                                let cast = self.cast(src, var.ty, at)?;
+                                let init = Some(self.synth(cast)?);
+                                conversions
+                                    .push(self.a.push_stmt(S::VarDecl { var: local, init }, span));
+                            }
+                        }
+                    }
                     let id = self.a.push_decl(CirDecl::Function {
                         name: sym,
                         sig,
                         func_ty: ty,
-                        params: params.clone(),
+                        params: incoming,
                         body: None,
                         exec_space: ExecSpace::Host,
                         linkage,
@@ -967,6 +1028,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         .insert(ident.clone(), Binding::Global(id));
                     if definition {
                         self.current = Some((name, self.t.func_sig(sig).ret_ty));
+                        self.variadic = self.t.func_sig(sig).is_variadic;
                         self.scopes.push(Scope::default());
                         for v in params {
                             let n = self.a.get_str(self.a.var(v).name).to_string();
@@ -976,9 +1038,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
                                 return Err(self.err(at, "duplicate parameter"));
                             }
                         }
-                        let (body, _) = self.block(i, end, false)?;
+                        let (mut body, _) = self.block(i, end, false)?;
+                        if !conversions.is_empty() {
+                            conversions.push(body);
+                            body = self.scope_stmt(&conversions, &[], at);
+                        }
                         self.scopes.pop();
                         self.current = None;
+                        self.variadic = false;
                         if let CirDecl::Function { body: slot, .. } = self.a.decl_mut(id) {
                             *slot = Some(body);
                         }
@@ -1074,6 +1141,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     align_override: attrs.align.map(AlignSpec::bytes),
                     span,
                 });
+                if self.scopes.len() == 3 && self.scopes[1].names.contains_key(&ident) {
+                    return Err(self.err(at, "redeclaration of parameter"));
+                }
                 if self
                     .scope()
                     .names

@@ -77,10 +77,12 @@ impl ParsedCir {
             }
             for f in &mut module.funcs {
                 atomic::specialize(f)?;
-                if let Some(sym) = f
+                // lower_cir interns names, but keep the rewrite exhaustive even
+                // if a later MIR pass appends a duplicate call-symbol slot.
+                for sym in f
                     .call_symbols
                     .iter_mut()
-                    .find(|s| s.as_str() == ".cir.trap")
+                    .filter(|s| s.as_str() == ".cir.trap")
                 {
                     let template = if self.opts.target == TargetArch::AArch64 {
                         "brk #0"
@@ -168,13 +170,14 @@ struct Parser<'a, B> {
     scopes: Vec<Scope>,
     current: Option<(StrId, Ty)>,
     va_list: Option<Ty>,
+    variadic: bool,
     ctors: Vec<InitFiniEntry>,
     dtors: Vec<InitFiniEntry>,
     aliases: Vec<SymbolAlias>,
     omit: FxHashSet<DeclId>,
     nesting: usize,
     loops: usize,
-    switches: usize,
+    switches: Vec<stmt::Switch>,
 }
 
 impl<'a, B: ComputeBackend> Parser<'a, B> {
@@ -205,13 +208,14 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
             scopes: vec![Scope::default()],
             current: None,
             va_list: None,
+            variadic: false,
             ctors: vec![],
             dtors: vec![],
             aliases: vec![],
             omit: Default::default(),
             nesting: 0,
             loops: 0,
-            switches: 0,
+            switches: vec![],
         };
         let mut end = 0;
         for (i, tok) in v.tokens.iter().enumerate() {
@@ -465,6 +469,9 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
     }
     fn constant(&mut self, lo: usize, hi: usize) -> Result<i128> {
         let e = self.expr(lo, hi)?;
+        if expr_has_side_effects(&self.a, &self.t, e) {
+            return Err(self.err(lo, "expected integer constant expression"));
+        }
         CirConstEval::new(&self.t, &self.a)
             .eval_expr(e)
             .map_err(|err| self.err(lo, err))?

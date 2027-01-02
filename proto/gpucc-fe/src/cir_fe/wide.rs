@@ -14,11 +14,11 @@ fn wide(t: &Types, ty: Ty) -> bool {
 }
 
 pub(super) fn needed(t: &Types, a: &CirArena) -> bool {
-    a.vars.iter().any(|v| wide(t, v.ty))
-        || a.exprs.iter().any(|e| wide(t, e.ty))
+    a.vars.iter().any(|v| wide(t, v.ty) || x87::wrapper(t, v.ty))
+        || a.exprs.iter().any(|e| wide(t, e.ty) || x87::wrapper(t, e.ty))
         || a.decls
             .iter()
-            .any(|d| matches!(d,CirDecl::Function{sig,..} if wide(t,t.func_sig(*sig).ret_ty)))
+            .any(|d| matches!(d,CirDecl::Function{sig,..} if wide(t,t.func_sig(*sig).ret_ty) || x87::wrapper(t,t.func_sig(*sig).ret_ty)))
 }
 
 pub(super) fn lower(types: &mut Types, arena: &mut CirArena) -> Result<()> {
@@ -29,7 +29,11 @@ pub(super) fn lower(types: &mut Types, arena: &mut CirArena) -> Result<()> {
             RecordMemberSpec::field("hi", Types::U64),
         ],
     );
-    word_pair.align = Some(AlignSpec::GnuAligned(16));
+    // AAPCS64 B.6 drops record-wide over-alignment for argument copies.
+    // TImode, unlike {u64,u64} aligned(16), *always* starts at an even GPR.
+    if let RecordMemberSpec::Field { align, .. } = &mut word_pair.members[0] {
+        *align = Some(AlignSpec::GnuAligned(16));
+    }
     let (record, pair) = types
         .register_record(word_pair)
         .map_err(|e| e.to_string())?;
@@ -65,9 +69,9 @@ pub(super) fn lower(types: &mut Types, arena: &mut CirArena) -> Result<()> {
     for d in &mut arena.decls {
         if let CirDecl::Function { sig, func_ty, .. } = d {
             let mut f = pass.types.func_sig(*sig).clone();
-            f.ret_ty = pass.storage(f.ret_ty);
+            f.ret_ty = pass.abi_type(f.ret_ty);
             for ty in &mut f.params {
-                *ty = pass.storage(*ty);
+                *ty = pass.abi_type(*ty);
             }
             (*sig, *func_ty) = pass.types.intern_func(f);
         }
@@ -253,16 +257,20 @@ impl Emit<'_> {
                 let zero = self.lit(0);
                 let bits = self.lit(64);
                 let small = self.op(Lt, c, bits);
-                let k = self.op(Sub, c, bits);
-                let rest = self.op(Sub, bits, c);
+                // Mask each limb count, even in an unselected branch. A
+                // 64-bit shift by 64 must not enter a folded/speculated op.
+                let mask = self.lit(63);
+                let k = self.op(BitAnd, c, mask);
+                let rest = self.op(Sub, bits, k);
+                let rest = self.op(BitAnd, rest, mask);
                 let nonzero = self.op(Ne, c, zero);
                 let upper = if signed && op == Shr {
                     self.cast(b, Types::I64)
                 } else {
                     b
                 };
-                let bottom = self.op(op, a, c);
-                let top = self.op(op, upper, c);
+                let bottom = self.op(op, a, k);
+                let top = self.op(op, upper, k);
                 let (lo, hi) = if op == Shl {
                     let bridge = self.op(Shr, a, rest);
                     let bridge = self.select(nonzero, bridge, zero);
@@ -279,7 +287,11 @@ impl Emit<'_> {
                     let large = self.op(Shr, upper, k);
                     let large = self.cast(large, Types::U64);
                     let last = self.lit(63);
-                    let sign = self.op(Shr, upper, last);
+                    let sign = if signed {
+                        self.op(Shr, upper, last)
+                    } else {
+                        zero
+                    };
                     (
                         self.select(small, low, large),
                         self.select(small, top, sign),
@@ -316,29 +328,6 @@ impl Emit<'_> {
                 let lo = self.op(Mul, a, c);
                 self.make(lo, hi, self.pair)
             }
-            Div | Rem => {
-                let sym = match (op == Div, signed) {
-                    (true, true) => "__divti3",
-                    (true, false) => "__udivti3",
-                    (false, true) => "__modti3",
-                    (false, false) => "__umodti3",
-                };
-                let name = self.a.intern_str(sym);
-                // Use a typed function call for the pair ABI (not scalar Builtin).
-                let d = self
-                    .a
-                    .decls
-                    .iter()
-                    .position(|d| matches!(d,CirDecl::Function{name:n,..} if *n==name))
-                    .ok_or("missing TI runtime declaration")?;
-                let func = DeclId(d as u32);
-                let CirDecl::Function { func_ty, .. } = *self.a.decl(func) else {
-                    unreachable!()
-                };
-                let callee = self.node(E::GlobalRef(func), func_ty);
-                let args = self.a.push_expr_slice(&[x, y]);
-                self.node(E::Call { callee, args }, self.pair)
-            }
             _ => return Err(format!("invalid TI operator {op:?}")),
         };
         let body = self.save(r, rhs, body);
@@ -355,9 +344,292 @@ impl Wide<'_> {
             _ => ty,
         }
     }
+    fn abi_type(&self, ty: Ty) -> Ty {
+        if x87::wrapper(self.types, ty) {
+            self.bits
+        } else {
+            self.storage(ty)
+        }
+    }
+    // Only dissolve X87/X87UP records at a call boundary. Their original
+    // storage, field offsets and object identity survive inside the function.
+    fn record_bits(&mut self, a: &mut CirArena, value: ExprId, span: Span) -> ExprId {
+        let ty = a.expr(value).ty;
+        let mut out = Emit {
+            a,
+            span,
+            record: self.record,
+            pair: self.pair,
+        };
+        let (tmp, operand) = out.temp(ty);
+        let ptr = out.node(
+            E::Unary {
+                op: U::AddrOf,
+                operand,
+            },
+            self.types.intern_ptr(self.bits),
+        );
+        let bits = out.node(
+            E::Unary {
+                op: U::Deref,
+                operand: ptr,
+            },
+            self.bits,
+        );
+        out.save(tmp, value, bits)
+    }
+    // TI helpers return or consume two INTEGER eightbytes. A scalar Custom
+    // builtin would pass the address of that pair instead of its contents.
+    fn runtime(
+        &mut self,
+        a: &mut CirArena,
+        sym: &str,
+        args: &[ExprId],
+        ret_ty: Ty,
+        span: Span,
+    ) -> ExprId {
+        let name = a.intern_str(sym);
+        let (sig, func_ty) = self.types.intern_func(FuncSig {
+            ret_ty,
+            params: args.iter().map(|&id| a.expr(id).ty).collect(),
+            is_variadic: false,
+        });
+        let decl = a
+            .decls
+            .iter()
+            .position(
+                |d| matches!(d, CirDecl::Function {name:n, sig:s,..} if *n == name && *s == sig),
+            )
+            .map(|i| DeclId(i as u32))
+            .unwrap_or_else(|| {
+                a.push_decl(CirDecl::Function {
+                    name,
+                    sig,
+                    func_ty,
+                    params: vec![],
+                    body: None,
+                    exec_space: ExecSpace::Host,
+                    linkage: Linkage::External,
+                    span,
+                })
+            });
+        let mut out = Emit {
+            a,
+            span,
+            record: self.record,
+            pair: self.pair,
+        };
+        let callee = out.node(E::GlobalRef(decl), func_ty);
+        let args = out.a.push_expr_slice(args);
+        out.node(E::Call { callee, args }, ret_ty)
+    }
+    // Static data uses its source type. For a *local* aggregate keep exactly
+    // the original record layout (including padding/bitfields), initializing
+    // wide members via their lowered places rather than feeding a two-limb
+    // InitList to a scalar initializer. Nested lists are handled bottom-up.
+    fn aggregate_init(&mut self, a: &mut CirArena, e: CirExpr, elems: InitElemSlice) -> ExprId {
+        let mut rest = vec![];
+        let mut stores = vec![];
+        let mut out = Emit {
+            a,
+            span: e.span,
+            record: self.record,
+            pair: self.pair,
+        };
+        let mut tmp = None;
+        for n in elems.start..elems.start + elems.len {
+            let item = out.a.init_elems[n as usize];
+            let ty = match (
+                *self.types.get(self.types.unqualified(e.ty)),
+                item.designator,
+            ) {
+                (T::Record(r), InitDesignator::Field(i)) => {
+                    self.types.record_layout(r).unwrap().fields[i as usize].ty
+                }
+                (T::Array { elem, .. }, InitDesignator::ArrayIndex(_)) => elem,
+                _ => {
+                    rest.push(item);
+                    continue;
+                }
+            };
+            if !wide(self.types, ty) {
+                rest.push(item);
+                continue;
+            }
+            let (_, base) = *tmp.get_or_insert_with(|| out.temp(e.ty));
+            let kind = match item.designator {
+                InitDesignator::Field(field_idx) => E::MemberAccess {
+                    base,
+                    record: self.types.as_record_id(e.ty).unwrap(),
+                    field_idx,
+                    is_arrow: false,
+                },
+                InitDesignator::ArrayIndex(i) => E::Subscript {
+                    base,
+                    index: out.lit(i),
+                },
+                _ => unreachable!(),
+            };
+            let ty = self.storage(ty);
+            let lhs = out.a.push_expr(CirExpr {
+                kind,
+                ty,
+                span: e.span,
+                value_cat: ValueCat::LValue,
+            });
+            let store = out.node(
+                E::Assign {
+                    op: AssignOp::Assign,
+                    lhs,
+                    rhs: item.value,
+                },
+                ty,
+            );
+            stores.push(out.a.push_stmt(S::Expr(store), e.span));
+        }
+        let Some((tmp_var, result)) = tmp else {
+            return out.a.push_expr(e);
+        };
+        let elems = out.a.push_init_elems(&rest);
+        let init = out.node(E::InitList { elems }, e.ty);
+        let body = out.a.push_stmt_slice(&stores);
+        let body = out.a.push_stmt(
+            S::Scope {
+                body,
+                cleanups: CleanupSlice::EMPTY,
+            },
+            e.span,
+        );
+        let body = out.node(
+            E::StmtExpr {
+                body,
+                result: Some(result),
+            },
+            e.ty,
+        );
+        out.save(tmp_var, init, body)
+    }
+    // Preserve x87 call-site information through MIR, including indirect
+    // calls and unnamed arguments. A V128 alone cannot distinguish an
+    // 80-bit memory argument from a real vector occupying an XMM register.
+    fn call_arguments(&mut self, a: &mut CirArena, args: ExprSlice, span: Span) -> ExprSlice {
+        let mut values = a.get_expr_slice(args).to_vec();
+        for arg in &mut values {
+            let ty = self.types.unqualified(a.expr(*arg).ty);
+            *arg = self.fold_expr(a, *arg);
+            let wrapper = x87::wrapper(self.types, ty);
+            if wrapper {
+                *arg = self.record_bits(a, *arg, span);
+            }
+            if ty == Types::F80_X87 || wrapper {
+                *arg = self.x87_marker(a, "arg", *arg, span);
+            }
+        }
+        a.push_expr_slice(&values)
+    }
+    fn call_result(&self, a: &mut CirArena, id: ExprId, ty: Ty, span: Span) -> ExprId {
+        if x87::wrapper(self.types, ty) {
+            Emit {
+                a,
+                span,
+                record: self.record,
+                pair: self.pair,
+            }
+            .helper(&x87::operation("record"), &[id], ty)
+        } else if ty == Types::F80_X87 {
+            self.x87_marker(a, "result", id, span)
+        } else {
+            id
+        }
+    }
+    fn x87_marker(&self, a: &mut CirArena, op: &str, id: ExprId, span: Span) -> ExprId {
+        Emit {
+            a,
+            span,
+            record: self.record,
+            pair: self.pair,
+        }
+        .helper(&x87::operation(op), &[id], self.bits)
+    }
     fn lower_expr(&mut self, a: &mut CirArena, id: ExprId) -> Result<ExprId> {
         let e = a.expr(id);
         let ty = self.types.unqualified(e.ty);
+        if let E::InitList { .. } = e.kind
+            && !wide(self.types, ty)
+        {
+            let id = walk_fold_expr(self, a, id);
+            let e = a.expr(id);
+            if let E::InitList { elems } = e.kind
+                && a.get_init_elems(elems).iter().any(
+                    |elem| matches!(a.expr(elem.value).ty, t if t == self.pair || t == self.bits),
+                )
+            {
+                return Ok(self.aggregate_init(a, e, elems));
+            }
+            return Ok(id);
+        }
+        // A function pointer carries its own ABI signature. Rewriting just
+        // declarations covers direct calls but not indirect ones.
+        if let E::Call { callee, args } = e.kind {
+            let rewritten = self.fold_expr(a, callee);
+            let mut callee = a.expr(rewritten);
+            if let T::Ptr {
+                pointee,
+                quals,
+                addr_space,
+            } = *self.types.get(self.types.unqualified(callee.ty))
+                && let T::Func(sig) = *self.types.get(self.types.unqualified(pointee))
+            {
+                let mut sig = self.types.func_sig(sig).clone();
+                sig.ret_ty = self.abi_type(sig.ret_ty);
+                for p in &mut sig.params {
+                    *p = self.abi_type(*p);
+                }
+                let pointee = self.types.intern_func(sig).1;
+                callee.ty = self.types.intern_ptr_ext(pointee, addr_space, quals);
+            }
+            let callee = a.push_expr(callee);
+            let args = self.call_arguments(a, args, e.span);
+            let expr = a.push_expr(CirExpr {
+                kind: E::Call { callee, args },
+                ty: self.abi_type(ty),
+                ..e
+            });
+            return Ok(self.call_result(a, expr, ty, e.span));
+        }
+        // These library builtins also use the platform long double ABI.
+        if let E::Builtin(BuiltinId::Custom(name), args) = e.kind
+            && ty == Types::F80_X87
+        {
+            let args = self.call_arguments(a, args, e.span);
+            let expr = a.push_expr(CirExpr {
+                kind: E::Builtin(BuiltinId::Custom(name), args),
+                ty: self.bits,
+                ..e
+            });
+            return Ok(self.call_result(a, expr, ty, e.span));
+        }
+        // Integer promotions do not convert the RHS of a shift to the
+        // type of its LHS. A TI count must never reach MIR as an address.
+        if let E::Binary {
+            op: op @ (Op::Shl | Op::Shr),
+            lhs,
+            rhs,
+        } = e.kind
+            && !wide(self.types, ty)
+            && self.storage(a.expr(rhs).ty) == self.pair
+        {
+            let lhs = self.fold_expr(a, lhs);
+            let rhs = self.fold_expr(a, rhs);
+            let mut out = Emit {
+                a,
+                span: e.span,
+                record: self.record,
+                pair: self.pair,
+            };
+            let rhs = out.narrow(rhs, Types::U64);
+            return Ok(out.node(E::Binary { op, lhs, rhs }, ty));
+        }
         let src = match e.kind {
             E::Cast { src, .. } | E::Unary { operand: src, .. } | E::Binary { lhs: src, .. } => {
                 Some(a.expr(src).ty)
@@ -380,19 +652,74 @@ impl Wide<'_> {
         let from = src.map(|t| self.types.unqualified(t)).unwrap_or(ty);
         let signed = from == Types::I128;
         let ret = match kind {
+            E::CompoundLiteral { init, .. } => out.a.push_expr(CirExpr {
+                kind: E::CompoundLiteral { ty: storage, init },
+                ty: storage,
+                ..e
+            }),
             E::IntLit(raw) | E::FloatLit(raw) => {
                 let lo = out.lit(raw as u64);
                 let hi = out.lit((raw >> 64) as u64);
                 out.make(lo, hi, storage)
             }
-            E::Cast { src, .. } if self.storage(from) == storage => src,
+            E::Cast { src, .. } if from == ty => src,
+            E::Cast { src, .. } if self.storage(from) == self.pair && storage == self.pair => src,
+            E::Cast { src, .. }
+                if self.types.is_float(ty) && self.storage(from) == self.pair
+                    || self.types.is_float(from) && storage == self.pair
+                    || matches!(
+                        (from, ty),
+                        (Types::F80_X87, Types::F128) | (Types::F128, Types::F80_X87)
+                    ) =>
+            {
+                let name = match (from, ty) {
+                    (Types::F80_X87, Types::F128) => "__extendxftf2",
+                    (Types::F128, Types::F80_X87) => "__trunctfxf2",
+                    (Types::I128, Types::F32) => "__floattisf",
+                    (Types::I128, Types::F64) => "__floattidf",
+                    (Types::I128, Types::F80_X87) => "__floattixf",
+                    (Types::I128, Types::F128) => "__floattitf",
+                    (Types::U128, Types::F32) => "__floatuntisf",
+                    (Types::U128, Types::F64) => "__floatuntidf",
+                    (Types::U128, Types::F80_X87) => "__floatuntixf",
+                    (Types::U128, Types::F128) => "__floatuntitf",
+                    (Types::F32, Types::I128) => "__fixsfti",
+                    (Types::F64, Types::I128) => "__fixdfti",
+                    (Types::F80_X87, Types::I128) => "__fixxfti",
+                    (Types::F128, Types::I128) => "__fixtfti",
+                    (Types::F32, Types::U128) => "__fixunssfti",
+                    (Types::F64, Types::U128) => "__fixunsdfti",
+                    (Types::F80_X87, Types::U128) => "__fixunsxfti",
+                    (Types::F128, Types::U128) => "__fixunstfti",
+                    _ => return Err("unsupported wide scalar conversion".into()),
+                };
+                let arg = if from == Types::F80_X87 {
+                    self.x87_marker(out.a, "arg", src, e.span)
+                } else {
+                    src
+                };
+                let call = self.runtime(out.a, name, &[arg], storage, e.span);
+                self.call_result(out.a, call, ty, e.span)
+            }
             E::Cast { src, .. } if storage == Types::VOID => out.cast(src, storage),
+            E::Cast { src, .. } if self.types.is_pointer(from) && storage == self.pair => {
+                out.widen(src, false)
+            }
+            E::Cast { src, .. } if self.types.is_pointer(ty) && self.storage(from) == self.pair => {
+                out.narrow(src, ty)
+            }
             E::Cast { src, .. }
                 if storage == self.pair && self.types.is_integral_or_unscoped_enum(from) =>
             {
                 out.widen(
                     src,
-                    matches!(self.types.get(from), T::Int { signed: true, .. }),
+                    matches!(
+                        self.types.get(match *self.types.get(from) {
+                            T::Enum(e) => self.types.enum_def(e).underlying_ty,
+                            _ => from,
+                        }),
+                        T::Int { signed: true, .. }
+                    ),
                 )
             }
             E::Cast { src, .. }
@@ -403,35 +730,13 @@ impl Wide<'_> {
             }
             E::Binary { op, lhs, rhs } if self.storage(from) == self.pair && op != Op::Comma => {
                 if matches!(op, Op::Div | Op::Rem) {
-                    let sym = match (op == Op::Div, signed) {
+                    let name = match (op == Op::Div, signed) {
                         (true, true) => "__divti3",
                         (true, false) => "__udivti3",
                         (false, true) => "__modti3",
                         (false, false) => "__umodti3",
                     };
-                    let name = out.a.intern_str(sym);
-                    if !out
-                        .a
-                        .decls
-                        .iter()
-                        .any(|d| matches!(d,CirDecl::Function{name:n,..}if *n==name))
-                    {
-                        let (sig, func_ty) = self.types.intern_func(FuncSig {
-                            ret_ty: self.pair,
-                            params: vec![self.pair; 2],
-                            is_variadic: false,
-                        });
-                        out.a.push_decl(CirDecl::Function {
-                            name,
-                            sig,
-                            func_ty,
-                            params: vec![],
-                            body: None,
-                            exec_space: ExecSpace::Host,
-                            linkage: Linkage::External,
-                            span: e.span,
-                        });
-                    }
+                    return Ok(self.runtime(out.a, name, &[lhs, rhs], storage, e.span));
                 }
                 let rhs = if matches!(op, Op::Shl | Op::Shr) {
                     if out.a.expr(rhs).ty == self.pair {
@@ -493,7 +798,7 @@ impl Wide<'_> {
                     let body = out.helper(&x87::operation("from_u64"), &[high, low], storage);
                     out.save(tmp, src, body)
                 }
-                _ if self.types.is_integer(from) => {
+                _ if self.types.is_integer(from) && self.types.size_of(from) <= 8 => {
                     let v = out.cast(src, Types::I64);
                     out.helper(&x87::operation("from_int"), &[v], storage)
                 }
@@ -508,7 +813,22 @@ impl Wide<'_> {
                     let test = out.helper(&x87::operation("ne"), &[src, zero], Types::I32);
                     out.cast(test, ty)
                 }
-                _ if self.types.is_integer(ty) => {
+                Types::U64 => {
+                    // fisttpq is signed. Subtract 2^63 exactly before the
+                    // conversion of the upper half, then restore its high bit.
+                    let (tmp, x) = out.temp(self.bits);
+                    let high = out.lit(1 << 63);
+                    let exp = out.lit(0x403e);
+                    let bias = out.make(high, exp, self.bits);
+                    let ge = out.helper(&x87::operation("ge"), &[x, bias], Types::I32);
+                    let reduced = out.helper(&x87::operation("sub"), &[x, bias], self.bits);
+                    let top = out.helper(&x87::operation("to_int"), &[reduced], Types::U64);
+                    let top = out.op(Op::BitOr, top, high);
+                    let bottom = out.helper(&x87::operation("to_int"), &[x], Types::U64);
+                    let body = out.select(ge, top, bottom);
+                    out.save(tmp, src, body)
+                }
+                _ if self.types.is_integer(ty) && self.types.size_of(ty) <= 8 => {
                     let val = out.helper(&x87::operation("to_int"), &[src], Types::I64);
                     out.cast(val, ty)
                 }
@@ -547,7 +867,9 @@ impl Wide<'_> {
                     Types::U64 => ("__floatunditf", from),
                     Types::I64 => ("__floatditf", from),
                     Types::U32 => ("__floatunsitf", from),
-                    _ if self.types.is_integer(from) => ("__floatsitf", Types::I32),
+                    _ if self.types.is_integer(from) && self.types.size_of(from) <= 4 => {
+                        ("__floatsitf", Types::I32)
+                    }
                     _ => return Err("invalid binary128 source".into()),
                 };
                 let v = out.cast(src, via);
@@ -566,7 +888,9 @@ impl Wide<'_> {
                         Types::U64 => ("__fixunstfdi", ty),
                         Types::I64 => ("__fixtfdi", ty),
                         Types::U32 => ("__fixunstfsi", ty),
-                        _ if self.types.is_integer(ty) => ("__fixtfsi", Types::I32),
+                        _ if self.types.is_integer(ty) && self.types.size_of(ty) <= 4 => {
+                            ("__fixtfsi", Types::I32)
+                        }
                         _ => return Err("invalid binary128 destination".into()),
                     };
                     let v = out.helper(sym, &[src], via);
@@ -601,6 +925,17 @@ impl Wide<'_> {
     }
 }
 impl CirFolder for Wide<'_> {
+    fn fold_stmt(&mut self, a: &mut CirArena, id: StmtId) -> StmtId {
+        let id = walk_fold_stmt(self, a, id);
+        let stmt = a.stmt(id);
+        if let S::Return(Some(value)) = stmt.kind
+            && x87::wrapper(self.types, a.expr(value).ty)
+        {
+            let bits = self.record_bits(a, value, stmt.span);
+            return a.push_stmt(S::Return(Some(bits)), stmt.span);
+        }
+        id
+    }
     fn fold_expr(&mut self, a: &mut CirArena, id: ExprId) -> ExprId {
         match self.lower_expr(a, id) {
             Ok(e) => e,

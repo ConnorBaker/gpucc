@@ -2467,7 +2467,26 @@ fn normalize_parse_tokens(
             continue;
         }
         let tok = &tokens[i];
-        append_ir_token(&mut source, prev, tok, Some(&mut map));
+        // The preprocessing lexer splits <:, :>, <% and %>. Preserve a
+        // contiguous source digraph for GPU compaction, but never create one
+        // across a macro/whitespace boundary. Also covers `:>=` (']', '=').
+        let adjacent_digraph = prev.is_some_and(|p: &PpToken| {
+            !tok.leading_space
+                && !tok.starts_line
+                && p.file_id == tok.file_id
+                && p.line == tok.line
+                && p.col.checked_add(1) == Some(tok.col)
+                && matches!(
+                    (p.spelling(), tok.spelling().as_bytes().first()),
+                    ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
+                )
+        });
+        append_ir_token(
+            &mut source,
+            prev.filter(|_| !adjacent_digraph),
+            tok,
+            Some(&mut map),
+        );
         prev = Some(tok);
         i += 1;
     }

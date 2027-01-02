@@ -460,3 +460,146 @@ fn columns_drive_parsing_without_relex_or_bracket_search() {
     malformed.nodes = &[];
     assert!(parse_tu(malformed, opts).is_err());
 }
+
+#[test]
+fn traps_share_a_lowered_volatile_stub_at_all_call_sites() {
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        let c = parse(
+            "void f(int n){if(n<0)__builtin_trap(); if(n>2)__builtin_trap(); if(n==1)__builtin_unreachable();}",
+            target,
+            Standard::Gnu11,
+        );
+        let p = c.lower(&SequentialBackend).unwrap();
+        for m in [&p.mir, &p.split.host] {
+            let f = &m.funcs[0];
+            assert!(!f.call_symbols.iter().any(|sym| sym == ".cir.trap"));
+            let calls: Vec<_> = f.insts.iter().filter(|i| i.op == MirOp::Call).collect();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(f.inline_asms.len(), 1);
+            assert!(f.inline_asms[0].is_volatile);
+            assert_eq!(
+                f.inline_asms[0].template,
+                if target == TargetArch::AArch64 {
+                    "brk #0"
+                } else {
+                    "ud2"
+                }
+            );
+            for call in calls {
+                assert_eq!(
+                    f.call_symbols[call.src0 as usize],
+                    format!("{}0", gpucc_ir::cuda_abi::PTX_INLINE_ASM_PREFIX)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn composite_bounds_and_current_subobject_survive_static_lowering() {
+    both(
+        r#"
+        struct F { int n; unsigned char bytes[]; };
+        struct Z { int n; unsigned char bytes[0]; };
+        struct Pair { int x,y; };
+        struct R { double d; struct { int n; struct Pair arr[3]; } sub; };
+        _Static_assert(sizeof(struct F)==4 && sizeof(struct Z)==4, "flex");
+        _Static_assert(__builtin_offsetof(struct R,sub.arr[2].y)==32,"nested");
+        int chain[]; extern int chain[]; extern int chain[10];
+        static const int tbl[]; static const int tbl[]={1,2,3};
+        extern int x; int x;
+        static struct Pair a[] = {[1].x=10,20,[0].y=4};
+        char exact[4] = "abcd";
+        int fn(int x){return x;}
+        int v; int *p=&v, v=3, arr[2]={1,2}, (*fp)(int)=fn;
+    "#,
+        |_, p| {
+            let g = |name: &str| {
+                let mut globals = p.mir.globals.iter().filter(|g| g.name == name);
+                let g = globals.next().unwrap();
+                assert!(globals.next().is_none(), "duplicate {name}");
+                g
+            };
+            assert_eq!(g("x").section, GlobalSectionKind::Bss);
+            assert_eq!(g("chain").size, 40);
+            assert_eq!(g("tbl").size, 12);
+            assert_eq!(g("exact").init_bytes, b"abcd");
+            assert_eq!(
+                g("a")
+                    .init_bytes
+                    .iter()
+                    .step_by(4)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [0, 4, 10, 20]
+            );
+            assert_eq!(g("p").relocs[0].symbol, "v");
+            assert_eq!(g("fp").relocs[0].symbol, "fn");
+            assert_eq!(g("arr").size, 8);
+        },
+    );
+}
+
+#[test]
+fn unevaluated_expressions_do_not_reach_mir() {
+    let c = parse(
+        r#"
+        extern int side(void);
+        int f(void) {
+            int i=0;
+            __typeof__(side()+i++) x=1;
+            int a __attribute__((aligned(32)));
+            struct __attribute__((packed)) P { char c; int n; } p;
+            return sizeof(({side();i++;0;})) + _Alignof(side()) + __alignof__(a)
+                 + _Alignof(p.n) + _Generic(side(),int:x,default:side()) + i;
+        }"#,
+        TargetArch::AArch64,
+        Standard::Gnu11,
+    );
+    let p = c.lower(&SequentialBackend).unwrap();
+    assert!(!p.mir.funcs[0].insts.iter().any(|i| i.op == MirOp::Call));
+    assert_eq!(call(&c, "f"), 42);
+}
+
+#[test]
+fn c11_read_modify_write_is_indivisible_and_malformed_abi_uses_fail() {
+    let src = "_Atomic int x; int f(void){int y=x++; x+=2; return ++x+y;}";
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        let p = parse(src, target, Standard::C11)
+            .lower(&SequentialBackend)
+            .unwrap();
+        let f = &p.split.host.funcs[0];
+        assert_eq!(
+            f.insts
+                .iter()
+                .filter(|i| i.op == MirOp::AtomicFetchAdd)
+                .count(),
+            3
+        );
+        assert!(
+            !f.insts
+                .iter()
+                .any(|i| matches!(i.op, MirOp::AtomicLoad | MirOp::AtomicStore))
+        );
+        for src in [
+            "int f(int n){__builtin_va_list ap;__builtin_va_start(ap,n);return 0;}",
+            "void f(int n,...){struct { long x; } bad;__builtin_va_start(bad,n);}",
+            "int f(int n,...){__builtin_va_list ap;return __builtin_va_arg(ap,void);}",
+            "int f(unsigned n){switch(n){case -1:break;case 0xffffffffU:break;}return 1;}",
+            "struct S {int a[]; int n;};",
+            "int f(){int x;short y;return __atomic_compare_exchange_n(&x,&y,1,0,5,5);}",
+            "struct S{int *p;}; int q=__builtin_offsetof(struct S,p[3]);",
+            "int f(a) int b; {return a;}",
+        ] {
+            let bytes = src.as_bytes();
+            assert!(
+                parse_tu(
+                    cpu_parse_tu(bytes).as_view(bytes),
+                    FrontendLangOpts::c(target, Standard::Gnu11)
+                )
+                .is_err(),
+                "{src}"
+            );
+        }
+    }
+}

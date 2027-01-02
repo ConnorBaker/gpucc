@@ -23,7 +23,7 @@ pub struct PhaseTimings {
     /// Counters for this invocation (the whole preprocessing wave on the daemon).
     pub header_cache: HeaderCacheStats,
     pub memo_hit: bool,
-    /// Digest construction after preprocessing, separate from the Stage 3 lookup.
+    /// Digest construction after preprocessing, separate from the pre-wave lookup.
     pub memo_key_us: u64,
     /// Includes materializing the output bytes for the reply on a hit.
     pub memo_lookup_us: u64,
