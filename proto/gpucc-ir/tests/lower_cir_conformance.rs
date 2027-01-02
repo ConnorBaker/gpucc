@@ -495,7 +495,7 @@ fn lifo_cleanup_on_return_break_continue_goto_and_fallthrough() {
     let (mode, m) = p.var("mode", T::I32, true);
     let (v, x) = p.var("x", T::I32, false);
     let (w, _) = p.var("y", T::I32, false);
-    let (z, _) = p.var("outer", T::I32, false);
+    let (z, surviving) = p.var("outer", T::I32, false);
     let value = p.i(79);
     let zero = p.i(0);
     let one = p.i(1);
@@ -533,7 +533,8 @@ fn lifo_cleanup_on_return_break_continue_goto_and_fallthrough() {
         is_do_while: true,
     });
     let label = cir_label(&mut p.a, "exit", SP);
-    let normal = p.s(S::Return(Some(m)));
+    // A break/continue/goto must not destroy the still-live outer value.
+    let normal = p.s(S::Return(Some(surviving)));
     let body = p.scope(
         &[outside, while_s, label, normal],
         &[CleanupAction::RaiiDtor {
@@ -547,7 +548,7 @@ fn lifo_cleanup_on_return_break_continue_goto_and_fallthrough() {
         let mut calls = vec![];
         assert_eq!(
             execute(&out.mir.funcs[0], &[mode], &mut calls),
-            if mode == 0 { 79 } else { mode }
+            if mode == 0 { 79 } else { 1 }
         );
         assert_eq!(calls, ["release", "destroy", "outer"]);
     }
@@ -1197,12 +1198,17 @@ fn while_and_backward_goto_with_partial_initialization() {
     let (arg, _) = p.var("ptr", ptr, true);
     let dtor = p.func("release", T::VOID, &[arg], None, ExecSpace::Host);
     let (nvar, n) = p.var("n", T::I32, true);
+    let keep = p.func("keep", T::VOID, &[arg], None, ExecSpace::Host);
+    let inner = p.func("inner", T::VOID, &[arg], None, ExecSpace::Host);
+    let (before, witness) = p.var("before", T::I32, false);
     let (obj, _) = p.var("x", T::I32, false);
+    let (nested, _) = p.var("nested", T::I32, false);
     let start = cir_label(&mut p.a, "start", SP);
     let zero = p.i(0);
     let one = p.i(1);
     let finished = p.bin(BinOp::Eq, n, zero);
-    let ret = p.s(S::Return(Some(n)));
+    let first = p.decl(before, one);
+    let ret = p.s(S::Return(Some(witness)));
     let early = p.s(S::If {
         cond: finished,
         then_branch: ret,
@@ -1212,22 +1218,37 @@ fn while_and_backward_goto_with_partial_initialization() {
     let dec = p.unary(UnaryOp::PostDec, n);
     let dec = p.s(S::Expr(dec));
     let go = cir_goto(&mut p.a, "start", SP);
-    let block = p.scope(&[dec, go], &[]);
+    let last = p.decl(nested, one);
+    let block = p.scope(
+        &[last, dec, go],
+        &[CleanupAction::RaiiDtor {
+            var: nested,
+            dtor: inner,
+        }],
+    );
     let w = p.s(S::While {
         cond: n,
         body: block,
         is_do_while: false,
     });
     let body = p.scope(
-        &[start, early, init, w, ret],
-        &[CleanupAction::RaiiDtor { var: obj, dtor }],
+        &[first, start, early, init, w, ret],
+        &[
+            CleanupAction::RaiiDtor {
+                var: before,
+                dtor: keep,
+            },
+            CleanupAction::RaiiDtor { var: obj, dtor },
+        ],
     );
     p.host("back", T::I32, &[nvar], body);
     let out = p.lower(TargetArch::AArch64);
     for i in 0..=3 {
         let mut calls = Vec::new();
-        assert_eq!(execute(&out.mir.funcs[0], &[i], &mut calls), 0);
-        assert_eq!(calls, vec!["release"; i as usize]);
+        assert_eq!(execute(&out.mir.funcs[0], &[i], &mut calls), 1);
+        let mut expected = ["inner", "release"].repeat(i as usize);
+        expected.push("keep");
+        assert_eq!(calls, expected);
     }
 }
 
@@ -1541,5 +1562,303 @@ fn bitfield_stores_respect_c11_memory_locations_and_isolated_units() {
                 (Op::Load, off, width)
             ]
         );
+    }
+}
+
+#[test]
+fn goto_during_initialization_does_not_destroy_unconstructed_object() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (arg, _) = p.var("p", ptr, true);
+    let dtor = p.func("destroy", T::VOID, &[arg], None, ExecSpace::Host);
+    let release = p.func("release", T::VOID, &[arg], None, ExecSpace::Host);
+    let (mode, cond) = p.var("mode", T::I32, true);
+    let (x, _) = p.var("x", T::I32, false);
+    let (y, _) = p.var("y", T::I32, false);
+    let one = p.i(1);
+    let first = p.decl(x, one);
+    let go = cir_goto(&mut p.a, "out", SP);
+    let jump = p.s(S::If {
+        cond,
+        then_branch: go,
+        else_branch: None,
+    });
+    let body = p.scope(&[jump], &[]);
+    let rhs = p.e(E::StmtExpr {
+        body,
+        result: Some(one),
+    });
+    let second = p.decl(y, rhs);
+    let actions = [
+        CleanupAction::AttrCleanup {
+            var: x,
+            cleanup_fn: release,
+        },
+        CleanupAction::RaiiDtor { var: y, dtor },
+    ];
+    let scope = p.scope(&[first, second], &actions);
+    let label = cir_label(&mut p.a, "out", SP);
+    let body = p.scope(&[scope, label], &[]);
+    let good = p.host("exit", T::VOID, &[mode], body);
+    // A jump *into* the initialized lifetime is not an unwind edge.
+    let body = p.scope(&[go, first, label], &actions[..1]);
+    let bad = p.host("enter", T::VOID, &[], body);
+    p.check();
+    let lower = |d| lower_cir_to_mir(&p.t, &p.a, &[d], TargetArch::AArch64, &SequentialBackend);
+    assert!(lower(bad).unwrap_err().contains("enters a cleanup scope"));
+    let out = lower(good).unwrap();
+    let mut calls = Vec::new();
+    execute(&out.mir.funcs[0], &[0], &mut calls);
+    assert_eq!(calls, ["destroy", "release"]);
+    calls.clear();
+    execute(&out.mir.funcs[0], &[1], &mut calls);
+    assert_eq!(calls, ["release"]);
+}
+
+#[test]
+fn signedness_follows_checked_operands_including_promoted_plain_char() {
+    use BinOp::*;
+    for target in TARGETS {
+        let mut p = Program::for_target(target);
+        let mut expected = vec![];
+        for (ty, signed) in [
+            (T::I32, true),
+            (T::U32, false),
+            (T::I64, true),
+            (T::U64, false),
+        ] {
+            let (a, x) = p.var("x", ty, true);
+            let (b, y) = p.var("y", ty, true);
+            let raw = if p.t.size_of(ty) == 8 {
+                (-17i64) as u64
+            } else {
+                (-17i32) as u32 as u64
+            };
+            let less = u64::from(signed);
+            for (op, code, cmp, value) in [
+                (
+                    Div,
+                    if signed { Op::SDiv } else { Op::UDiv },
+                    None,
+                    if signed { -5i64 as u64 } else { raw / 3 },
+                ),
+                (
+                    Rem,
+                    if signed { Op::SRem } else { Op::URem },
+                    None,
+                    if signed { -2i64 as u64 } else { raw % 3 },
+                ),
+                (
+                    Shr,
+                    if signed { Op::AShr } else { Op::LShr },
+                    None,
+                    if signed { -3i64 as u64 } else { raw >> 3 },
+                ),
+                (
+                    Lt,
+                    Op::Cmp,
+                    Some(if signed { MirCond::SLt } else { MirCond::ULt }),
+                    less,
+                ),
+                (
+                    Le,
+                    Op::Cmp,
+                    Some(if signed { MirCond::SLe } else { MirCond::ULe }),
+                    less,
+                ),
+                (
+                    Gt,
+                    Op::Cmp,
+                    Some(if signed { MirCond::SGt } else { MirCond::UGt }),
+                    1 - less,
+                ),
+                (
+                    Ge,
+                    Op::Cmp,
+                    Some(if signed { MirCond::SGe } else { MirCond::UGe }),
+                    1 - less,
+                ),
+            ] {
+                // The count's signedness and width do not determine right shift.
+                let rhs = if op == Shr {
+                    let kind = if p.t.size_of(ty) == 8 {
+                        CastKind::BitCast
+                    } else {
+                        CastKind::IntegralExtend
+                    };
+                    p.cast(kind, y, if signed { T::U64 } else { T::I64 })
+                } else {
+                    y
+                };
+                let v = p.bin(op, x, rhs);
+                let ret = p.s(S::Return(Some(v)));
+                let result = if op.is_comparison() { T::I32 } else { ty };
+                p.host(&format!("op_{}", expected.len()), result, &[a, b], ret);
+                let value = if p.t.size_of(result) == 8 {
+                    value
+                } else {
+                    value as u32 as u64
+                };
+                expected.push((code, cmp, raw, value));
+            }
+        }
+        let (c, ch) = p.var("c", p.t.plain_char_ty(), true);
+        let one = p.i(1);
+        let shift = p.bin(Shr, ch, one);
+        let ret = p.s(S::Return(Some(shift)));
+        p.host("plain_char", T::I32, &[c], ret);
+        let out = p.lower(target);
+        for (f, (op, cmp, x, want)) in out.mir.funcs.iter().zip(expected) {
+            let i = f.insts.iter().find(|i| i.op == op).unwrap();
+            if let Some(cond) = cmp {
+                assert_eq!(MirCond::from_u16(i.aux), cond);
+            }
+            assert_eq!(execute(f, &[x, 3], &mut vec![]), want, "{}", f.name);
+        }
+        let f = out.mir.funcs.last().unwrap();
+        // Both unsigned and signed char promote to *signed* int; the
+        // extension, not the subsequent arithmetic shift, differs by target.
+        let unsigned = target == TargetArch::AArch64;
+        assert!(has(f, if unsigned { Op::ZExt8 } else { Op::SExt8 }));
+        assert!(has(f, Op::AShr));
+        assert_eq!(
+            execute(f, &[0x80], &mut vec![]) as i32,
+            if unsigned { 64 } else { -64 }
+        );
+    }
+}
+
+#[test]
+fn negative_ptrdiff_and_signed_offsets_scale_in_both_directions() {
+    for target in TARGETS {
+        let mut p = Program::for_target(target);
+        let (_, triple) =
+            p.t.register_record(RecordSpec::c_struct(
+                None,
+                vec![
+                    M::field("a", T::I32),
+                    M::field("b", T::I32),
+                    M::field("c", T::I32),
+                ],
+            ))
+            .unwrap();
+        for (i, elem) in [T::I32, triple].into_iter().enumerate() {
+            let ptr = p.t.intern_ptr(elem);
+            let (p0, base) = p.var("p0", ptr, true);
+            let (idx, n) = p.var("n", T::I32, true);
+            let add = p.bin(BinOp::Add, base, n);
+            let sub = p.bin(BinOp::Sub, base, n);
+            let diff = p.bin(BinOp::Sub, base, add);
+            for (label, expr, ret_ty) in
+                [("add", add, ptr), ("sub", sub, ptr), ("diff", diff, T::I64)]
+            {
+                let ret = p.s(S::Return(Some(expr)));
+                p.host(&format!("{label}{i}"), ret_ty, &[p0, idx], ret);
+            }
+            let array = p.t.intern_array(elem, Some(10));
+            let g = p.global(
+                &format!("array{i}"),
+                array,
+                Linkage::Internal,
+                None,
+                false,
+                false,
+            );
+            let a = p.e(E::GlobalRef(g));
+            let five = p.i(5);
+            let three = p.i(-3);
+            let start = p.bin(BinOp::Add, a, five);
+            let at = p.bin(BinOp::Add, start, three);
+            p.global(
+                &format!("ref{i}"),
+                ptr,
+                Linkage::Internal,
+                Some(at),
+                false,
+                false,
+            );
+        }
+        let out = p.lower(target);
+        for (i, stride) in [4, 12].into_iter().enumerate() {
+            let fs = &out.mir.funcs[i * 3..];
+            assert!(has(&fs[2], Op::SDiv) && !has(&fs[2], Op::UDiv));
+            for n in [3i32, -3, 0] {
+                let args = [0x1_0000_0000, n as u32 as u64];
+                let offset = stride * i64::from(n);
+                assert_eq!(
+                    execute(&fs[0], &args, &mut vec![]),
+                    args[0].wrapping_add_signed(offset)
+                );
+                assert_eq!(
+                    execute(&fs[1], &args, &mut vec![]),
+                    args[0].wrapping_sub_signed(offset)
+                );
+                assert_eq!(execute(&fs[2], &args, &mut vec![]) as i64, -i64::from(n));
+            }
+            let reloc = &out.mir.globals[2 * i + 1].relocs[0];
+            assert_eq!(reloc.symbol, format!("array{i}"));
+            assert_eq!(reloc.addend, 2 * stride);
+        }
+    }
+}
+
+#[test]
+fn constant_short_circuit_and_dynamic_void_and_record_conditionals() {
+    let mut p = Program::default();
+    let (c, cond) = p.var("c", T::I32, true);
+    let mut side_effect = |name, ty| {
+        let ext = p.func(name, ty, &[], None, ExecSpace::Host);
+        let f = p.e(E::GlobalRef(ext));
+        p.call(f, &[])
+    };
+    let tick = side_effect("tick", T::I32);
+    let then_expr = side_effect("yes", T::VOID);
+    let else_expr = side_effect("no", T::VOID);
+    for (op, value) in [(BinOp::LogicalAnd, 0), (BinOp::LogicalOr, 1)] {
+        let lhs = p.i(value);
+        let expr = p.bin(op, lhs, tick);
+        let ret = p.s(S::Return(Some(expr)));
+        p.host(&format!("short{value}"), T::I32, &[], ret);
+    }
+    let choice = p.e(E::Select {
+        cond,
+        then_expr,
+        else_expr,
+    });
+    let ret = p.s(S::Return(Some(choice)));
+    p.host("choose_void", T::VOID, &[c], ret);
+    let (record, ty) =
+        p.t.register_record(RecordSpec::c_struct(None, vec![M::field("n", T::I32)]))
+            .unwrap();
+    let [then_expr, else_expr] = [41, 93].map(|n| {
+        let n = p.i(n);
+        let init = p.init(&[(InitDesignator::Field(0), n)]);
+        p.e(E::CompoundLiteral { ty, init })
+    });
+    let base = p.e(E::Select {
+        cond,
+        then_expr,
+        else_expr,
+    });
+    let projection = p.e(E::MemberAccess {
+        base,
+        record,
+        field_idx: 0,
+        is_arrow: false,
+    });
+    let ret = p.s(S::Return(Some(projection)));
+    p.host("choose_record", T::I32, &[c], ret);
+    let out = p.lower(TargetArch::X86_64);
+    let fs = &out.mir.funcs;
+    for (i, f) in fs[..2].iter().enumerate() {
+        let mut calls = vec![];
+        assert_eq!(execute(f, &[], &mut calls), i as u64);
+        assert!(calls.is_empty() && !has(f, Op::Call));
+    }
+    for (c, name, n) in [(0, "no", 93), (1, "yes", 41)] {
+        let mut calls = vec![];
+        execute(&fs[2], &[c], &mut calls);
+        assert_eq!(calls, [name]);
+        assert_eq!(execute(&fs[3], &[c], &mut vec![]), n);
     }
 }

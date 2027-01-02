@@ -650,6 +650,9 @@ struct Builder<'a, 'm> {
     sret: Option<Reg>,
     symbols: FxHashMap<&'a str, u32>,
     vars: FxHashMap<VarId, Storage>,
+    // An initializer may contain a statement expression with a nonlocal
+    // exit. Its object is addressable, but is not yet due for destruction.
+    initializing: Vec<VarId>,
     shared: FxHashMap<StrId, u32>,
     blocks: Vec<Vec<MirInst>>,
     current: Block,
@@ -695,6 +698,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             },
             symbols: FxHashMap::default(),
             vars: FxHashMap::default(),
+            initializing: Vec::new(),
             shared: FxHashMap::default(),
             blocks: vec![Vec::new()],
             current: 0,
@@ -1018,6 +1022,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         };
         self.vars.insert(var, storage);
         if let Some(id) = init {
+            self.initializing.push(var);
             let addr = self.addr(storage);
             if let CirType::Ref { .. } = self.cx.kind(v.ty) {
                 let address = self.reference(id)?;
@@ -1025,6 +1030,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             } else {
                 self.init(Place::new(addr, v.ty), id)?;
             }
+            self.initializing.pop();
         }
         Ok(())
     }
@@ -1137,7 +1143,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             .copied()
             .filter(|action| match action {
                 CleanupAction::RaiiDtor { var, .. } | CleanupAction::AttrCleanup { var, .. } => {
-                    self.vars.contains_key(var)
+                    self.vars.contains_key(var) && !self.initializing.contains(var)
                 }
                 CleanupAction::UnwindLandingPad { .. } => false,
             })
