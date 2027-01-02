@@ -12,7 +12,8 @@
 //!   `DeclId(u32)`) preserving explicit casts, structured control flow, and unified RAII /
 //!   `__attribute__((cleanup))` / EH landing-pad scopes.
 //! - [`nanopass`]: Zero-copy subtree-sharing [`CirFolder`] & [`CirMapper`] catamorphism / rewrite
-//!   combinators, plus [`ConstFoldPass`] and [`DesugarCompoundOpPass`].
+//!   combinators, plus [`ConstFoldPass`], [`DesugarCompoundOpPass`], [`DesugarBitfieldPass`],
+//!   [`DesugarTransparentUnionPass`] and [`NanopassPipeline::run_module_parallel`].
 //! - [`bidir`]: Pure side-effect-free bidirectional [`TypeChecker`] (`synth` / `check`) enforcing
 //!   C/C++ promotions, usual arithmetic conversions, vector-scalar splats, pointer scaling,
 //!   `?:` common types, and zero-ODR-use unevaluated contexts (`sizeof`, `alignof`, `__typeof__`,
@@ -39,10 +40,11 @@ pub use dialect::{
     ValueCat, VarId,
 };
 pub use nanopass::{
-    CirFolder, CirMapper, ConstFoldPass, DesugarCompoundOpPass, Nanopass, NanopassPipeline,
-    OwnedConstFoldPass, OwnedDesugarCompoundOpPass, compact_arena, expr_has_side_effects,
-    run_mapper_expr, run_mapper_module, run_mapper_stmt, stmt_has_side_effects, walk_fold_expr,
-    walk_fold_stmt,
+    CirFolder, CirMapper, ConstFoldPass, DesugarBitfieldPass, DesugarCompoundOpPass,
+    DesugarTransparentUnionPass, IsolatedRunner, Nanopass, NanopassPipeline, OwnedConstFoldPass,
+    OwnedDesugarBitfieldPass, OwnedDesugarCompoundOpPass, OwnedDesugarTransparentUnionPass,
+    ParallelPassError, compact_arena, expr_has_side_effects, run_mapper_expr, run_mapper_module,
+    run_mapper_stmt, stmt_has_side_effects, walk_fold_expr, walk_fold_stmt,
 };
 pub use types::{
     AddrSpace, AlignSpec, BaseSpec, BaseSubobjectLayout, BitfieldLayout, CirType, CirTypeId,

@@ -56,12 +56,12 @@ pub struct DeclId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VarId(pub u32);
 
-/// Interned identifier/symbol string index into [`CirArena::strings`].
+/// Interned identifier/symbol string index for [`CirArena::get_str`].
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StrId(pub u32);
 
-/// Interned byte-array literal index into [`CirArena::byte_literals`].
+/// Literal object index for [`CirArena::get_bytes`]. Distinct objects may have identical bytes.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BytesId(pub u32);
@@ -685,7 +685,7 @@ pub enum CirDecl {
 
 /// Flat unboxed `CIR` arena storing all expressions, statements, declarations, variables,
 /// side-slices, and interned strings/bytes in contiguous `Vec` buffers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CirArena {
     pub exprs: Vec<CirExpr>,
     pub stmts: Vec<CirStmt>,

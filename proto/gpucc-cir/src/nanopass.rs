@@ -6,7 +6,7 @@
 //! on Serialized Data")**:
 //! - [`CirFolder`] and [`CirMapper`] traverse flat unboxed [`ExprId`] / [`StmtId`] pools with
 //!   **zero-copy subtree & slice sharing**: when all mapped children keep their original IDs,
-//!   neither a new [`CirExpr`]/[`CirStmt`] nor a new side-slice is allocated!
+//!   neither a new [`CirExpr`]/[`CirStmt`](crate::dialect::CirStmt) nor a new side-slice is allocated!
 //! - [`compact_arena`] performs Gibbon-style stream compaction into a dense, dead-node-free
 //!   [`CirArena`].
 //! - [`ConstFoldPass`] performs pure algebraic constant folding, `sizeof`/`alignof`/`offsetof`
@@ -17,16 +17,31 @@
 //!   vector-lane** lvalues — into canonical load-compute-store `CIR` evaluating lvalue addresses
 //!   and indices **strictly once** via [`CirExprKind::LetTmp`]. The same pass lowers `_Complex`
 //!   arithmetic and equality to scalar operations with one snapshot of each operand.
+//! - [`DesugarBitfieldPass`] lowers reads and stores to ordinary memory and integer operations,
+//!   including byte-precise packed fields. Run after [`DesugarCompoundOpPass`].
+//! - [`DesugarTransparentUnionPass`] replaces GNU argument conversions with ordinary
+//!   designated initializers.
 
 use rustc_hash::FxHashMap;
 
-use crate::bidir::{common_arithmetic_type, convert_arithmetic, promoted_expr_type};
-use crate::dialect::{
-    AssignOp, BinOp, BuiltinId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl, CirExpr,
-    CirExprKind, CirStmtKind, CleanupAction, CleanupSlice, ExprId, ExprSlice, InitElem,
-    InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
+use crate::bidir::{
+    common_arithmetic_type, convert_arithmetic, object_pointer_type, promoted_expr_type,
 };
-use crate::types::{CirType, CirTypeId, CirTypeTable, FloatFormat, TypeQuals};
+use crate::dialect::{
+    AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl,
+    CirExpr, CirExprKind, CirStmtKind, CirVar, CleanupAction, CleanupSlice, DeclId, ExprId,
+    ExprSlice, InitElem, InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice,
+    UnaryOp, ValueCat, VarId,
+};
+use crate::types::{CirType, CirTypeId, CirTypeTable, FloatFormat};
+
+mod bitfield;
+mod parallel;
+mod transparent_union;
+
+pub use bitfield::{DesugarBitfieldPass, OwnedDesugarBitfieldPass};
+pub use parallel::{IsolatedRunner, ParallelPassError};
+pub use transparent_union::{DesugarTransparentUnionPass, OwnedDesugarTransparentUnionPass};
 
 /// Top-down / custom-order unboxed arena endomorphism trait.
 ///
@@ -513,9 +528,15 @@ pub fn walk_fold_stmt<F: CirFolder + ?Sized>(
 pub trait Nanopass {
     fn name(&self) -> &'static str;
     fn run_module(&mut self, arena: &mut CirArena, types: &mut CirTypeTable);
+
+    /// Opt in only for passes local to one definition, with immutable symbol
+    /// declarations and no module-wide state. See [`IsolatedRunner`].
+    fn isolated_runner(&self) -> Option<IsolatedRunner<'_>> {
+        None
+    }
 }
 
-/// Sequential Nanopass pipeline runner.
+/// Ordered Nanopass pipeline with sequential and isolated-declaration runners.
 #[derive(Default)]
 pub struct NanopassPipeline {
     passes: Vec<Box<dyn Nanopass>>,
@@ -541,14 +562,118 @@ impl NanopassPipeline {
 /// Gibbon-style serialized stream compaction: copies only reachable declarations, statements,
 /// expressions, and slices from `src` into a fresh dense [`CirArena`].
 pub fn compact_arena(src: &CirArena) -> CirArena {
+    let mut dst = CirArena::new();
+    dst.next_tmp_id = src.next_tmp_id;
+    for v in &src.vars {
+        let name = dst.intern_str(src.get_str(v.name));
+        dst.push_var(CirVar { name, ..*v });
+    }
+    copy_declarations(src, &mut dst, &src.decls, Relocate::Identity);
+    dst
+}
+
+/// Share the exhaustive graph copier between compaction, extraction and
+/// merge. Stmt/expr IDs are always local; symbol and variable IDs depend
+/// on the boundary being crossed.
+enum Relocate<'a> {
+    Identity,
+    Extract {
+        variables: FxHashMap<VarId, VarId>,
+        symbols: FxHashMap<DeclId, DeclId>,
+        originals: &'a mut Vec<DeclId>,
+        byte_origins: &'a mut Vec<BytesId>,
+    },
+    Merge {
+        var_offset: u32,
+        originals: &'a [DeclId],
+        symbols: &'a mut FxHashMap<DeclId, DeclId>,
+        imports: &'a mut Vec<DeclId>,
+        byte_origins: &'a [BytesId],
+        literals: &'a mut FxHashMap<BytesId, BytesId>,
+    },
+}
+
+fn copy_declarations(
+    src: &CirArena,
+    dst: &mut CirArena,
+    decls: &[CirDecl],
+    relocation: Relocate<'_>,
+) {
     struct Compactor<'a> {
         src: &'a CirArena,
-        dst: CirArena,
+        dst: &'a mut CirArena,
+        relocation: Relocate<'a>,
         expr_cache: FxHashMap<ExprId, ExprId>,
         stmt_cache: FxHashMap<StmtId, StmtId>,
+        byte_cache: FxHashMap<BytesId, BytesId>,
     }
 
-    impl<'a> Compactor<'a> {
+    impl Compactor<'_> {
+        fn var(&mut self, id: VarId) -> VarId {
+            match &mut self.relocation {
+                Relocate::Identity => id,
+                Relocate::Extract { variables, .. } => *variables.entry(id).or_insert_with(|| {
+                    let v = self.src.var(id);
+                    let name = self.dst.intern_str(self.src.get_str(v.name));
+                    self.dst.push_var(CirVar { name, ..v })
+                }),
+                Relocate::Merge { var_offset, .. } => VarId(*var_offset + id.0),
+            }
+        }
+
+        fn symbol(&mut self, id: DeclId) -> DeclId {
+            match &mut self.relocation {
+                Relocate::Identity => id,
+                Relocate::Extract {
+                    symbols, originals, ..
+                } => *symbols.entry(id).or_insert_with(|| {
+                    let local = DeclId(originals.len() as u32);
+                    originals.push(id);
+                    local
+                }),
+                Relocate::Merge {
+                    originals,
+                    symbols,
+                    imports,
+                    ..
+                } => {
+                    let global = originals[id.0 as usize];
+                    let next = DeclId(symbols.len() as u32);
+                    *symbols.entry(global).or_insert_with(|| {
+                        imports.push(global);
+                        next
+                    })
+                }
+            }
+        }
+
+        // A string literal is an object, not just a sequence of bytes. Keep
+        // shared source IDs shared, but never coalesce distinct objects by
+        // contents or confuse equal worker-private indices during merge.
+        fn literal(&mut self, id: BytesId) -> BytesId {
+            *self.byte_cache.entry(id).or_insert_with(|| {
+                let mut copy = || self.dst.push_bytes(self.src.get_bytes(id).to_vec());
+                match &mut self.relocation {
+                    Relocate::Extract { byte_origins, .. } => {
+                        byte_origins.push(id);
+                        copy()
+                    }
+                    Relocate::Merge {
+                        byte_origins,
+                        literals,
+                        ..
+                    } => {
+                        if let Some(&origin) = byte_origins.get(id.0 as usize) {
+                            *literals.entry(origin).or_insert_with(copy)
+                        } else {
+                            copy()
+                        }
+                    }
+                    Relocate::Identity => copy(),
+                }
+            })
+        }
+
         fn copy_expr(&mut self, id: ExprId) -> ExprId {
             if let Some(&mapped) = self.expr_cache.get(&id) {
                 return mapped;
@@ -559,12 +684,9 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                 CirExprKind::FloatLit(v) => CirExprKind::FloatLit(v),
                 CirExprKind::BoolLit(v) => CirExprKind::BoolLit(v),
                 CirExprKind::NullPtrLit => CirExprKind::NullPtrLit,
-                CirExprKind::StringLit(bid) => {
-                    let b = self.src.get_bytes(bid).to_vec();
-                    CirExprKind::StringLit(self.dst.push_bytes(b))
-                }
-                CirExprKind::VarRef(v) => CirExprKind::VarRef(v),
-                CirExprKind::GlobalRef(d) => CirExprKind::GlobalRef(d),
+                CirExprKind::StringLit(bid) => CirExprKind::StringLit(self.literal(bid)),
+                CirExprKind::VarRef(v) => CirExprKind::VarRef(self.var(v)),
+                CirExprKind::GlobalRef(d) => CirExprKind::GlobalRef(self.symbol(d)),
                 CirExprKind::Cast {
                     kind,
                     src,
@@ -693,7 +815,7 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     init,
                     body,
                 } => CirExprKind::LetTmp {
-                    tmp_var,
+                    tmp_var: self.var(tmp_var),
                     init: self.copy_expr(init),
                     body: self.copy_expr(body),
                 },
@@ -764,7 +886,16 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                                     handler: self.copy_stmt(handler),
                                 }
                             }
-                            other => other,
+                            CleanupAction::RaiiDtor { var, dtor } => CleanupAction::RaiiDtor {
+                                var: self.var(var),
+                                dtor: self.symbol(dtor),
+                            },
+                            CleanupAction::AttrCleanup { var, cleanup_fn } => {
+                                CleanupAction::AttrCleanup {
+                                    var: self.var(var),
+                                    cleanup_fn: self.symbol(cleanup_fn),
+                                }
+                            }
                         })
                         .collect();
                     CirStmtKind::Scope {
@@ -773,7 +904,7 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     }
                 }
                 CirStmtKind::VarDecl { var, init } => CirStmtKind::VarDecl {
-                    var,
+                    var: self.var(var),
                     init: init.map(|e| self.copy_expr(e)),
                 },
                 CirStmtKind::Expr(e) => CirStmtKind::Expr(self.copy_expr(e)),
@@ -833,7 +964,7 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                         .iter()
                         .map(|c| CatchClause {
                             catch_ty: c.catch_ty,
-                            catch_var: c.catch_var,
+                            catch_var: c.catch_var.map(|v| self.var(v)),
                             body: self.copy_stmt(c.body),
                         })
                         .collect();
@@ -852,72 +983,80 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
 
     let mut comp = Compactor {
         src,
-        dst: CirArena::new(),
+        dst,
+        relocation,
         expr_cache: FxHashMap::default(),
         stmt_cache: FxHashMap::default(),
+        byte_cache: FxHashMap::default(),
     };
 
-    // Existing temporary names are retained; never reuse their suffixes.
-    comp.dst.next_tmp_id = src.next_tmp_id;
-    for v in &src.vars {
-        let name = comp.dst.intern_str(src.get_str(v.name));
-        comp.dst.push_var(crate::dialect::CirVar { name, ..*v });
-    }
-
-    for d in &src.decls {
-        match d {
-            CirDecl::Function {
-                name,
-                sig,
-                func_ty,
-                params,
-                body,
-                exec_space,
-                linkage,
-                span,
-            } => {
-                let nm = comp.dst.intern_str(src.get_str(*name));
-                let nb = body.map(|b| comp.copy_stmt(b));
-                comp.dst.push_decl(CirDecl::Function {
-                    name: nm,
-                    sig: *sig,
-                    func_ty: *func_ty,
-                    params: params.clone(),
-                    body: nb,
-                    exec_space: *exec_space,
-                    linkage: *linkage,
-                    span: *span,
-                });
+    for d in decls {
+        let mut decl = copy_header(src, comp.dst, d);
+        match (&mut decl, d) {
+            (
+                CirDecl::Function { params, body, .. },
+                CirDecl::Function {
+                    params: old,
+                    body: root,
+                    ..
+                },
+            ) => {
+                *params = old.iter().map(|&v| comp.var(v)).collect();
+                *body = root.map(|b| comp.copy_stmt(b));
             }
-            CirDecl::GlobalVar {
-                name,
-                ty,
-                addr_space,
-                init,
-                is_const,
-                is_tls,
-                linkage,
-                align_override,
-                span,
-            } => {
-                let nm = comp.dst.intern_str(src.get_str(*name));
-                let ni = init.map(|e| comp.copy_expr(e));
-                comp.dst.push_decl(CirDecl::GlobalVar {
-                    name: nm,
-                    ty: *ty,
-                    addr_space: *addr_space,
-                    init: ni,
-                    is_const: *is_const,
-                    is_tls: *is_tls,
-                    linkage: *linkage,
-                    align_override: *align_override,
-                    span: *span,
-                });
+            (CirDecl::GlobalVar { init, .. }, CirDecl::GlobalVar { init: root, .. }) => {
+                *init = root.map(|e| comp.copy_expr(e));
             }
+            _ => unreachable!(),
         }
+        comp.dst.push_decl(decl);
     }
+}
 
-    comp.dst
+/// A symbol import contains its type and linkage, never another function's
+/// local variables, body, or a global's initializer.
+fn copy_header(src: &CirArena, dst: &mut CirArena, decl: &CirDecl) -> CirDecl {
+    match *decl {
+        CirDecl::Function {
+            name,
+            sig,
+            func_ty,
+            exec_space,
+            linkage,
+            span,
+            ..
+        } => CirDecl::Function {
+            name: dst.intern_str(src.get_str(name)),
+            sig,
+            func_ty,
+            params: Vec::new(),
+            body: None,
+            exec_space,
+            linkage,
+            span,
+        },
+        CirDecl::GlobalVar {
+            name,
+            ty,
+            addr_space,
+            is_const,
+            is_tls,
+            linkage,
+            align_override,
+            span,
+            ..
+        } => CirDecl::GlobalVar {
+            name: dst.intern_str(src.get_str(name)),
+            ty,
+            addr_space,
+            init: None,
+            is_const,
+            is_tls,
+            linkage,
+            align_override,
+            span,
+        },
+    }
 }
 
 /// Pure read-only effect analysis: returns `true` if evaluating `id` may cause observable side
@@ -2114,6 +2253,10 @@ impl CirFolder for ConstFoldPass<'_> {
 pub struct OwnedConstFoldPass;
 
 impl Nanopass for OwnedConstFoldPass {
+    fn isolated_runner(&self) -> Option<crate::nanopass::IsolatedRunner<'_>> {
+        Some(Box::new(|arena, types| Self.run_module(arena, types)))
+    }
+
     fn name(&self) -> &'static str {
         "cir-const-fold"
     }
@@ -2126,6 +2269,47 @@ impl Nanopass for OwnedConstFoldPass {
 // ================================================================================================
 // Nanopass 2: `DesugarCompoundOpPass`
 // ================================================================================================
+
+/// Load a scalar glvalue once. Array/function decay belongs to checking.
+fn ensure_rvalue(types: &CirTypeTable, arena: &mut CirArena, id: ExprId) -> ExprId {
+    let e = arena.expr(id);
+    if !e.value_cat.is_glvalue() {
+        return id;
+    }
+    let target_ty = types.non_ref_unqualified(e.ty);
+    arena.prvalue(
+        CirExprKind::Cast {
+            kind: CastKind::LValueToRValue,
+            src: id,
+            target_ty,
+        },
+        target_ty,
+        e.span,
+    )
+}
+
+/// A bitfield itself has no address. For `->` load the pointer; for `.`
+/// form the address of the containing object in its original address space.
+fn object_address(
+    types: &mut CirTypeTable,
+    arena: &mut CirArena,
+    object: ExprId,
+    arrow: bool,
+    span: Span,
+) -> ExprId {
+    if arrow {
+        return ensure_rvalue(types, arena, object);
+    }
+    let ptr_ty = object_pointer_type(types, arena, object);
+    arena.prvalue(
+        CirExprKind::Unary {
+            op: UnaryOp::AddrOf,
+            operand: object,
+        },
+        ptr_ty,
+        span,
+    )
+}
 
 /// Nanopass 2: Desugars all compound assignments (`a += b`, `a <<= b`, ...) and pre/post
 /// increment/decrement (`++a`, `--a`, `a++`, `a--`) — including **bitfield** and **vector-lane**
@@ -2151,25 +2335,6 @@ impl<'a> DesugarCompoundOpPass<'a> {
 
     pub fn run_module(&mut self, arena: &mut CirArena) {
         run_mapper_module(self, arena);
-    }
-
-    fn ensure_rvalue(&self, arena: &mut CirArena, expr_id: ExprId) -> ExprId {
-        let e = arena.expr(expr_id);
-        if e.value_cat.is_glvalue() {
-            let ty = self.types.non_ref_unqualified(e.ty);
-            arena.push_expr(CirExpr {
-                kind: CirExprKind::Cast {
-                    kind: CastKind::LValueToRValue,
-                    src: expr_id,
-                    target_ty: ty,
-                },
-                ty,
-                value_cat: ValueCat::PRValue,
-                span: e.span,
-            })
-        } else {
-            expr_id
-        }
     }
 
     fn scalar_cast(
@@ -2480,99 +2645,6 @@ impl<'a> DesugarCompoundOpPass<'a> {
         }
     }
 
-    fn mask_to_bitfield_width(
-        &mut self,
-        arena: &mut CirArena,
-        val: ExprId,
-        record: crate::types::RecordId,
-        bitfield_idx: u32,
-        lhs_ty: CirTypeId,
-        span: Span,
-    ) -> ExprId {
-        let Some(bf) = self
-            .types
-            .record_layout(record)
-            .and_then(|l| l.bitfields.get(bitfield_idx as usize))
-        else {
-            return val;
-        };
-        if bf.is_bool {
-            let as_bool = arena.push_expr(CirExpr {
-                kind: CirExprKind::Cast {
-                    kind: CastKind::ToBool,
-                    src: val,
-                    target_ty: CirTypeTable::BOOL,
-                },
-                ty: CirTypeTable::BOOL,
-                value_cat: ValueCat::PRValue,
-                span,
-            });
-            if self.types.is_bool(lhs_ty) {
-                return as_bool;
-            }
-            return arena.push_expr(CirExpr {
-                kind: CirExprKind::Cast {
-                    kind: CastKind::IntegralExtend,
-                    src: as_bool,
-                    target_ty: lhs_ty,
-                },
-                ty: lhs_ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            });
-        }
-        let storage_bits = (self.types.size_of(lhs_ty) * 8) as u16;
-        if bf.bit_width == 0 || bf.bit_width >= storage_bits {
-            return val;
-        }
-        let width = bf.bit_width;
-        let signed = bf.is_signed;
-        // Use unsigned shifts to avoid signed overflow, including for negative
-        // inputs. Work at least at int width so re-checking cannot change the
-        // shift width via integer promotion. The right shift is arithmetic.
-        let bits = storage_bits.max(32);
-        let unsigned_ty = self.types.intern_int(bits, false);
-        let unsigned = self.scalar_cast(arena, val, unsigned_ty, span);
-        let normalized = if signed {
-            let shift = arena.int_lit(i128::from(bits - width), CirTypeTable::I32, span);
-            let shifted = arena.push_expr(CirExpr {
-                kind: CirExprKind::Binary {
-                    op: BinOp::Shl,
-                    lhs: unsigned,
-                    rhs: shift,
-                },
-                ty: unsigned_ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            });
-            let signed_ty = self.types.intern_int(bits, true);
-            let sign_bit = self.scalar_cast(arena, shifted, signed_ty, span);
-            arena.push_expr(CirExpr {
-                kind: CirExprKind::Binary {
-                    op: BinOp::Shr,
-                    lhs: sign_bit,
-                    rhs: shift,
-                },
-                ty: signed_ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            })
-        } else {
-            let mask = arena.uint_lit(ConstVal::mask_for_bits(width), unsigned_ty, span);
-            arena.push_expr(CirExpr {
-                kind: CirExprKind::Binary {
-                    op: BinOp::BitAnd,
-                    lhs: unsigned,
-                    rhs: mask,
-                },
-                ty: unsigned_ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            })
-        };
-        self.scalar_cast(arena, normalized, lhs_ty, span)
-    }
-
     /// Ordinary and bitfield updates have identical sequencing. Bind the
     /// containing object, not the (non-addressable) bitfield, in the latter case.
     fn desugar_addressable_update(
@@ -2601,33 +2673,8 @@ impl<'a> DesugarCompoundOpPass<'a> {
             } => (base, is_arrow, Some((record, bitfield_idx))),
             _ => (lhs, false, None),
         };
-        let base = arena.expr(object);
-        let (ptr_ty, addr_init) = if arrow {
-            let ptr = self.ensure_rvalue(arena, object);
-            (arena.expr(ptr).ty, ptr)
-        } else {
-            let addr_space = match base.kind {
-                CirExprKind::VarRef(v) => arena.var(v).addr_space,
-                CirExprKind::GlobalRef(d) => match *arena.decl(d) {
-                    CirDecl::GlobalVar { addr_space, .. } => addr_space,
-                    _ => Default::default(),
-                },
-                _ => Default::default(),
-            };
-            let ptr_ty = self
-                .types
-                .intern_ptr_ext(base.ty, addr_space, TypeQuals::NONE);
-            let addr = arena.push_expr(CirExpr {
-                kind: CirExprKind::Unary {
-                    op: UnaryOp::AddrOf,
-                    operand: object,
-                },
-                ty: ptr_ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            });
-            (ptr_ty, addr)
-        };
+        let addr_init = object_address(self.types, arena, object, arrow, span);
+        let ptr_ty = arena.expr(addr_init).ty;
         let ptr_tmp = arena.fresh_temp_var("lv_ptr", ptr_ty, span);
         let ptr = arena.temp_value(ptr_tmp, span);
         let lv = arena.push_expr(CirExpr {
@@ -2649,11 +2696,18 @@ impl<'a> DesugarCompoundOpPass<'a> {
         });
         let normalize = |pass: &mut Self, arena: &mut CirArena, value| match field {
             Some((record, index)) => {
-                pass.mask_to_bitfield_width(arena, value, record, index, lhs_ty, span)
+                let Some(bf) = pass
+                    .types
+                    .record_layout(record)
+                    .and_then(|l| l.bitfields.get(index as usize))
+                else {
+                    return value;
+                };
+                bitfield::normalize(pass.types, arena, value, bf, span)
             }
             None => value,
         };
-        let loaded = self.ensure_rvalue(arena, lv);
+        let loaded = ensure_rvalue(self.types, arena, lv);
         let old = normalize(self, arena, loaded);
         // Snapshot only after truncation/sign extension, before either the store
         // or the computation. Both consumers use the same single load.
@@ -2727,7 +2781,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
             } => {
                 let vec_ty = self.types.non_ref_unqualified(arena.expr(vec_expr).ty);
                 let vec_ptr_ty = self.types.intern_ptr(vec_ty);
-                let idx_rval_init = self.ensure_rvalue(arena, lane_index);
+                let idx_rval_init = ensure_rvalue(self.types, arena, lane_index);
                 let idx_ty = self.types.non_ref_unqualified(arena.expr(idx_rval_init).ty);
 
                 let addr_init = arena.push_expr(CirExpr {
@@ -2767,7 +2821,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                     value_cat: ValueCat::LValue,
                     span,
                 });
-                let old_lane_rv = self.ensure_rvalue(arena, lane_lv);
+                let old_lane_rv = ensure_rvalue(self.types, arena, lane_lv);
                 let old_tmp = arena.fresh_temp_var("lane_old", lhs_ty, span);
 
                 let old_tmp_rv1 = arena.temp_value(old_tmp, span);
@@ -2776,7 +2830,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 let new_tmp = arena.fresh_temp_var("lane_new", lhs_ty, span);
 
                 let vec_lv_read = deref_vec_lv(arena);
-                let vec_rv_read = self.ensure_rvalue(arena, vec_lv_read);
+                let vec_rv_read = ensure_rvalue(self.types, arena, vec_lv_read);
                 let idx_rv_2 = arena.temp_value(idx_tmp, span);
                 let new_tmp_rv1 = arena.temp_value(new_tmp, span);
                 let inserted_vec = arena.push_expr(CirExpr {
@@ -2874,7 +2928,7 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
                 operand,
             } if expr.ty.is_known() && self.types.is_complex(expr.ty) => {
                 if op == UnaryOp::Plus {
-                    return self.ensure_rvalue(arena, operand);
+                    return ensure_rvalue(self.types, arena, operand);
                 }
                 let (tmp, [mut real, imag]) = self.save_complex(arena, operand, expr.span);
                 let elem = arena.expr(real).ty;
@@ -2900,7 +2954,7 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
                 let Some(bin_op) = op.compound_bin_op() else {
                     return id;
                 };
-                let rhs_rv = self.ensure_rvalue(arena, rhs);
+                let rhs_rv = ensure_rvalue(self.types, arena, rhs);
                 self.desugar_lvalue_update(arena, lhs, bin_op, rhs_rv, false, expr)
             }
             CirExprKind::Unary {
@@ -2932,6 +2986,10 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
 pub struct OwnedDesugarCompoundOpPass;
 
 impl Nanopass for OwnedDesugarCompoundOpPass {
+    fn isolated_runner(&self) -> Option<crate::nanopass::IsolatedRunner<'_>> {
+        Some(Box::new(|arena, types| Self.run_module(arena, types)))
+    }
+
     fn name(&self) -> &'static str {
         "cir-desugar-compound-op"
     }

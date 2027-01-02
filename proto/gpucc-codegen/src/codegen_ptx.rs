@@ -13,7 +13,6 @@
 //!   generic-pointer atomics (`atom.{add,max,min,exch,cas}`), fast math (`fma.rn.f32`,
 //!   `sqrt.rn.f32`, `rsqrt.approx.f32`, `abs.f32`), and inline PTX `asm` / `asm volatile`.
 
-use std::collections::HashSet;
 use std::fmt::Write;
 
 use gpucc_ir::cuda_abi::{
@@ -30,6 +29,7 @@ use gpucc_ir::mir::{
     BitIntrinsicKind, ExecSpace, MirCond, MirExtern, MirFunc, MirInlineAsm, MirModule, MirOp,
     MirType, NO_VREG, SmallStructRetDesc, SymLinkage,
 };
+use rustc_hash::FxHashSet;
 
 /// Select the minimum PTX ISA `.version` required by `ptxas` for `gpu_arch`:
 /// - `<= sm_90`: `("8.0", 8, 0)`
@@ -102,10 +102,10 @@ pub fn emit_ptx_module_with_arch(module: &MirModule, gpu_arch: &str) -> Result<S
     }
 
     // 2. Module-scope `extern __shared__` (`.extern .shared`) dynamic shared memory arrays.
-    let mut emitted_extern_smem: HashSet<String> = HashSet::new();
+    let mut emitted_extern_smem: FxHashSet<&str> = FxHashSet::default();
     for func in &module.funcs {
         for sv in &func.shared_vars {
-            if sv.is_extern_dynamic && emitted_extern_smem.insert(sv.name.clone()) {
+            if sv.is_extern_dynamic && emitted_extern_smem.insert(sv.name.as_str()) {
                 writeln!(
                     out,
                     ".extern .shared .align {} .b8 {}[];",
@@ -121,8 +121,8 @@ pub fn emit_ptx_module_with_arch(module: &MirModule, gpu_arch: &str) -> Result<S
     }
 
     // 3. `-fgpu-rdc` external `__device__` function prototypes (`.extern .func`).
-    let defined_funcs: HashSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
-    let mut called_syms: HashSet<&str> = HashSet::new();
+    let defined_funcs: FxHashSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
+    let mut called_syms: FxHashSet<&str> = FxHashSet::default();
     for func in &module.funcs {
         for s in &func.call_symbols {
             called_syms.insert(s.as_str());

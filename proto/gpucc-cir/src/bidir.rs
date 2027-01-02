@@ -59,6 +59,10 @@ pub enum TypeError {
         expr: ExprId,
         span: Span,
     },
+    InvalidBitfieldQuery {
+        expr: ExprId,
+        span: Span,
+    },
     CannotTakeAddressOfVectorLane {
         expr: ExprId,
         span: Span,
@@ -139,6 +143,24 @@ impl core::fmt::Display for TypeError {
 }
 
 impl std::error::Error for TypeError {}
+
+/// Type of an object's address, shared by checking and update lowering.
+pub(crate) fn object_pointer_type(
+    types: &mut CirTypeTable,
+    arena: &CirArena,
+    id: ExprId,
+) -> CirTypeId {
+    let object = arena.expr(id);
+    let space = match object.kind {
+        CirExprKind::VarRef(var) => arena.var(var).addr_space,
+        CirExprKind::GlobalRef(d) => match *arena.decl(d) {
+            CirDecl::GlobalVar { addr_space, .. } => addr_space,
+            CirDecl::Function { .. } => AddrSpace::Default,
+        },
+        _ => AddrSpace::Default,
+    };
+    types.intern_ptr_ext(object.ty, space, TypeQuals::NONE)
+}
 
 /// Shared with update lowering: compute the promotions before an lvalue is
 /// hidden behind a temporary or a bitfield-width normalization expression.
@@ -404,12 +426,48 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// GNU `__typeof__(expr)` / C23 `typeof(expr)`: unevaluated type query stripping references.
-    pub fn typeof_expr(&mut self, arena: &CirArena, expr_id: ExprId) -> Result<CirTypeId, TypeError> {
-        let (ty, _) = self.synth_unevaluated(arena, expr_id)?;
+    pub fn typeof_expr(
+        &mut self,
+        arena: &CirArena,
+        expr_id: ExprId,
+    ) -> Result<CirTypeId, TypeError> {
+        // GNU C++ allows a bitfield here; GNU C and C23 do not.
+        self.query_type(arena, expr_id, arena.expr(expr_id).span, self.cxx_mode)
+    }
+
+    /// Check the operand, not its subexpressions: e.g. `sizeof(+s.flag)` is valid
+    /// even though `sizeof(s.flag)` violates C11 6.5.3.4p1.
+    fn query_type(
+        &mut self,
+        arena: &CirArena,
+        expr: ExprId,
+        span: Span,
+        allow_bitfield: bool,
+    ) -> Result<CirTypeId, TypeError> {
+        if !allow_bitfield && matches!(arena.expr(expr).kind, CirExprKind::BitfieldAccess { .. }) {
+            return Err(TypeError::InvalidBitfieldQuery { expr, span });
+        }
+        let (ty, _) = self.synth_unevaluated(arena, expr)?;
         Ok(match *self.types.get(ty) {
             CirType::Ref { referent, .. } => referent,
             _ => ty,
         })
+    }
+
+    fn size_align_operand(
+        &mut self,
+        arena: &CirArena,
+        query: CirExpr,
+        inner: ExprId,
+    ) -> Result<CirTypeId, TypeError> {
+        let ty = self.query_type(arena, inner, query.span, false)?;
+        if matches!(query.kind, CirExprKind::SizeOfExpr(_)) && !self.types.is_complete(ty) {
+            return Err(TypeError::SizeOfIncompleteOrFunctionType {
+                ty,
+                span: query.span,
+            });
+        }
+        Ok(ty)
     }
 
     /// C++11/17/20 `decltype(expr)` (`[dcl.type.simple]/4`) — unevaluated, zero ODR-use:
@@ -575,6 +633,22 @@ impl<'a> TypeChecker<'a> {
             return Err(TypeError::AssignToConstLValue { expr, span });
         }
         Ok(self.types.non_ref_unqualified(ty))
+    }
+
+    /// Reserve types used by the address snapshot in compound lowering.
+    /// For bitfields the address is that of the enclosing object instead,
+    /// reserved when synthesizing the member access itself.
+    fn reserve_update_pointer(&mut self, arena: &CirArena, lhs: ExprId) {
+        match arena.expr(lhs).kind {
+            CirExprKind::BitfieldAccess { .. } => {}
+            CirExprKind::VectorSubscript { vec_expr, .. } => {
+                let vec_ty = self.types.non_ref_unqualified(arena.expr(vec_expr).ty);
+                self.types.intern_ptr(vec_ty);
+            }
+            _ => {
+                object_pointer_type(self.types, arena, lhs);
+            }
+        }
     }
 
     /// Validate `lhs op= rhs` without prematurely converting `rhs` to `lhs`.
@@ -934,22 +1008,29 @@ impl<'a> TypeChecker<'a> {
 
     /// Only *arguments* have the GNU member-to-union conversion. Ordinary
     /// assignments, return statements, etc. still require the union itself.
-    fn check_argument(
+    pub(crate) fn check_argument(
         &mut self,
         arena: &mut CirArena,
         arg: ExprId,
         param: CirTypeId,
     ) -> Result<ExprId, TypeError> {
-        let Some(layout) = self.types.transparent_union_layout(param) else {
-            return self.check(arena, arg, param);
-        };
-        if matches!(arena.expr(arg).kind, CirExprKind::InitList { .. }) {
+        if self.types.transparent_union_layout(param).is_none()
+            || matches!(arena.expr(arg).kind, CirExprKind::InitList { .. })
+        {
             return self.check(arena, arg, param);
         }
-        let member_count = layout.member_order.len();
-        // Synthesize, decay and load once. Prefer an exact match even if an
-        // earlier member would accept a lossy conversion (e.g. float -> int).
         self.synth(arena, arg)?;
+        self.convert_transparent_argument(arena, arg, param)
+    }
+
+    /// Shared by checking and lowering typed but not yet converted call operands.
+    /// Do not re-synthesize a typed operand: that could change its subtree in place.
+    pub(crate) fn convert_transparent_argument(
+        &mut self,
+        arena: &mut CirArena,
+        arg: ExprId,
+        param: CirTypeId,
+    ) -> Result<ExprId, TypeError> {
         let rv = self.ensure_rvalue_mut(arena, arg);
         let ty = self.types.non_ref_unqualified(arena.expr(rv).ty);
         let union = self.types.unqualified(param);
@@ -957,6 +1038,22 @@ impl<'a> TypeChecker<'a> {
             return Ok(rv);
         }
         let span = arena.expr(arg).span;
+        let layout = self.types.transparent_union_layout(union).unwrap();
+        let member_count = layout.member_order.len();
+        // A null argument denotes the first pointer, even if an integer or
+        // void* elsewhere in the union would otherwise be an exact match.
+        let void_zero = matches!(arena.expr(rv).kind,
+            CirExprKind::Cast { src, .. }
+                if matches!(*self.types.get(ty), CirType::Ptr { pointee, .. }
+                    if self.types.is_void(pointee))
+                && matches!(arena.expr(src).kind, CirExprKind::IntLit(0) | CirExprKind::NullPtrLit));
+        let null_member = if self.is_null_pointer_constant(arena, rv, ty) || void_zero {
+            (0..member_count).find(|&i| self.types.is_pointer(layout.member_type(i).unwrap()))
+        } else {
+            None
+        };
+        // Otherwise prefer an exact match to an earlier lossy conversion
+        // (e.g. float -> int), then try ordinary conversions in source order.
         for exact in [true, false] {
             for i in 0..member_count {
                 let member = self
@@ -965,10 +1062,18 @@ impl<'a> TypeChecker<'a> {
                     .unwrap()
                     .member_type(i)
                     .unwrap();
-                if (self.types.unqualified(member) == ty) != exact {
+                let preferred = null_member
+                    .map_or_else(|| self.types.unqualified(member) == ty, |idx| i == idx);
+                if preferred != exact {
                     continue;
                 }
-                if let Ok(src) = self.coerce(arena, rv, ty, member) {
+                let converted = if void_zero && null_member == Some(i) && self.cxx_mode {
+                    let dst = self.types.unqualified(member);
+                    Ok(self.emit_cast(arena, CastKind::NullToPointer, rv, dst, span))
+                } else {
+                    self.coerce(arena, rv, ty, member)
+                };
+                if let Ok(src) = converted {
                     let kind = CastKind::TransparentUnionWrap {
                         member_index: i as u32,
                     };
@@ -1325,24 +1430,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 (CirTypeTable::U64, ValueCat::PRValue)
             }
-            CirExprKind::SizeOfExpr(inner) => {
-                let (inner_ty, _) = self.synth_unevaluated(arena, inner)?;
-                let obj_ty = match *self.types.get(inner_ty) {
-                    CirType::Ref { referent, .. } => referent,
-                    _ => inner_ty,
-                };
-                if !self.types.is_complete(obj_ty) {
-                    return Err(TypeError::SizeOfIncompleteOrFunctionType { ty: obj_ty, span });
-                }
-                // Record inferred type on `inner` without emitting casts or marking ODR-use!
-                if !arena.expr(inner).ty.is_known() {
-                    arena.expr_mut(inner).ty = obj_ty;
-                }
-                (CirTypeTable::U64, ValueCat::PRValue)
-            }
             CirExprKind::AlignOfType(_) => (CirTypeTable::U64, ValueCat::PRValue),
-            CirExprKind::AlignOfExpr(inner) => {
-                let (inner_ty, _) = self.synth_unevaluated(arena, inner)?;
+            CirExprKind::SizeOfExpr(inner) | CirExprKind::AlignOfExpr(inner) => {
+                let inner_ty = self.size_align_operand(arena, e, inner)?;
+                // Record inferred type on `inner` without emitting casts or marking ODR-use!
                 if !arena.expr(inner).ty.is_known() {
                     arena.expr_mut(inner).ty = inner_ty;
                 }
@@ -1381,15 +1472,7 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             });
                         }
-                        let aspace = match op_expr.kind {
-                            CirExprKind::VarRef(v) => arena.var(v).addr_space,
-                            CirExprKind::GlobalRef(d) => match arena.decl(d) {
-                                CirDecl::GlobalVar { addr_space, .. } => *addr_space,
-                                CirDecl::Function { .. } => AddrSpace::Default,
-                            },
-                            _ => AddrSpace::Default,
-                        };
-                        let ptr_ty = self.types.intern_ptr_ext(op_ty, aspace, TypeQuals::NONE);
+                        let ptr_ty = object_pointer_type(self.types, arena, operand);
                         (ptr_ty, ValueCat::PRValue)
                     }
                     UnaryOp::Deref => {
@@ -1516,6 +1599,7 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             });
                         }
+                        self.reserve_update_pointer(arena, operand);
                         let cat =
                             if self.cxx_mode && matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
                                 ValueCat::LValue
@@ -1696,6 +1780,7 @@ impl<'a> TypeChecker<'a> {
                     let r_rv = self.ensure_rvalue_mut(arena, rhs);
                     let rt_u = self.types.non_ref_unqualified(arena.expr(r_rv).ty);
                     let target = self.compound_rhs_type(bin_op, lhs_u, rt_u, span)?;
+                    self.reserve_update_pointer(arena, lhs);
                     self.coerce(arena, r_rv, rt_u, target)?
                 } else {
                     self.check(arena, rhs, lhs_u)?
@@ -1876,6 +1961,13 @@ impl<'a> TypeChecker<'a> {
                         span,
                     })?;
                 let qual_bty = self.types.intern_qualified(raw_bty, base_quals);
+                let base_ptr = if is_arrow {
+                    arena.expr(norm_base).ty
+                } else {
+                    object_pointer_type(self.types, arena, base)
+                };
+                self.types
+                    .bitfield_storage_pointer(record, bitfield_idx, base_ptr);
                 if norm_base != base {
                     arena.expr_mut(expr_id).kind = CirExprKind::BitfieldAccess {
                         base: norm_base,
@@ -2312,15 +2404,23 @@ impl<'a> TypeChecker<'a> {
                 } => Ok((referent, ValueCat::XValue)),
                 _ => Ok((target_ty, ValueCat::PRValue)),
             },
+            CirExprKind::SizeOfExpr(inner) | CirExprKind::AlignOfExpr(inner) => {
+                self.size_align_operand(arena, e, inner)?;
+                Ok((CirTypeTable::U64, ValueCat::PRValue))
+            }
             CirExprKind::SizeOfType(_)
-            | CirExprKind::SizeOfExpr(_)
             | CirExprKind::AlignOfType(_)
-            | CirExprKind::AlignOfExpr(_)
             | CirExprKind::OffsetOf { .. } => Ok((CirTypeTable::U64, ValueCat::PRValue)),
             CirExprKind::Unary { op, operand } => {
                 let (ot, ocat) = self.synth_pure_inner(arena, operand)?;
                 match op {
                     UnaryOp::AddrOf => {
+                        if matches!(arena.expr(operand).kind, CirExprKind::BitfieldAccess { .. }) {
+                            return Err(TypeError::CannotTakeAddressOfBitfield {
+                                expr: operand,
+                                span,
+                            });
+                        }
                         if !ocat.is_glvalue() {
                             return Err(TypeError::NotAnLValue {
                                 expr: operand,
@@ -2514,7 +2614,13 @@ impl<'a> TypeChecker<'a> {
             CirExprKind::MemberAccess {
                 base,
                 record,
-                field_idx,
+                field_idx: index,
+                is_arrow,
+            }
+            | CirExprKind::BitfieldAccess {
+                base,
+                record,
+                bitfield_idx: index,
                 is_arrow,
             } => {
                 let (bt, bcat) = self.synth_pure_inner(arena, base)?;
@@ -2527,37 +2633,28 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     (bt, bcat)
                 };
-                let fty = self
-                    .types
-                    .record_layout(record)
-                    .and_then(|l| l.fields.get(field_idx as usize))
-                    .map(|f| f.ty)
-                    .ok_or(TypeError::FieldOutOfBounds {
-                        record,
-                        field_idx,
-                        span,
-                    })?;
+                let layout = self.types.record_layout(record);
+                let ty = if matches!(e.kind, CirExprKind::BitfieldAccess { .. }) {
+                    layout
+                        .and_then(|l| l.bitfields.get(index as usize))
+                        .map(|b| b.storage_ty)
+                        .ok_or(TypeError::BitfieldOutOfBounds {
+                            record,
+                            bitfield_idx: index,
+                            span,
+                        })?
+                } else {
+                    layout
+                        .and_then(|l| l.fields.get(index as usize))
+                        .map(|f| f.ty)
+                        .ok_or(TypeError::FieldOutOfBounds {
+                            record,
+                            field_idx: index,
+                            span,
+                        })?
+                };
                 let quals = self.types.top_quals(object);
-                Ok((self.types.intern_qualified(fty, quals), cat))
-            }
-            CirExprKind::BitfieldAccess {
-                base,
-                record,
-                bitfield_idx,
-                is_arrow,
-            } => {
-                let (_, bcat) = self.synth_pure_inner(arena, base)?;
-                let bty = self
-                    .types
-                    .record_layout(record)
-                    .and_then(|l| l.bitfields.get(bitfield_idx as usize))
-                    .map(|b| b.storage_ty)
-                    .ok_or(TypeError::BitfieldOutOfBounds {
-                        record,
-                        bitfield_idx,
-                        span,
-                    })?;
-                Ok((bty, if is_arrow { ValueCat::LValue } else { bcat }))
+                Ok((self.types.intern_qualified(ty, quals), cat))
             }
             CirExprKind::Subscript { base, index } => {
                 let (bt_raw, _) = self.synth_pure_inner(arena, base)?;
