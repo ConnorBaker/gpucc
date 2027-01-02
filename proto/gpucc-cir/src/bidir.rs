@@ -86,6 +86,13 @@ pub enum TypeError {
         pointee: CirTypeId,
         span: Span,
     },
+    InvalidCudaLaunch {
+        span: Span,
+    },
+    InvalidCudaBuiltin {
+        builtin: BuiltinId,
+        span: Span,
+    },
     NotCallable {
         callee_ty: CirTypeId,
         span: Span,
@@ -1799,7 +1806,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 (if cat == ValueCat::LValue { lt } else { lhs_u }, cat)
             }
-            CirExprKind::Call { callee, args } => {
+            CirExprKind::Call { callee, args } | CirExprKind::CudaLaunch { callee, args, .. } => {
                 let raw_callee_ty = self.synth(arena, callee)?;
                 let callee_u = self.types.non_ref_unqualified(raw_callee_ty);
                 let (sig_id, norm_callee) = match *self.types.get(callee_u) {
@@ -1846,7 +1853,18 @@ impl<'a> TypeChecker<'a> {
                 let mut args_changed = false;
                 for (i, &aid) in arg_ids.iter().enumerate() {
                     let new_aid = if i < sig.params.len() {
-                        self.check_argument(arena, aid, sig.params[i])?
+                        // Source signatures can retain the array/function
+                        // spelling; both host and PTX ABIs take a pointer.
+                        let param = sig.params[i];
+                        let param = if matches!(
+                            self.types.get(self.types.unqualified(param)),
+                            CirType::Array { .. } | CirType::Func(_)
+                        ) {
+                            self.decay_type(param)
+                        } else {
+                            param
+                        };
+                        self.check_argument(arena, aid, param)?
                     } else {
                         // Default promotions apply only after the last named parameter.
                         self.synth(arena, aid)?;
@@ -1870,7 +1888,40 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     args
                 };
-                if norm_callee != callee || new_slice != args {
+                if let CirExprKind::CudaLaunch { config, .. } = e.kind {
+                    if !(2..=4).contains(&config.len)
+                        || sig.is_variadic
+                        || !self.types.is_void(sig.ret_ty)
+                        || arena.cuda_kernel(callee).is_none()
+                    {
+                        return Err(TypeError::InvalidCudaLaunch { span });
+                    }
+                    let mut values = arena.get_expr_slice(config).to_vec();
+                    for (i, arg) in values.iter_mut().enumerate() {
+                        let ty = self.synth(arena, *arg)?;
+                        if i < 2 && crate::cuda_outline::is_dim3(self.types, ty) {
+                            continue;
+                        }
+                        let dest = match i {
+                            0 | 1 => CirTypeTable::U32,
+                            2 => CirTypeTable::U64,
+                            _ => self.types.intern_ptr(CirTypeTable::VOID),
+                        };
+                        *arg = self.coerce(arena, *arg, ty, dest)?;
+                    }
+                    let config = if values == arena.get_expr_slice(config) {
+                        config
+                    } else {
+                        arena.push_expr_slice(&values)
+                    };
+                    arena.expr_mut(expr_id).kind = CirExprKind::CudaLaunch {
+                        callee: norm_callee,
+                        config,
+                        args: new_slice,
+                    };
+                } else if arena.cuda_kernel(callee).is_some() {
+                    return Err(TypeError::InvalidCudaLaunch { span });
+                } else if norm_callee != callee || new_slice != args {
                     arena.expr_mut(expr_id).kind = CirExprKind::Call {
                         callee: norm_callee,
                         args: new_slice,
@@ -2221,10 +2272,24 @@ impl<'a> TypeChecker<'a> {
             }
             CirExprKind::Builtin(bid, args) => {
                 let arg_ids = arena.get_expr_slice(args).to_vec();
-                for &a in &arg_ids {
-                    let _ = self.synth(arena, a)?;
-                }
-                let ty = if e.ty.is_known() {
+                let arg_types = arg_ids
+                    .iter()
+                    .map(|&a| self.synth(arena, a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let signature = bid
+                    .cuda_signature(self.types, &arg_types)
+                    .map_err(|_| TypeError::InvalidCudaBuiltin { builtin: bid, span })?;
+                let ty = if let Some(sig) = signature {
+                    let mut checked = Vec::with_capacity(arg_ids.len());
+                    for (&arg, param) in arg_ids.iter().zip(sig.params) {
+                        checked.push(self.coerce(arena, arg, arena.expr(arg).ty, param)?);
+                    }
+                    if checked != arg_ids {
+                        let args = arena.push_expr_slice(&checked);
+                        arena.expr_mut(expr_id).kind = CirExprKind::Builtin(bid, args);
+                    }
+                    sig.ret_ty
+                } else if e.ty.is_known() {
                     e.ty
                 } else {
                     match bid {
@@ -2575,7 +2640,53 @@ impl<'a> TypeChecker<'a> {
                     (lhs_u, ValueCat::PRValue)
                 })
             }
+            CirExprKind::CudaLaunch {
+                callee,
+                config,
+                args,
+            } => {
+                let invalid = TypeError::InvalidCudaLaunch { span };
+                let Some(kernel) = arena.cuda_kernel(callee) else {
+                    return Err(invalid);
+                };
+                let CirDecl::Function { sig, .. } = *arena.decl(kernel) else {
+                    unreachable!()
+                };
+                let sig = self.types.func_sig(sig);
+                if !(2..=4).contains(&config.len)
+                    || sig.is_variadic
+                    || !self.types.is_void(sig.ret_ty)
+                {
+                    return Err(invalid);
+                }
+                if sig.params.len() != args.len as usize {
+                    return Err(TypeError::ArityMismatch {
+                        expected: sig.params.len(),
+                        actual: args.len as usize,
+                        is_variadic: false,
+                        span,
+                    });
+                }
+                for (i, &id) in arena.get_expr_slice(config).iter().enumerate() {
+                    let (ty, _) = self.synth_pure_inner(arena, id)?;
+                    let valid = match i {
+                        0 | 1 if crate::cuda_outline::is_dim3(self.types, ty) => true,
+                        0..=2 => self.types.is_arithmetic(ty),
+                        _ => {
+                            self.types.is_pointer(ty)
+                                || self.is_null_pointer_constant(arena, id, ty)
+                        }
+                    };
+                    if !valid {
+                        return Err(invalid);
+                    }
+                }
+                Ok((CirTypeTable::VOID, ValueCat::PRValue))
+            }
             CirExprKind::Call { callee, .. } => {
+                if arena.cuda_kernel(callee).is_some() {
+                    return Err(TypeError::InvalidCudaLaunch { span });
+                }
                 let (ct, _) = self.synth_pure_inner(arena, callee)?;
                 let cu = self.types.non_ref_unqualified(ct);
                 let sid = match *self.types.get(cu) {
@@ -2746,14 +2857,22 @@ impl<'a> TypeChecker<'a> {
             },
             CirExprKind::LetTmp { body, .. } => self.synth_pure_inner(arena, body),
             CirExprKind::VaArg { arg_ty, .. } => Ok((arg_ty, ValueCat::PRValue)),
-            CirExprKind::Builtin(_, _) => Ok((
-                if e.ty.is_known() {
-                    e.ty
-                } else {
-                    CirTypeTable::I32
-                },
-                ValueCat::PRValue,
-            )),
+            CirExprKind::Builtin(bid, args) => {
+                let arg_types = arena
+                    .get_expr_slice(args)
+                    .iter()
+                    .map(|&arg| self.synth_pure_inner(arena, arg).map(|v| v.0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ty = match bid
+                    .cuda_signature(self.types, &arg_types)
+                    .map_err(|_| TypeError::InvalidCudaBuiltin { builtin: bid, span })?
+                {
+                    Some(sig) => sig.ret_ty,
+                    None if e.ty.is_known() => e.ty,
+                    _ => CirTypeTable::I32,
+                };
+                Ok((ty, ValueCat::PRValue))
+            }
             CirExprKind::InitList { .. } => {
                 if e.ty.is_known() {
                     Ok((e.ty, ValueCat::PRValue))
@@ -2768,7 +2887,33 @@ impl<'a> TypeChecker<'a> {
     pub fn check_stmt(&mut self, arena: &mut CirArena, stmt_id: StmtId) -> Result<(), TypeError> {
         let stmt = arena.stmt(stmt_id);
         match stmt.kind {
-            CirStmtKind::Break | CirStmtKind::Continue => Ok(()),
+            CirStmtKind::Break | CirStmtKind::Continue | CirStmtKind::Goto { .. } => Ok(()),
+            CirStmtKind::Label { body, .. } => self.check_stmt(arena, body),
+            CirStmtKind::InlineAsm {
+                outputs, inputs, ..
+            } => {
+                for (group, output) in [(outputs, true), (inputs, false)] {
+                    for i in 0..arena.get_asm_operands(group).len() {
+                        let expr = arena.get_asm_operands(group)[i].expr;
+                        let ty = self.synth(arena, expr)?;
+                        if output {
+                            self.modifiable_lvalue_type(
+                                expr,
+                                ty,
+                                arena.expr(expr).value_cat,
+                                stmt.span,
+                            )?;
+                            if matches!(arena.expr(expr).kind, CirExprKind::BitfieldAccess { .. }) {
+                                return Err(TypeError::CannotTakeAddressOfBitfield {
+                                    expr,
+                                    span: stmt.span,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             CirStmtKind::Scope { body, cleanups } => {
                 let stmts = arena.get_stmt_slice(body).to_vec();
                 for s in stmts {

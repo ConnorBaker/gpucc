@@ -8,7 +8,10 @@ pub mod lower_cir;
 pub mod mir;
 pub mod mir_rewrite;
 
-pub use lower_cir::{lower_cir_module_to_mir, lower_cir_to_mir};
+pub use lower_cir::{
+    CirSymbols, lower_cir_cuda_module_to_mir, lower_cir_cuda_with_symbols, lower_cir_module_to_mir,
+    lower_cir_to_mir, lower_cir_with_symbols,
+};
 
 use gpucc_cir::TargetLayoutConfig;
 use mir::{MirModule, SplitMirModules};

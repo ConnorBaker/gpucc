@@ -1078,10 +1078,22 @@ pub fn device_kernel_symbol(func: &MirFunc, module_fingerprint: u64) -> String {
     }
 }
 
+/// Host module annotations kept alongside the two dense MIR partitions.
+/// `MirModule` is constructed with exhaustive literals by existing producers;
+/// no fake symbols, string-pool entries or instructions encode these attributes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirHostAnnotations {
+    /// Pass these strings to `lower_tu_host_asm_module` together with `host`.
+    pub top_level_asms: Vec<String>,
+    /// Final ELF symbol spelling -> explicit section name.
+    pub sections: rustc_hash::FxHashMap<String, String>,
+}
+
 /// Heterogeneous Host + GPU Device (`gpu.module`) split result.
 #[derive(Clone, Debug)]
 pub struct SplitMirModules {
     pub host: MirModule,
+    pub host_annotations: MirHostAnnotations,
     pub device: MirModule,
 }
 
@@ -1191,6 +1203,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
     }
 
     SplitMirModules {
+        host_annotations: MirHostAnnotations::default(),
         host: MirModule {
             funcs: host_funcs,
             globals: module.globals.clone(),

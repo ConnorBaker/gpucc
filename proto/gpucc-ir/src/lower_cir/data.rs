@@ -243,8 +243,12 @@ impl<'a> Context<'a> {
             unreachable!()
         };
         if addr_space == AddrSpace::Shared {
+            // Shared storage is declared per accessing function, not in ELF.
+            if is_tls || init.is_some() || !ext && self.types.is_flexible_array(ty) {
+                return Err(format!("invalid CUDA shared declaration for {name}"));
+            }
             return Ok(());
-        } // declared per accessing function
+        }
         let size = self.size(ty)?;
         let align = align_override.unwrap_or(1).max(self.types.align_of(ty));
         if !align.is_power_of_two() {
@@ -271,6 +275,9 @@ impl<'a> Context<'a> {
             }
         }
         if addr_space == AddrSpace::Constant {
+            if !ext && size == 0 {
+                return Err(format!("incomplete CUDA constant definition for {name}"));
+            }
             if is_tls || !relocs.is_empty() {
                 return Err("PTX constant with TLS or relocation".into());
             }

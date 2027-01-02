@@ -28,11 +28,10 @@ use crate::mir::{
     MirFunc, MirGlobalVar, MirInst, MirModule, MirOp, MirStackSlot, MirType, NO_VREG, SymLinkage,
 };
 
-/// Default fatbin wrapper symbol referenced by `__cuda_module_ctor`.
-pub const DEFAULT_FATBIN_WRAPPER_SYMBOL: &str = "__gpucc_fatbin_wrapper";
-
-/// Prefix for per-TU `-fgpu-rdc` registration callbacks invoked by a device-linked `dlink.o`.
-pub const RDC_REGISTER_CALLBACK_PREFIX: &str = "__gpucc_register_rdc";
+pub use gpucc_cir::cuda_outline::{
+    CudaOutlineConfig as CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL,
+    RDC_REGISTER_CALLBACK_PREFIX, deterministic_cuda_module_id,
+};
 
 // Canonical internal device intrinsic callee names.
 pub const PTX_INTRIN_SYNCTHREADS: &str = "__gpucc_ptx_syncthreads";
@@ -65,52 +64,6 @@ pub const PTX_INTRIN_FABSF: &str = "__gpucc_ptx_fabsf";
 
 pub const PTX_INLINE_ASM_PREFIX: &str = "__gpucc_inline_asm_";
 
-/// Configuration for synthesizing CUDA host launch stubs and `.init_array` / RDC registration.
-#[derive(Clone, Debug)]
-pub struct CudaAbiConfig {
-    /// Symbol name of the 24-byte `__fatBinC_Wrapper_t` in `.nvFatBinSegment`.
-    pub fatbin_wrapper_symbol: String,
-    /// Deterministic per-TU suffix (`_<hex>`) preventing symbol collisions across multi-TU links.
-    pub module_id: String,
-    /// When `true` (`-fgpu-rdc`), emits `STB_GLOBAL` `void __gpucc_register_rdc<module_id>(void** h)`
-    /// instead of a local `.init_array` constructor (registration is triggered by `dlink.o` after `nvlink`!).
-    pub rdc: bool,
-    /// Optional raw fatbin container bytes (`0xBA55_ED50`) to attach to the host module.
-    pub embedded_fatbin_bytes: Option<Vec<u8>>,
-    /// Export `fatbin_wrapper_symbol` as `STB_GLOBAL` when embedding fatbin (default `false` => `STB_LOCAL`).
-    pub global_embedded_wrapper: bool,
-    /// Keep `__constant__` host shadow variables at their source linkage even when `rdc == false`.
-    ///
-    /// Non-RDC TUs own a private device image, so their host shadows default to `STB_LOCAL`
-    /// (two non-RDC TUs may both define `__constant__ int c_lut[4];` without colliding in `ld`).
-    /// Whole-program `-fgpu-rdc` links that still register through per-TU `.init_array`
-    /// constructors (`rdc == false`) set this so `extern __constant__` resolves across TUs.
-    pub export_constant_shadows: bool,
-}
-
-impl Default for CudaAbiConfig {
-    fn default() -> Self {
-        Self {
-            fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-            module_id: "_tu0".to_string(),
-            rdc: false,
-            embedded_fatbin_bytes: None,
-            global_embedded_wrapper: false,
-            export_constant_shadows: false,
-        }
-    }
-}
-
-/// Deterministic 64-bit FNV-1a hex suffix for module-unique CUDA registration symbols.
-pub fn deterministic_cuda_module_id(seed_label: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in seed_label.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("_{h:016x}")
-}
-
 /// Synthesize into `host_mir`:
 /// 1. Host Launch Stubs for every `__global__` kernel in `device_mir`,
 /// 2. Host `.bss`/`.data` shadow variables for every `__constant__` variable in `device_mir.const_vars`,
@@ -122,6 +75,22 @@ pub fn synthesize_cuda_host_runtime(
     host_mir: &mut MirModule,
     cfg: &CudaAbiConfig,
 ) {
+    // The shared emitter also accepts CIR-outlined modules. Do not synthesize
+    // a second registration entry (possibly with the driver's default ID).
+    if host_mir
+        .init_array_funcs
+        .iter()
+        .any(|f| f.starts_with("__cuda_module_ctor_"))
+        || host_mir
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with("__gpucc_register_rdc_"))
+    {
+        if host_mir.embedded_fatbin.is_none() {
+            attach_image(host_mir, cfg);
+        }
+        return;
+    }
     let kernels: Vec<&MirFunc> = device_mir
         .funcs
         .iter()
@@ -180,19 +149,7 @@ pub fn synthesize_cuda_host_runtime(
     }
 
     // 3. Attach optional embedded fatbin payload onto `host_mir`.
-    if let Some(fb_bytes) = &cfg.embedded_fatbin_bytes {
-        host_mir.embedded_fatbin = Some(EmbeddedFatbin {
-            fatbin_bytes: fb_bytes.clone(),
-            rdc: cfg.rdc,
-            module_id: if cfg.rdc {
-                Some(cfg.module_id.clone())
-            } else {
-                None
-            },
-            wrapper_symbol: cfg.fatbin_wrapper_symbol.clone(),
-            global_wrapper: cfg.global_embedded_wrapper,
-        });
-    }
+    attach_image(host_mir, cfg);
 
     // If there are no kernels, no defined constant vars, and no embedded fatbin, skip ctor emission.
     let defined_cvars: Vec<&MirConstVar> = device_mir
@@ -261,6 +218,22 @@ pub fn synthesize_cuda_host_runtime(
         if !host_mir.init_array_funcs.iter().any(|c| c == &ctor_name) {
             host_mir.init_array_funcs.push(ctor_name);
         }
+    }
+}
+
+pub(crate) fn attach_image(host_mir: &mut MirModule, cfg: &CudaAbiConfig) {
+    if let Some(fb_bytes) = &cfg.embedded_fatbin_bytes {
+        host_mir.embedded_fatbin = Some(EmbeddedFatbin {
+            fatbin_bytes: fb_bytes.clone(),
+            rdc: cfg.rdc,
+            module_id: if cfg.rdc {
+                Some(cfg.module_id.clone())
+            } else {
+                None
+            },
+            wrapper_symbol: cfg.fatbin_wrapper_symbol.clone(),
+            global_wrapper: cfg.global_embedded_wrapper,
+        });
     }
 }
 

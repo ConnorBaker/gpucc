@@ -329,6 +329,7 @@ impl Machine<'_> {
                 src,
                 target_ty,
             } => self.cast(kind, src, target_ty),
+            E::CudaLaunch { .. } => reject("CUDA launch in constant expression"),
             E::Call { callee, args } => {
                 let V::Global(f, 0) = self.expr(callee)? else {
                     return reject("not a function address");
@@ -652,6 +653,7 @@ impl Machine<'_> {
             .collect::<Eval<Vec<_>>>()?;
         let args = values.as_slice();
         match (id, args) {
+            (CudaWarpSize, []) => Ok(self.integer(ty, 32)?),
             (Expect, [v, _]) => Ok(v.clone()),
             (Fabs, [V::F64(x)]) => Ok(V::F64(x.abs())),
             (Fabsf, [V::F32(x)]) => Ok(V::F32(x.abs())),
@@ -850,6 +852,10 @@ impl Machine<'_> {
                 }
                 self.storage.truncate(mark);
             }
+            S::Label { .. } if self.local_only => return reject("label in local constant fold"),
+            S::Label { body, .. } => self.stmt(body)?,
+            S::Goto { .. } => return reject("goto in constant expression"),
+            S::InlineAsm { .. } => return reject("inline asm in constant expression"),
             S::Break => return Err(Exit::Break),
             S::Continue => return Err(Exit::Continue),
             S::Return(v) => return Err(Exit::Return(self.optional(v)?)),

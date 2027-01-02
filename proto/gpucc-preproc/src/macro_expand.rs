@@ -555,6 +555,8 @@ pub enum DirectiveKind {
     Error(String),
     Warning(String),
     Line(Vec<PpToken>),
+    /// Pre-expanded GNU linemarker (`# 123 "file" 1 3`), not a macro directive.
+    LineMarker(Vec<PpToken>),
     PragmaOnce,
     PragmaOther(Vec<PpToken>),
     Null,
@@ -644,8 +646,13 @@ pub type MacroTable = FxHashMap<String, MacroDef>;
 // Phase 2 + Phase 3 Streaming Cursor & Tokenizer
 // ============================================================================
 
+/// Only ordinary quoted literals spanning a phase-two splice need extra
+/// byte provenance. Keep the uncommon positions out of the hot PpToken.
+pub(crate) type LiteralSplices = FxHashMap<(u32, u32), Vec<u32>>;
+
 struct Phase2Cursor<'a> {
     bytes: &'a [u8],
+    literal_splices: LiteralSplices,
     pos: usize,
     line: u32,
     col: u32,
@@ -661,6 +668,7 @@ impl<'a> Phase2Cursor<'a> {
         };
         Self {
             bytes,
+            literal_splices: LiteralSplices::default(),
             pos,
             line: 1,
             col: 1,
@@ -904,6 +912,7 @@ fn scan_raw_string_after_open_quote(
 fn has_closing_single_quote_on_line(cur: &Phase2Cursor<'_>) -> bool {
     let mut sim = Phase2Cursor {
         bytes: cur.bytes,
+        literal_splices: LiteralSplices::default(),
         pos: cur.pos,
         line: cur.line,
         col: cur.col,
@@ -939,40 +948,39 @@ fn scan_quoted_literal_body(
     quote: u8,
     file: &str,
     tok_line: u32,
+    tok_col: u32,
 ) -> Result<String, PreprocError> {
     let mut buf: Vec<u8> = Vec::with_capacity(32);
     buf.extend_from_slice(prefix.as_bytes());
     buf.push(quote);
 
-    while let Some((b, _, _)) = cur.advance() {
+    let mut escaped = false;
+    let mut previous = cur.line;
+    while let Some((b, line, _)) = cur.advance() {
+        if line != previous {
+            cur.literal_splices
+                .entry((tok_line, tok_col))
+                .or_default()
+                .extend(std::iter::repeat_n(
+                    buf.len() as u32,
+                    (line - previous) as usize,
+                ));
+            previous = line;
+        }
         if b == b'\n' {
             return Err(PreprocError::UnterminatedLiteral {
                 file: file.to_string(),
                 line: tok_line,
             });
         }
-        if b == b'\r' {
+        if !escaped && b == b'\r' {
             continue;
         }
         buf.push(b);
-        if b == quote {
+        if !escaped && b == quote {
             return Ok(String::from_utf8_lossy(&buf).into_owned());
         }
-        if b == b'\\' {
-            let Some((esc, _, _)) = cur.advance() else {
-                return Err(PreprocError::UnterminatedLiteral {
-                    file: file.to_string(),
-                    line: tok_line,
-                });
-            };
-            if esc == b'\n' {
-                return Err(PreprocError::UnterminatedLiteral {
-                    file: file.to_string(),
-                    line: tok_line,
-                });
-            }
-            buf.push(esc);
-        }
+        escaped = !escaped && b == b'\\';
     }
 
     Err(PreprocError::UnterminatedLiteral {
@@ -1295,7 +1303,7 @@ fn next_pp_token(
                         let _ = cur.advance();
                     }
                     let _ = cur.advance(); // opening `"`
-                    let lit = scan_quoted_literal_body(cur, pfx, b'"', file, b_line)?;
+                    let lit = scan_quoted_literal_body(cur, pfx, b'"', file, b_line, b_col)?;
                     return Ok(Some(PpToken::new_at(
                         PpTokenKind::StringLit(lit),
                         leading_space,
@@ -1310,7 +1318,7 @@ fn next_pp_token(
                     }
                     if has_closing_single_quote_on_line(cur) {
                         let _ = cur.advance(); // opening `'`
-                        let lit = scan_quoted_literal_body(cur, pfx, b'\'', file, b_line)?;
+                        let lit = scan_quoted_literal_body(cur, pfx, b'\'', file, b_line, b_col)?;
                         return Ok(Some(PpToken::new_at(
                             PpTokenKind::CharLit(lit),
                             leading_space,
@@ -1333,7 +1341,7 @@ fn next_pp_token(
 
         if b == b'"' {
             let _ = cur.advance();
-            let lit = scan_quoted_literal_body(cur, "", b'"', file, b_line)?;
+            let lit = scan_quoted_literal_body(cur, "", b'"', file, b_line, b_col)?;
             return Ok(Some(PpToken::new_at(
                 PpTokenKind::StringLit(lit),
                 leading_space,
@@ -1346,7 +1354,7 @@ fn next_pp_token(
         if b == b'\'' {
             if has_closing_single_quote_on_line(cur) {
                 let _ = cur.advance();
-                let lit = scan_quoted_literal_body(cur, "", b'\'', file, b_line)?;
+                let lit = scan_quoted_literal_body(cur, "", b'\'', file, b_line, b_col)?;
                 return Ok(Some(PpToken::new_at(
                     PpTokenKind::CharLit(lit),
                     leading_space,
@@ -1401,6 +1409,13 @@ fn next_pp_token(
 
 /// Lex a standalone snippet (e.g. `-DFOO=VAL` or pasted `lhs ## rhs` token) into `Vec<PpToken>`.
 pub fn lex_tokens_from_str(src: &str, file: &str) -> Result<Vec<PpToken>, PreprocError> {
+    lex_with_splices(src, file).map(|(tokens, _)| tokens)
+}
+
+pub(crate) fn lex_with_splices(
+    src: &str,
+    file: &str,
+) -> Result<(Vec<PpToken>, LiteralSplices), PreprocError> {
     let mut cur = Phase2Cursor::new(src.as_bytes());
     let mut tokens = Vec::new();
     let mut had_space = false;
@@ -1408,7 +1423,7 @@ pub fn lex_tokens_from_str(src: &str, file: &str) -> Result<Vec<PpToken>, Prepro
     while let Some(tok) = next_pp_token(&mut cur, file, false, &mut had_space, &mut had_newline)? {
         tokens.push(tok);
     }
-    Ok(tokens)
+    Ok((tokens, cur.literal_splices))
 }
 
 /// Skip horizontal spaces and comments on the current directive line (never crossing `\n`).
@@ -1751,6 +1766,14 @@ pub fn slice_logical_items(
     bytes: &[u8],
     file_label: &str,
 ) -> Result<(Vec<LogicalItem>, Vec<(usize, CondDirective)>), PreprocError> {
+    slice_with_splices(bytes, file_label, &mut LiteralSplices::default())
+}
+
+pub(crate) fn slice_with_splices(
+    bytes: &[u8],
+    file_label: &str,
+    splices: &mut LiteralSplices,
+) -> Result<(Vec<LogicalItem>, Vec<(usize, CondDirective)>), PreprocError> {
     let def_file: Arc<str> = Arc::from(file_label);
     let mut cur = Phase2Cursor::new(bytes);
     let mut items: Vec<LogicalItem> = Vec::new();
@@ -1805,6 +1828,7 @@ pub fn slice_logical_items(
         items.push(LogicalItem::CodeTokens(current_code));
     }
 
+    *splices = cur.literal_splices;
     Ok((items, cond_dirs))
 }
 
@@ -1821,6 +1845,13 @@ fn parse_directive_line(
     };
 
     let Some(kw) = kw_tok.as_ident() else {
+        if matches!(kw_tok.kind, PpTokenKind::PpNumber(_)) {
+            let mut args = vec![kw_tok];
+            while let Some(t) = next_pp_token(cur, file, true, &mut hs, &mut hn)? {
+                args.push(t);
+            }
+            return Ok((DirectiveKind::LineMarker(args), None));
+        }
         return Ok((
             DirectiveKind::Unknown {
                 name: kw_tok.spelling().to_string(),
@@ -2217,7 +2248,7 @@ impl MacroExpander {
 
     #[inline]
     fn effective_line(phys_line: u32, line_delta: i64) -> u32 {
-        ((phys_line as i64) + line_delta).max(1) as u32
+        ((phys_line as i64) + line_delta).clamp(1, i64::from(u32::MAX)) as u32
     }
 
     /// Define a macro, emitting a non-fatal warning on non-benign redefinition.
@@ -3507,6 +3538,9 @@ pub fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
     if (ps == "%:" && cs.starts_with("%:"))
         || (ps == "->" && c_first == b'*')
         || (ps == "<=" && c_first == b'>')
+        // Preserve distinct tokens even for implementations recognizing
+        // all four bracket/brace digraphs (notably `<` followed by `::`).
+        || matches!((ps, c_first), ("<", b':' | b'%') | (":" | "%", b'>'))
     {
         return true;
     }
@@ -3520,6 +3554,20 @@ pub fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
     // Two alphanumeric/ident/number tokens or `Ident` + literal quote (`L` + `"a"` -> `L"a"`).
     if (is_ident_continue(p_last) || p_last == b'.')
         && (is_ident_continue(c_first) || c_first == b'.' || c_first == b'"' || c_first == b'\'')
+    {
+        return true;
+    }
+    // Keep actual C++ user-defined literal suffixes intact, but don't
+    // manufacture one by juxtaposing an expansion with an identifier or
+    // the encoding prefix of the next string.
+    if matches!(
+        prev.kind,
+        PpTokenKind::StringLit(_) | PpTokenKind::CharLit(_)
+    ) && is_ident_start(c_first)
+        && (!matches!(curr.kind, PpTokenKind::Ident(_))
+            || prev.file_id != curr.file_id
+            || prev.line != curr.line
+            || prev.col.checked_add(ps.len() as u32) != Some(curr.col))
     {
         return true;
     }
