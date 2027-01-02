@@ -59,8 +59,8 @@ impl MonoidClass {
         Self::Other,
     ];
 
-    /// Classify canonical monoids by `TypeId`. Only statistics use the name fallback for
-    /// frontend-local types and generic wrappers; kernel dispatch always requires an exact type.
+    /// Classify canonical monoids by `TypeId`. Only statistics use a name fallback for
+    /// generic wrappers; kernel dispatch always requires an exact type.
     pub fn of<M: 'static>() -> Self {
         let id = TypeId::of::<M>();
         if id == TypeId::of::<LexEndo16>() {
@@ -93,48 +93,29 @@ impl MonoidClass {
             "gpucc_algebra::lex::LexEndo16"
             | "gpucc_algebra::LexEndo16"
             | "gpucc_vk::monoid::LexEndo16" => Self::LexEndo16,
-            "gpucc_algebra::layout::AffineAlign"
-            | "gpucc_algebra::AffineAlign"
-            | "gpucc_ir::layout_euler::AffineAlign" => Self::AffineAlign,
-            "gpucc_algebra::dyck::BicyclicDyck"
-            | "gpucc_algebra::BicyclicDyck"
-            | "gpucc_ir::dyck::Bicyclic" => Self::Bicyclic,
-            "gpucc_algebra::dyck::ProductBicyclic"
-            | "gpucc_algebra::ProductBicyclic"
-            | "gpucc_ir::dyck::ProductBicyclic" => Self::ProductBicyclic,
+            "gpucc_algebra::layout::AffineAlign" | "gpucc_algebra::AffineAlign" => {
+                Self::AffineAlign
+            }
+            "gpucc_algebra::dyck::BicyclicDyck" | "gpucc_algebra::BicyclicDyck" => Self::Bicyclic,
+            "gpucc_algebra::dyck::ProductBicyclic" | "gpucc_algebra::ProductBicyclic" => {
+                Self::ProductBicyclic
+            }
             "gpucc_algebra::hash::PolyHashEndo64"
             | "gpucc_algebra::PolyHashEndo64"
             | "gpucc_vk::monoid::PolyHashEndo64" => Self::PolyHashEndo64,
-            "gpucc_algebra::layout::EulerMonoid"
-            | "gpucc_algebra::EulerMonoid"
-            | "gpucc_ir::layout_euler::EulerMonoid" => Self::EulerMonoid,
-            "gpucc_algebra::dyck::DyckMonoid"
-            | "gpucc_algebra::DyckMonoid"
-            | "gpucc_fe::dyck::DyckMonoid"
-            | "gpucc_ir::dyck::DyckMonoid" => Self::DyckMonoid,
-            "gpucc_algebra::liveness::LivenessTransfer"
-            | "gpucc_algebra::LivenessTransfer"
-            | "gpucc_ir::liveness::LivenessTransfer" => Self::LivenessTransfer,
-            "gpucc_algebra::ansv::MinAnsvKey"
-            | "gpucc_algebra::MinAnsvKey"
-            | "gpucc_fe::expr_ansv::MinAnsvKey"
-            | "gpucc_ir::expr_ansv::MinAnsvKey" => Self::MinAnsvKey,
-            "gpucc_ir::algebra::Opposite<gpucc_ir::liveness::LivenessTransfer>"
-            | "gpucc_algebra::Opposite<gpucc_algebra::liveness::LivenessTransfer>" => {
+            "gpucc_algebra::layout::EulerMonoid" | "gpucc_algebra::EulerMonoid" => {
+                Self::EulerMonoid
+            }
+            "gpucc_algebra::dyck::DyckMonoid" | "gpucc_algebra::DyckMonoid" => Self::DyckMonoid,
+            "gpucc_algebra::liveness::LivenessTransfer" | "gpucc_algebra::LivenessTransfer" => {
+                Self::LivenessTransfer
+            }
+            "gpucc_algebra::ansv::MinAnsvKey" | "gpucc_algebra::MinAnsvKey" => Self::MinAnsvKey,
+            "gpucc_algebra::Opposite<gpucc_algebra::liveness::LivenessTransfer>" => {
                 Self::OppositeLivenessTransfer
             }
-            other
-                if other.starts_with("gpucc_ir::algebra::FlaggedMonoid<")
-                    || other.starts_with("gpucc_algebra::FlaggedMonoid<") =>
-            {
-                Self::Flagged
-            }
-            other
-                if other.starts_with("gpucc_ir::algebra::Opposite<")
-                    || other.starts_with("gpucc_algebra::Opposite<") =>
-            {
-                Self::Opposite
-            }
+            other if other.starts_with("gpucc_algebra::FlaggedMonoid<") => Self::Flagged,
+            other if other.starts_with("gpucc_algebra::Opposite<") => Self::Opposite,
             _ => Self::Other,
         }
     }
@@ -543,23 +524,17 @@ mod tests {
     }
 
     #[test]
-    fn cpu_only_frontend_monoids_share_their_statistics_classes() {
+    fn cpu_only_frontend_monoids_use_the_shared_algebra_types() {
         assert_eq!(MonoidClass::of::<DyckMonoid>(), MonoidClass::DyckMonoid);
         assert_eq!(MonoidClass::of::<MinAnsvKey>(), MonoidClass::MinAnsvKey);
-        for name in [
-            std::any::type_name::<DyckMonoid>(),
-            "gpucc_fe::dyck::DyckMonoid",
-            "gpucc_ir::dyck::DyckMonoid",
-        ] {
-            assert_eq!(MonoidClass::from_type_name(name), MonoidClass::DyckMonoid);
-        }
-        for name in [
-            std::any::type_name::<MinAnsvKey>(),
-            "gpucc_fe::expr_ansv::MinAnsvKey",
-            "gpucc_ir::expr_ansv::MinAnsvKey",
-        ] {
-            assert_eq!(MonoidClass::from_type_name(name), MonoidClass::MinAnsvKey);
-        }
+        assert_eq!(
+            MonoidClass::from_type_name(std::any::type_name::<DyckMonoid>()),
+            MonoidClass::DyckMonoid
+        );
+        assert_eq!(
+            MonoidClass::from_type_name(std::any::type_name::<MinAnsvKey>()),
+            MonoidClass::MinAnsvKey
+        );
     }
 
     #[test]

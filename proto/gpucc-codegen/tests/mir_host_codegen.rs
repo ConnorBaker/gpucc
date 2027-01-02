@@ -11,7 +11,8 @@ use gpucc_ehframe::{lsda::ParsedLsda, parse_eh_frame};
 use gpucc_fe::compile_pipeline;
 use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{
-    MirBlock, MirInst, MirOp, MirStackSlot, MirType, NO_VREG, compute_mir_liveness,
+    HOST_INLINE_ASM_STUB_PREFIX, MirBlock, MirInst, MirOp, MirStackSlot, MirType, NO_VREG,
+    compute_mir_liveness,
 };
 use rayon::ThreadPoolBuilder;
 
@@ -326,5 +327,102 @@ fn cmp_branch_fusion_materializes_the_result_only_when_live_in_a_successor() {
         };
         assert!(materializes(".text.live"), "{target:?}");
         assert!(!materializes(".text.dead"), "{target:?}");
+    }
+}
+
+#[test]
+fn mir_only_cuda_launch_and_inline_asm_share_one_host_object() {
+    // No __constant__ declaration: only the launch flag can select CUDA host emission.
+    let src = r#"
+        __global__ void k(int *p) { *p = 1; }
+        void launch(int *p, int grid, int block, void *stream) {
+            asm volatile("nop" : "+&r"(grid) : "r"(block) : "memory", "cc");
+            k<<<grid, block, 128, stream>>>(p);
+        }
+    "#;
+    let p = compile_pipeline(&[("launch.cu", src)], &SequentialBackend)
+        .unwrap()
+        .into_mir_pipeline();
+    assert!(p.split.host.has_cuda_launches);
+    assert!(!p.split.device.has_cuda_launches);
+    assert!(p.split.device.const_vars.is_empty());
+    let asm = &p.split.host.funcs[0].inline_asms[0];
+    assert_eq!(asm.output_constraints, ["+&r"]);
+    assert_eq!(asm.output_is_readwrite, [true]);
+    assert_eq!(asm.input_constraints, ["r"]);
+    assert_eq!(asm.clobbers, ["memory", "cc"]);
+    for (target, _) in TARGETS {
+        let elf = common::parse_elf64(&emit_target_artifact(&p, target).unwrap());
+        let helper = elf
+            .symbols
+            .iter()
+            .find(|s| s.name.starts_with(HOST_INLINE_ASM_STUB_PREFIX))
+            .unwrap();
+        assert_eq!(helper.bind, common::STB_LOCAL);
+        assert_ne!(helper.shndx, common::SHN_UNDEF);
+        assert!(elf.defined_symbol("k").is_some());
+        for name in [
+            "__cudaPushCallConfiguration",
+            "__cudaPopCallConfiguration",
+            "cudaLaunchKernel",
+            "__cudaRegisterFunction",
+            "atexit",
+            "__cudaUnregisterFatBinary",
+        ] {
+            assert!(elf.has_reloc_against(name), "{target:?}: missing {name}");
+        }
+        assert!(
+            elf.relocs
+                .iter()
+                .any(|r| r.section == ".rela.init_array"
+                    && r.symbol.starts_with("__cuda_module_ctor"))
+        );
+        assert!(!elf.has_symbol("__cudaRegisterVar"));
+    }
+}
+
+#[test]
+fn mir_only_constant_registration_distinguishes_definitions_from_externs() {
+    // No launches or kernels: only the device constant metadata can request registration.
+    let src = "__constant__ int lut[2] = {7, -3}; extern __constant__ int remote[4];";
+    let p = compile_pipeline(&[("lut.cu", src)], &SequentialBackend)
+        .unwrap()
+        .into_mir_pipeline();
+    assert!(!p.split.host.has_cuda_launches);
+    assert!(p.split.host.const_vars.is_empty());
+    assert_eq!(p.split.device.const_vars.len(), 2);
+    let cfg = gpucc_ir::cuda_abi::CudaAbiConfig {
+        rdc: true,
+        module_id: "_lut".into(),
+        ..Default::default()
+    };
+    for (target, _) in TARGETS {
+        let local = emit_target_artifact(&p, target).unwrap();
+        let rdc =
+            gpucc_codegen::emit_cuda_host_elf(&p, target, &cfg, false, &SequentialBackend).unwrap();
+        for (obj, binding) in [(&local, common::STB_LOCAL), (&rdc, common::STB_GLOBAL)] {
+            let elf = common::parse_elf64(obj);
+            let shadow = elf.defined_symbol("lut").unwrap();
+            assert_eq!(shadow.bind, binding);
+            assert_eq!(shadow.size, 8);
+            let offset = elf.sections[shadow.shndx as usize].offset + shadow.value as usize;
+            let expected = [7_i32.to_le_bytes(), (-3_i32).to_le_bytes()].concat();
+            assert_eq!(&obj[offset..offset + 8], expected);
+            assert!(elf.defined_symbol("remote").is_none());
+            assert_eq!(
+                elf.relocs
+                    .iter()
+                    .filter(|r| r.symbol == "__cudaRegisterVar")
+                    .count(),
+                1
+            );
+            assert!(!elf.has_symbol("__cudaRegisterFunction"));
+            assert_eq!(elf.has_section(".init_array"), binding == common::STB_LOCAL);
+            assert_eq!(
+                elf.defined_symbol("__gpucc_register_rdc_lut")
+                    .map(|s| s.bind),
+                (binding == common::STB_GLOBAL).then_some(common::STB_GLOBAL)
+            );
+        }
     }
 }

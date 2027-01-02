@@ -41,7 +41,6 @@ pub const NIX_NVLINK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/nvlink";
 pub const NIX_CUDART_LIBDIR: &str =
     "/nix/store/apv40pd7j1dzs1m7yzfs2zhhkm35sd6l-cuda13.5-cuda_cudart-13.5.76/lib";
-pub const HOST_DRIVER_LIBDIR: &str = "/usr/lib/aarch64-linux-gnu";
 
 /// `true` inside a pure Nix `checkPhase` (`nix/gpucc-proto.nix` exports `GPUCC_PURE_SANDBOX=1`).
 pub fn pure_sandbox() -> bool {
@@ -211,7 +210,9 @@ pub fn link_cudart_and_run(live: &LiveGb10, objs: &[&Path], exe: &Path) -> RunOu
     let extra = vec![
         format!("-L{libdir}"),
         "-lcudart".to_string(),
-        format!("-Wl,-rpath,{libdir}:{HOST_DRIVER_LIBDIR}"),
+        // Never put the host's entire driver directory ahead of the compiler's libc.
+        // libcudart dlopens libcuda using its own search path, not this RUNPATH.
+        format!("-Wl,-rpath,{libdir}"),
     ];
     gcc_link_and_run(&live.gcc, objs, &extra, exe)
 }

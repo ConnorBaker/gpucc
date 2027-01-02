@@ -562,8 +562,11 @@ fn mir_alone_preserves_inline_asm_constraints_and_clobbers() {
         assert_eq!(asm.output_constraints, [output]);
         assert_eq!(asm.input_constraints, [input]);
         assert_eq!(asm.clobbers, [clobber]);
-        let error = gpucc_codegen::codegen_aarch64::emit_aarch64_elf_with_options(host, false)
-            .unwrap_err();
-        assert!(error.contains(diagnostic), "{error}");
+        for error in [
+            gpucc_codegen::codegen_aarch64::emit_aarch64_elf(host).unwrap_err(),
+            gpucc_codegen::codegen_x86_64::emit_x86_64_elf(host).unwrap_err(),
+        ] {
+            assert!(error.contains(diagnostic), "{error}");
+        }
     }
 }
