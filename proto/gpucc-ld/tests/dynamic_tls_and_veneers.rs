@@ -1266,6 +1266,9 @@ far_callee:
 
         let libc_dir = libc_so.parent().unwrap().to_path_buf();
         let gcc_dir = libgcc_s_so.parent().unwrap().to_path_buf();
+        // `libgcc_s.so` is a GROUP script referencing -lgcc. Nix puts the static
+        // archive and the shared runtime in separate store outputs.
+        let gcc_archive = gcc_print_file("libgcc.a");
 
         // 1. Build `sub/libnosoname.so` WITHOUT `-soname` -> `DT_NEEDED` MUST fall back to basename `"libnosoname.so"`!
         let sub_dir = dir.join("sub");
@@ -1334,6 +1337,8 @@ int main(void) {
                 dir.to_str().unwrap(),
                 "-L",
                 gcc_dir.to_str().unwrap(),
+                "-L",
+                gcc_archive.parent().unwrap().to_str().unwrap(),
                 "-L",
                 libc_dir.to_str().unwrap(),
                 "-lwrapped",

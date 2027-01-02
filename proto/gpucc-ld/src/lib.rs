@@ -6,8 +6,8 @@
 //!    (`GROUP`, `INPUT`, `AS_NEEDED`) parsing into flat Structure-of-Arrays (SoA) tables.
 //! 2. **Algebraic Semilattice Symbol Resolution (`sym_resolve`)**: Strictly associative,
 //!    commutative, and idempotent `SymResolution` join-semilattice (`StrongDef`, `CommonDef`,
-//!    `WeakDef`, `SharedDef`, `LazyArchiveMember`, `Undefined`, `WeakUndefined`) with segmented
-//!    reduction and bulk-synchronous fixed-point `.a` archive extraction.
+//!    `WeakDef`, `SharedDef`, `LazyArchiveMember`, `Undefined`, `WeakUndefined`) with sharded
+//!    reduction and incremental, bulk-synchronous `.a` archive extraction.
 //! 3. **Parallel Frontier BFS `--gc-sections`, COMDAT & 128-Bit Merkle ICF (`gc_icf`)**:
 //!    `GRP_COMDAT` group deduplication, reachability pruning preserving `.init_array`/`.fini_array`
 //!    and `.nv_fatbin`/`.gpu_ptx`, `SHF_MERGE | SHF_STRINGS` string literal deduplication, and

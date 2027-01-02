@@ -2,7 +2,7 @@
 //!
 //! Models ELF64 global symbol binding explicitly as a **Bounded Join-Semilattice**
 //! `(SymResolution, join, Bottom)`. Because `join` is strictly associative, commutative,
-//! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel segmented
+//! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel hash-sharded
 //! reduction produces bit-identical symbol tables regardless of thread count or scheduling.
 
 use rayon::prelude::*;
@@ -245,81 +245,15 @@ pub struct GlobalSymTable {
 /// keeping the group from the lowest `(obj_id, group_orig_shndx)` and marking
 /// duplicate member sections `discarded = true`.
 pub fn deduplicate_active_comdats(store: &mut ColumnarStore) -> usize {
-    for d in &mut store.secs.discarded {
-        *d = false;
-    }
-    let mut winners: FxHashMap<&str, (u32, u32, usize)> = FxHashMap::default();
-    for (idx, cg) in store.comdat_groups.iter().enumerate() {
-        if !store.objs.active[cg.obj_id as usize] {
-            continue;
-        }
-        let key = (cg.obj_id, cg.group_orig_shndx);
-        match winners.get(cg.signature.as_str()) {
-            None => {
-                winners.insert(cg.signature.as_str(), (key.0, key.1, idx));
-            }
-            Some(&(w_obj, w_sh, _)) => {
-                if key < (w_obj, w_sh) {
-                    winners.insert(cg.signature.as_str(), (key.0, key.1, idx));
-                }
-            }
+    store.secs.discarded.fill(false);
+    let mut groups = Comdats::default();
+    groups.index(store);
+    for obj in 0..store.objs.len() {
+        if store.objs.active[obj] {
+            groups.activate(store, obj, |_| {});
         }
     }
-
-    let mut discarded_groups = 0usize;
-    for (idx, cg) in store.comdat_groups.iter().enumerate() {
-        if !store.objs.active[cg.obj_id as usize] {
-            continue;
-        }
-        if let Some(&(_, _, winner_idx)) = winners.get(cg.signature.as_str()) {
-            if idx != winner_idx {
-                discarded_groups += 1;
-                for &sec_id in &cg.member_sec_ids {
-                    store.secs.discarded[sec_id as usize] = true;
-                }
-            }
-        }
-    }
-    discarded_groups
-}
-
-/// Bind explicitly versioned references to this link's own default-version definitions: once
-/// an active object defines `foo@@VER` (stored under the name `foo`), an undefined `foo@VER`
-/// in any active object means that very definition, so the reference is renamed to `foo`.
-/// (A reference to a non-default `foo@VER` definition, or to a shared library's `foo@VER`,
-/// already matches by its qualified name.)
-fn bind_refs_to_default_versions(store: &mut ColumnarStore) {
-    let defaults: FxHashSet<(String, String)> = store
-        .sym_versions
-        .iter()
-        .filter(|&(&sym_id, ver)| {
-            ver.is_default && store.objs.active[store.syms.obj_id[sym_id as usize] as usize]
-        })
-        .map(|(&sym_id, ver)| (store.syms.name[sym_id as usize].clone(), ver.version.clone()))
-        .collect();
-    if defaults.is_empty() {
-        return;
-    }
-    for obj_id in 0..store.objs.len() {
-        if !store.objs.active[obj_id] {
-            continue;
-        }
-        let (sym_start, sym_end) = store.objs.sym_range[obj_id];
-        for sym_id in sym_start..sym_end {
-            let si = sym_id as usize;
-            if store.syms.st_shndx[si] != SHN_UNDEF || store.syms.st_bind[si] == STB_LOCAL {
-                continue;
-            }
-            let Some((base, version, _)) = split_versioned_name(&store.syms.name[si]) else {
-                continue;
-            };
-            if defaults.contains(&(base.to_string(), version.to_string())) {
-                let base = base.to_string();
-                store.syms.name_hash_128[si] = hash128_bytes(base.as_bytes());
-                store.syms.name[si] = base;
-            }
-        }
-    }
+    groups.discarded_groups
 }
 
 /// Candidate row for `(name_hash_128, sym_name, candidate)` segmented reduction.
@@ -330,76 +264,429 @@ pub struct SymCandidate<'a> {
     pub candidate: SymResolution,
 }
 
-/// Perform parallel segmented sort + semilattice reduction over a stream of `SymCandidate`s.
-pub fn segmented_reduce_candidates(mut candidates: Vec<SymCandidate<'_>>) -> Vec<ResolvedSymbol> {
+const SHARDS: usize = 64;
+
+#[inline]
+fn shard(hash: u128) -> usize {
+    (hash as usize) & (SHARDS - 1)
+}
+
+fn sort_symbols(entries: &mut [ResolvedSymbol]) {
+    // Only the distinct keys are sorted, once. Never use the hash alone for equality.
+    entries.par_sort_unstable_by(|a, b| {
+        a.name_hash_128
+            .cmp(&b.name_hash_128)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Reduce arbitrary candidate streams with the same sharding and final order as the linker.
+pub fn segmented_reduce_candidates(candidates: Vec<SymCandidate<'_>>) -> Vec<ResolvedSymbol> {
     if candidates.is_empty() {
         return Vec::new();
     }
-
-    // Sort purely by `(name_hash_128, name)` — candidate ordering within a segment is irrelevant
-    // because `SymResolution::join` is associative and commutative!
-    candidates.sort_unstable_by(|a, b| {
-        a.name_hash_128
-            .cmp(&b.name_hash_128)
-            .then_with(|| a.name.cmp(b.name))
-    });
-
-    let n = candidates.len();
-    let n_threads = rayon::current_num_threads().clamp(1, 16);
-    if n_threads <= 1 || n < 512 {
-        return reduce_segment_slice(&candidates);
-    }
-
-    let mut boundaries = Vec::with_capacity(n_threads + 1);
-    boundaries.push(0usize);
-    let target_step = n.div_ceil(n_threads);
-    let mut cur = target_step;
-    while cur < n {
-        while cur < n
-            && candidates[cur - 1].name_hash_128 == candidates[cur].name_hash_128
-            && candidates[cur - 1].name == candidates[cur].name
-        {
-            cur += 1;
-        }
-        if cur < n {
-            boundaries.push(cur);
-            cur = (cur + target_step).min(n);
-        }
-    }
-    boundaries.push(n);
-
-    let part_outputs: Vec<Vec<ResolvedSymbol>> = boundaries
-        .par_windows(2)
-        .map(|w| reduce_segment_slice(&candidates[w[0]..w[1]]))
+    let groups: Vec<[Vec<_>; SHARDS]> = candidates
+        .par_chunks(4096)
+        .map(|chunk| {
+            let mut parts = std::array::from_fn(|_| Vec::new());
+            for c in chunk {
+                parts[shard(c.name_hash_128)].push(c);
+            }
+            parts
+        })
         .collect();
-
-    let total_syms: usize = part_outputs.iter().map(|v| v.len()).sum();
-    let mut merged = Vec::with_capacity(total_syms);
-    for part in part_outputs {
-        merged.extend(part);
-    }
-    merged
+    let mut entries: Vec<_> = (0..SHARDS)
+        .into_par_iter()
+        .flat_map_iter(|bucket| {
+            let mut map = FxHashMap::default();
+            for c in groups.iter().flat_map(|part| &part[bucket]) {
+                let acc = map
+                    .entry((c.name_hash_128, c.name))
+                    .or_insert(SymResolution::Bottom);
+                *acc = acc.join(&c.candidate);
+            }
+            map.into_iter()
+                .map(|((name_hash_128, name), resolution)| ResolvedSymbol {
+                    name_hash_128,
+                    name: name.to_owned(),
+                    resolution,
+                })
+        })
+        .collect();
+    sort_symbols(&mut entries);
+    entries
 }
 
-fn reduce_segment_slice(slice: &[SymCandidate<'_>]) -> Vec<ResolvedSymbol> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < slice.len() {
-        let h = slice[i].name_hash_128;
-        let name = slice[i].name;
-        let mut acc = slice[i].candidate;
-        i += 1;
-        while i < slice.len() && slice[i].name_hash_128 == h && slice[i].name == name {
-            acc = acc.join(&slice[i].candidate);
-            i += 1;
+/// The ordinary object contribution is monotone. Only definitions in COMDAT groups,
+/// weak references from discardable sections, and references awaiting a default
+/// version can disappear. Keep those rows by ID, not by a borrow across `.a` appends.
+struct Folded {
+    hash: u128,
+    permanent: SymResolution,
+    conditional: Vec<u32>,
+}
+
+impl Folded {
+    fn new(hash: u128) -> Self {
+        Self {
+            hash,
+            permanent: SymResolution::Bottom,
+            conditional: Vec::new(),
         }
-        out.push(ResolvedSymbol {
-            name: name.to_string(),
-            name_hash_128: h,
-            resolution: acc,
-        });
     }
-    out
+
+    fn resolution(
+        &self,
+        name: &str,
+        store: &ColumnarStore,
+        active: &ActiveInputs,
+    ) -> SymResolution {
+        let mut result = self.permanent;
+        // A live foo@@VER already satisfies foo@VER references. Suppress only
+        // those references, never independent definitions of the qualified name.
+        let redirected = !self.conditional.is_empty() && active.live_default(store, name).is_some();
+        for &id in &self.conditional {
+            let si = id as usize;
+            if redirected && store.syms.st_shndx[si] == SHN_UNDEF {
+                continue;
+            }
+            if active.visible(store, si) {
+                result = result.join(&object_candidate(store, si));
+            }
+        }
+        result
+    }
+}
+
+type SymbolShards = [FxHashMap<String, Folded>; SHARDS];
+
+fn object_candidate(store: &ColumnarStore, si: usize) -> SymResolution {
+    let syms = &store.syms;
+    let obj_id = syms.obj_id[si];
+    let bind = syms.st_bind[si];
+    let shndx = syms.st_shndx[si];
+    if shndx == SHN_UNDEF {
+        if bind == STB_WEAK {
+            SymResolution::WeakUndefined { ref_obj: obj_id }
+        } else {
+            SymResolution::Undefined { ref_obj: obj_id }
+        }
+    } else if shndx == SHN_COMMON || syms.st_type[si] == STT_COMMON {
+        SymResolution::CommonDef {
+            max_size: syms.st_size[si],
+            max_align: normalize_pow2_align(syms.st_value[si].max(1)),
+            min_obj: obj_id,
+        }
+    } else {
+        let def = DefInfo {
+            obj_id,
+            orig_shndx: syms.sec_id[si]
+                .map(|sid| store.secs.orig_shndx[sid as usize])
+                .unwrap_or(shndx as u32),
+            sec_id: syms.sec_id[si],
+            value: syms.st_value[si],
+            size: syms.st_size[si],
+            st_type: syms.st_type[si],
+            st_other: syms.st_other[si],
+        };
+        if bind == STB_WEAK {
+            SymResolution::WeakDef(def)
+        } else {
+            SymResolution::StrongDef(def)
+        }
+    }
+}
+
+/// A group can only move from live to discarded. New groups can have *lower*
+/// object IDs, e.g. extracting an earlier archive member in a --start-group.
+#[derive(Default)]
+struct Comdats {
+    groups_by_obj: FxHashMap<u32, Vec<usize>>,
+    indexed_groups: usize,
+    winners: FxHashMap<String, usize>,
+    discarded_groups: usize,
+    displaced: bool,
+    grouped: Vec<bool>,
+}
+
+impl Comdats {
+    fn index(&mut self, store: &ColumnarStore) {
+        // Eager groups already exist at ingestion; lazy groups are appended in batches.
+        for idx in self.indexed_groups..store.comdat_groups.len() {
+            let obj = store.comdat_groups[idx].obj_id;
+            self.groups_by_obj.entry(obj).or_default().push(idx);
+        }
+        self.indexed_groups = store.comdat_groups.len();
+        self.grouped.resize(store.secs.len(), false);
+    }
+
+    fn activate(&mut self, store: &mut ColumnarStore, obj: usize, mut discard: impl FnMut(usize)) {
+        let Some(groups) = self.groups_by_obj.remove(&(obj as u32)) else {
+            return;
+        };
+        for idx in groups {
+            let group = &store.comdat_groups[idx];
+            for &sec in &group.member_sec_ids {
+                self.grouped[sec as usize] = true;
+            }
+            let Some(winner) = self.winners.get_mut(&group.signature) else {
+                self.winners.insert(group.signature.clone(), idx);
+                continue;
+            };
+            let old = &store.comdat_groups[*winner];
+            let loser =
+                if (group.obj_id, group.group_orig_shndx) < (old.obj_id, old.group_orig_shndx) {
+                    self.displaced = true;
+                    *winner = idx;
+                    old
+                } else {
+                    group
+                };
+            self.discarded_groups += 1;
+            for &sec in &loser.member_sec_ids {
+                let sec = sec as usize;
+                if !std::mem::replace(&mut store.secs.discarded[sec], true) {
+                    discard(sec);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveInputs {
+    comdats: Comdats,
+    new_demands: Vec<u32>,
+    // Multiple live sections can refer to the same weak undefined. A lower-ID
+    // COMDAT winner can remove one or all of these references.
+    sym_referenced: Vec<u32>,
+    defaults: FxHashMap<String, Vec<u32>>,
+    qualified_refs: Vec<u32>,
+}
+
+impl ActiveInputs {
+    fn visible(&self, store: &ColumnarStore, si: usize) -> bool {
+        if let Some(sec) = store.syms.sec_id[si] {
+            return !store.secs.discarded[sec as usize];
+        }
+        store.syms.st_shndx[si] != SHN_UNDEF
+            || store.syms.st_bind[si] != STB_WEAK
+            || self.sym_referenced[si] != 0
+    }
+
+    fn activate(&mut self, store: &mut ColumnarStore, objects: &[usize]) {
+        self.comdats.index(store);
+        self.sym_referenced.resize(store.syms.len(), 0);
+        let mut discarded = Vec::new();
+        for &obj in objects {
+            // Only allocatable sections make weak references live. Strong undefined
+            // `.symtab` entries demand archive extraction even without a relocation.
+            let (start, end) = store.objs.sec_range[obj];
+            for sec in start as usize..end as usize {
+                if store.secs.sh_flags[sec] & SHF_ALLOC != 0 {
+                    let (start, end) = store.secs.reloc_range[sec];
+                    for &sym in &store.relocs.sym_id[start as usize..end as usize] {
+                        self.sym_referenced[sym as usize] += 1;
+                    }
+                }
+            }
+            self.comdats.activate(store, obj, |sec| discarded.push(sec));
+        }
+        for sec in discarded {
+            if store.secs.sh_flags[sec] & SHF_ALLOC != 0 {
+                let (start, end) = store.secs.reloc_range[sec];
+                for &sym in &store.relocs.sym_id[start as usize..end as usize] {
+                    self.sym_referenced[sym as usize] -= 1;
+                }
+            }
+        }
+    }
+
+    // COMDAT displacement can revoke a default even after it satisfied a reference.
+    // Keep the reference in its original shard until all extractions are final.
+    fn live_default(&self, store: &ColumnarStore, name: &str) -> Option<usize> {
+        self.defaults
+            .get(name)?
+            .iter()
+            .map(|&id| id as usize)
+            .find(|&si| self.visible(store, si))
+    }
+
+    fn bind_versions(&self, store: &mut ColumnarStore) {
+        for &id in &self.qualified_refs {
+            let si = id as usize;
+            if let Some(di) = self.live_default(store, &store.syms.name[si]) {
+                store.syms.name[si] = store.syms.name[di].clone();
+                store.syms.name_hash_128[si] = store.syms.name_hash_128[di];
+            }
+        }
+    }
+
+    fn join_delta(
+        &mut self,
+        store: &mut ColumnarStore,
+        objects: &[usize],
+        shards: &mut SymbolShards,
+    ) {
+        self.comdats.displaced = false;
+        self.new_demands.clear();
+        if objects.is_empty() {
+            return;
+        }
+        self.activate(store, objects);
+        // Each worker partitions compact symbol IDs, not full `SymResolution` copies.
+        let chunk = objects.len().div_ceil(rayon::current_num_threads() * 2);
+        let mut parts: Vec<_> = objects
+            .par_chunks(chunk)
+            .map(|objs| Partition::scan(store, objs))
+            .collect();
+
+        for part in &mut parts {
+            self.new_demands.append(&mut part.strong_refs);
+            self.qualified_refs.append(&mut part.qualified_refs);
+            for &id in &part.defaults {
+                if !self.visible(store, id as usize) {
+                    continue;
+                }
+                let ver = &store.sym_versions[&id].version;
+                let key = format!("{}@{ver}", store.syms.name[id as usize]);
+                self.defaults.entry(key).or_default().push(id);
+            }
+        }
+
+        let fold = |(bucket, symbols): (usize, &mut FxHashMap<String, Folded>)| {
+            let count: usize = parts.iter().map(|part| part.rows[bucket].len()).sum();
+            // A conservative initial reservation avoids repeated full-map growth
+            // without sizing long-lived tables for every duplicate occurrence.
+            if symbols.is_empty() {
+                symbols.reserve(count.min(512));
+            }
+            for &id in parts.iter().flat_map(|part| &part.rows[bucket]) {
+                let si = id as usize;
+                if !self.visible(store, si) {
+                    continue;
+                }
+                let name = &store.syms.name[si];
+                let value = match symbols.get_mut(name) {
+                    Some(v) => v,
+                    None => symbols
+                        .entry(name.clone())
+                        .or_insert_with(|| Folded::new(store.syms.name_hash_128[si])),
+                };
+                if store.syms.sec_id[si].is_some_and(|s| self.comdats.grouped[s as usize])
+                    || (store.syms.st_shndx[si] == SHN_UNDEF
+                        && (name.contains('@')
+                            || (store.syms.st_bind[si] == STB_WEAK
+                                && !self.comdats.winners.is_empty())))
+                {
+                    value.conditional.push(id);
+                } else {
+                    value.permanent = value.permanent.join(&object_candidate(store, si));
+                }
+            }
+        };
+        // Do not wake the entire pool on each single-symbol link in an archive chain.
+        if parts
+            .iter()
+            .flat_map(|part| &part.rows)
+            .map(Vec::len)
+            .sum::<usize>()
+            < 512
+        {
+            shards.iter_mut().enumerate().for_each(fold);
+        } else {
+            shards.par_iter_mut().enumerate().for_each(fold);
+        }
+    }
+}
+
+struct Partition {
+    rows: [Vec<u32>; SHARDS],
+    defaults: Vec<u32>,
+    qualified_refs: Vec<u32>,
+    strong_refs: Vec<u32>,
+}
+
+impl Partition {
+    fn scan(store: &ColumnarStore, objects: &[usize]) -> Self {
+        let mut part = Self {
+            rows: std::array::from_fn(|_| Vec::new()),
+            defaults: Vec::new(),
+            qualified_refs: Vec::new(),
+            strong_refs: Vec::new(),
+        };
+        for &obj in objects {
+            let (start, end) = store.objs.sym_range[obj];
+            for id in start..end {
+                let si = id as usize;
+                if store.syms.st_bind[si] == STB_LOCAL || store.syms.name[si].is_empty() {
+                    continue;
+                }
+                if store.syms.st_shndx[si] == SHN_UNDEF {
+                    if store.syms.st_bind[si] != STB_WEAK {
+                        part.strong_refs.push(id);
+                    }
+                    if split_versioned_name(&store.syms.name[si]).is_some() {
+                        part.qualified_refs.push(id);
+                    }
+                }
+                if !store.sym_versions.is_empty()
+                    && store.sym_versions.get(&id).is_some_and(|v| v.is_default)
+                {
+                    part.defaults.push(id);
+                }
+                part.rows[shard(store.syms.name_hash_128[si])].push(id);
+            }
+        }
+        part
+    }
+}
+
+/// Archive and DSO offers are positional, not permanent lattice elements. Only consult
+/// them for names not already satisfied by the join of active object definitions.
+fn demanded_member(
+    store: &ColumnarStore,
+    active: &ActiveInputs,
+    shards: &SymbolShards,
+    shared: &FxHashMap<String, SharedDefInfo>,
+    init_fini: &FxHashSet<String>,
+    stage: u32,
+    offers: &[usize],
+) -> Option<(u32, u32)> {
+    let first = &store.lazy_archive_syms[offers[0]];
+    let name = &first.name;
+    let resolution = shards[shard(first.name_hash_128)]
+        .get(name)
+        .map_or(SymResolution::Bottom, |v| v.resolution(name, store, active));
+    match resolution {
+        SymResolution::Undefined { .. } => (),
+        SymResolution::Bottom | SymResolution::WeakUndefined { .. } if init_fini.contains(name) => {
+            ()
+        }
+        _ => return None,
+    }
+    let mut earliest_lazy_order = u32::MAX;
+    let mut member = None;
+    for &idx in offers {
+        let lazy = &store.lazy_archive_syms[idx];
+        if !store.objs.active[lazy.obj_id as usize] {
+            earliest_lazy_order = earliest_lazy_order.min(lazy.cli_order);
+            let key = (lazy.archive_id, lazy.member_id);
+            member = Some(member.map_or(key, |prev| key.min(prev)));
+        }
+    }
+    // -init/-fini alone do not constitute a reference for DSO binding.
+    if resolution != SymResolution::Bottom
+        && let Some(def) = shared.get(name)
+        && store
+            .dso_stages
+            .get(def.dso_id as usize)
+            .is_none_or(|&ds| ds <= stage)
+        && def.cli_order <= earliest_lazy_order
+    {
+        return None;
+    }
+    member
 }
 
 /// Run bulk-synchronous iterative `.a` archive extraction + semilattice global symbol resolution
@@ -428,317 +715,183 @@ pub fn resolve_symbols_with_policy(
     demand_entry_symbol: bool,
     allow_multiple_definition: bool,
 ) -> Result<GlobalSymTable, LinkError> {
-    let entry_hash = hash128_bytes(entry_symbol.as_bytes());
-    let extern_roots: Vec<(String, u128)> = store
+    let mut shards: SymbolShards = std::array::from_fn(|_| FxHashMap::default());
+    let mut active = ActiveInputs::default();
+    store.secs.discarded.fill(false);
+    let mut archive_rounds = 0;
+    let mut extracted_archive_members = 0;
+    // The entry point and -u / EXTERN roots demand extraction even without relocations.
+    for name in store
         .extern_syms
         .iter()
+        .map(String::as_str)
+        .chain(demand_entry_symbol.then_some(entry_symbol))
         .filter(|s| !s.is_empty())
-        .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
-        .collect();
-    let init_fini_set: FxHashSet<String> = store
+    {
+        let hash = hash128_bytes(name.as_bytes());
+        let root = shards[shard(hash)]
+            .entry(name.to_owned())
+            .or_insert_with(|| Folded::new(hash));
+        root.permanent = SymResolution::Undefined { ref_obj: 0 };
+    }
+    let init_fini: FxHashSet<_> = store
         .init_fini_syms
         .iter()
         .filter(|s| !s.is_empty())
         .cloned()
         .collect();
-    let mut archive_rounds = 0usize;
-    let mut extracted_archive_members = 0usize;
 
-    let run_one_round = |store: &mut ColumnarStore,
-                         active_lazy_stage: Option<u32>,
-                         max_dso_stage: u32|
-     -> (Vec<ResolvedSymbol>, usize) {
-        let discarded_comdats = deduplicate_active_comdats(store);
-        bind_refs_to_default_versions(store);
+    // The lowest CLI order also has the earliest stage. If it yields to a lazy offer,
+    // all later DSOs must yield as well (including inside --start-group).
+    let mut shared = FxHashMap::default();
+    for sym in &store.shared_syms {
+        let def = SharedDefInfo {
+            cli_order: sym.cli_order,
+            dso_id: sym.dso_id,
+            st_type: sym.st_type,
+            st_bind: sym.st_bind,
+            size: sym.st_size,
+        };
+        let entry = shared.entry(sym.name.clone()).or_insert(def);
+        *entry = (*entry).min(def);
+    }
 
-        // Mark which `sym_id`s are actually referenced by at least one relocation in an active,
-        // non-COMDAT-discarded, allocatable (`SHF_ALLOC`) section (`kklemon/gpucc` Issue #11 +
-        // ignore relocations from non-alloc `.debug_*` sections!).
-        let mut sym_referenced = vec![false; store.syms.len()];
-        for sec_id in 0..store.secs.len() {
-            let obj_id = store.secs.obj_id[sec_id] as usize;
-            if !store.objs.active[obj_id] || store.secs.discarded[sec_id] {
-                continue;
-            }
-            if (store.secs.sh_flags[sec_id] & SHF_ALLOC) == 0 {
-                continue;
-            }
-            let (r_start, r_end) = store.secs.reloc_range[sec_id];
-            for rel_id in r_start..r_end {
-                let target_sym = store.relocs.sym_id[rel_id as usize] as usize;
-                sym_referenced[target_sym] = true;
+    // Group lazy offers by positional stage and full name. A single stage can
+    // contain multiple archives and DSOs inside --start-group / GROUP(...).
+    let mut stages = std::collections::BTreeMap::<u32, FxHashMap<String, Vec<usize>>>::new();
+    if !store.lazy_archive_syms.is_empty() {
+        for &stage in store.archive_stages.iter().flatten() {
+            stages.entry(stage).or_default();
+        }
+        for (idx, lazy) in store.lazy_archive_syms.iter().enumerate() {
+            if let Some(&Some(stage)) = store.archive_stages.get(lazy.archive_id as usize) {
+                stages
+                    .entry(stage)
+                    .or_default()
+                    .entry(lazy.name.clone())
+                    .or_default()
+                    .push(idx);
             }
         }
+    }
 
-        let reduced = {
-            let mut candidates: Vec<SymCandidate<'_>> = Vec::with_capacity(
-                store.syms.len() / 2 + store.lazy_archive_syms.len() / 4 + 4,
-            );
-            let mut referenced_undef_names: FxHashSet<&str> = FxHashSet::default();
-            let mut strong_undef_names: FxHashSet<&str> = FxHashSet::default();
-
-            // Seed entry symbol (`_start` / `-e <sym>`) and `-u` / `EXTERN(...)` roots so
-            // archives providing them are automatically extracted when visited.
-            if demand_entry_symbol && !entry_symbol.is_empty() {
-                referenced_undef_names.insert(entry_symbol);
-                strong_undef_names.insert(entry_symbol);
-                candidates.push(SymCandidate {
-                    name_hash_128: entry_hash,
-                    name: entry_symbol,
-                    candidate: SymResolution::Undefined { ref_obj: 0 },
-                });
-            }
-            for (ext_sym, ext_hash) in &extern_roots {
-                referenced_undef_names.insert(ext_sym.as_str());
-                strong_undef_names.insert(ext_sym.as_str());
-                candidates.push(SymCandidate {
-                    name_hash_128: *ext_hash,
-                    name: ext_sym.as_str(),
-                    candidate: SymResolution::Undefined { ref_obj: 0 },
-                });
-            }
-
-            // Gather non-local symbols from all active objects (skipping COMDAT-discarded sections
-            // and unreferenced `STB_WEAK` `SHN_UNDEF` symbols, while every strong `STB_GLOBAL`
-            // `SHN_UNDEF` `.symtab` entry triggers matching `.a` archive extraction as in GNU `ld`).
-            for obj_id in 0..store.objs.len() {
-                if !store.objs.active[obj_id] {
-                    continue;
+    // Eager IDs are already in positional order. Introduce each one exactly once,
+    // just before the first stage that may see it (or at the end for trailing input).
+    let mut delta = Vec::new();
+    let mut eager = Vec::new();
+    for obj in 0..store.objs.len() {
+        if !stages.is_empty() && store.objs.eager.get(obj).copied().unwrap_or(false) {
+            store.objs.active[obj] = false;
+            eager.push(obj);
+        } else if store.objs.active[obj] {
+            delta.push(obj);
+        }
+    }
+    let mut eager = eager.into_iter().peekable();
+    let mut last_stage = None;
+    let mut stale = false;
+    for (stage, offers) in stages {
+        last_stage = Some(stage);
+        while let Some(obj) =
+            eager.next_if(|&obj| store.objs.stage.get(obj).copied().unwrap_or(0) <= stage)
+        {
+            store.objs.active[obj] = true;
+            delta.push(obj);
+        }
+        active.join_delta(store, &delta, &mut shards);
+        delta.clear();
+        // Probe the archive index once on entry. Thereafter, retry selected names
+        // (e.g. stale archive indices) and only names that can have become unresolved.
+        let mut pending: Vec<_> = offers.values().collect();
+        loop {
+            archive_rounds += 1;
+            let mut demanded = Vec::new();
+            pending.retain(|indices| {
+                if let Some(key) =
+                    demanded_member(store, &active, &shards, &shared, &init_fini, stage, indices)
+                {
+                    demanded.push(key);
+                    true
+                } else {
+                    false
                 }
-                let (sym_start, sym_end) = store.objs.sym_range[obj_id];
-                for sym_id in sym_start..sym_end {
-                    let si = sym_id as usize;
-                    let bind = store.syms.st_bind[si];
-                    if bind == STB_LOCAL {
-                        continue;
-                    }
-                    let name = store.syms.name[si].as_str();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    if let Some(sec_id) = store.syms.sec_id[si] {
-                        if store.secs.discarded[sec_id as usize] {
-                            continue;
-                        }
-                    }
-
-                    let shndx = store.syms.st_shndx[si];
-                    let cand = if shndx == SHN_UNDEF {
-                        if bind == STB_WEAK {
-                            if !sym_referenced[si] {
-                                continue;
-                            }
-                            referenced_undef_names.insert(name);
-                            SymResolution::WeakUndefined {
-                                ref_obj: obj_id as u32,
-                            }
-                        } else {
-                            referenced_undef_names.insert(name);
-                            strong_undef_names.insert(name);
-                            SymResolution::Undefined {
-                                ref_obj: obj_id as u32,
-                            }
-                        }
-                    } else if shndx == SHN_COMMON || store.syms.st_type[si] == STT_COMMON {
-                        SymResolution::CommonDef {
-                            max_size: store.syms.st_size[si],
-                            max_align: normalize_pow2_align(store.syms.st_value[si].max(1)),
-                            min_obj: obj_id as u32,
-                        }
-                    } else {
-                        let orig_shndx = store.syms.sec_id[si]
-                            .map(|sid| store.secs.orig_shndx[sid as usize])
-                            .unwrap_or(shndx as u32);
-                        let def = DefInfo {
-                            obj_id: obj_id as u32,
-                            orig_shndx,
-                            sec_id: store.syms.sec_id[si],
-                            value: store.syms.st_value[si],
-                            size: store.syms.st_size[si],
-                            st_type: store.syms.st_type[si],
-                            st_other: store.syms.st_other[si],
-                        };
-                        if bind == STB_WEAK {
-                            SymResolution::WeakDef(def)
-                        } else {
-                            SymResolution::StrongDef(def)
-                        }
-                    };
-
-                    candidates.push(SymCandidate {
-                        name_hash_128: store.syms.name_hash_128[si],
-                        name,
-                        candidate: cand,
-                    });
+            });
+            stale = false;
+            if demanded.is_empty() {
+                break;
+            }
+            demanded.sort_unstable();
+            demanded.dedup();
+            let count = store.activate_archive_members_into(&demanded, &mut delta)?;
+            extracted_archive_members += count;
+            active.join_delta(store, &delta, &mut shards);
+            delta.clear();
+            if count == 0 {
+                stale = true;
+                break;
+            }
+            if active.comdats.displaced {
+                // A lower-ID COMDAT winner may have removed an unrelated definition.
+                // Re-probe this stage's index, never the already scanned object tables.
+                pending.clear();
+                pending.extend(offers.values());
+            } else {
+                let names = active
+                    .new_demands
+                    .iter()
+                    .map(|&id| &store.syms.name[id as usize]);
+                pending.extend(names.chain(&init_fini).filter_map(|s| offers.get(s)));
+                // Many new members can demand the same name. Key each nonempty list
+                // by its first index; do not walk a stage-sized hash table every round.
+                if pending.len() > 1 {
+                    let mut seen = FxHashSet::default();
+                    pending.retain(|indices| seen.insert(indices[0]));
                 }
             }
-
-            // Gather lazy archive candidates for NOT-yet-active archive members belonging to the
-            // current positional stage / `--start-group` (`active_lazy_stage`) that match an
-            // active strong `Undefined` symbol, so `WeakUndefined` never extracts an archive
-            // member and never loses its `WeakUndefined` resolution.
-            let mut earliest_lazy_order: FxHashMap<&str, u32> = FxHashMap::default();
-            if let Some(stage) = active_lazy_stage {
-                for lazy in &store.lazy_archive_syms {
-                    if store
-                        .archive_stages
-                        .get(lazy.archive_id as usize)
-                        .copied()
-                        .flatten()
-                        != Some(stage)
-                        || store.objs.active[lazy.obj_id as usize]
-                    {
-                        continue;
-                    }
-                    let s = lazy.name.as_str();
-                    let demanded_by_init_fini = init_fini_set.contains(s);
-                    if !strong_undef_names.contains(s) && !demanded_by_init_fini {
-                        continue;
-                    }
-                    if !store.shared_syms.is_empty() {
-                        earliest_lazy_order
-                            .entry(s)
-                            .and_modify(|ord| *ord = (*ord).min(lazy.cli_order))
-                            .or_insert(lazy.cli_order);
-                    }
-                    candidates.push(SymCandidate {
-                        name_hash_128: lazy.name_hash_128,
-                        name: s,
-                        candidate: SymResolution::LazyArchiveMember {
-                            archive_id: lazy.archive_id,
-                            member_id: lazy.member_id,
-                            demanded_by: demanded_by_init_fini.then_some(0),
-                        },
-                    });
-                }
-            }
-
-            // Gather exported `ET_DYN` `.so` definitions (`SharedDef`) seen up to `max_dso_stage`
-            // for referenced symbols, yielding to any static `.a` archive in this stage that
-            // preceded the `.so` on the CLI link line.
-            if !store.shared_syms.is_empty() && !referenced_undef_names.is_empty() {
-                for ssym in &store.shared_syms {
-                    if store
-                        .dso_stages
-                        .get(ssym.dso_id as usize)
-                        .is_some_and(|&ds| ds > max_dso_stage)
-                    {
-                        continue;
-                    }
-                    let s = ssym.name.as_str();
-                    if !referenced_undef_names.contains(s) {
-                        continue;
-                    }
-                    if earliest_lazy_order
-                        .get(s)
-                        .is_some_and(|&ar_ord| ar_ord < ssym.cli_order)
-                    {
-                        continue;
-                    }
-                    candidates.push(SymCandidate {
-                        name_hash_128: ssym.name_hash_128,
-                        name: s,
-                        candidate: SymResolution::SharedDef(SharedDefInfo {
-                            cli_order: ssym.cli_order,
-                            dso_id: ssym.dso_id,
-                            st_type: ssym.st_type,
-                            st_bind: ssym.st_bind,
-                            size: ssym.st_size,
-                        }),
-                    });
-                }
-            }
-
-            segmented_reduce_candidates(candidates)
-        };
-
-        (reduced, discarded_comdats)
-    };
-
-    let mut lazy_stages: Vec<u32> = store.archive_stages.iter().flatten().copied().collect();
-    lazy_stages.sort_unstable();
-    lazy_stages.dedup();
-
-    let (mut entries, discarded_comdat_groups) = if lazy_stages.is_empty()
-        || store.lazy_archive_syms.is_empty()
+        }
+    }
+    for obj in eager {
+        store.objs.active[obj] = true;
+        delta.push(obj);
+    }
+    if !delta.is_empty()
+        || stale
+        || last_stage.is_none_or(|last| store.dso_stages.iter().any(|&ds| ds > last))
     {
         archive_rounds += 1;
-        run_one_round(store, None, u32::MAX)
-    } else {
-        // Temporarily deactivate eager objects placed after earlier lazy archives so positional
-        // single-pass `.a` scanning matches GNU `ld` while `--start-group` / `GROUP(...)` shares a stage.
-        for obj_id in 0..store.objs.len() {
-            if store.objs.eager.get(obj_id).copied().unwrap_or(false) {
-                store.objs.active[obj_id] = false;
-            }
-        }
-
-        let mut last_reduced = Vec::new();
-        let mut last_discarded = 0usize;
-        let mut had_stale_lazy = false;
-
-        for &stage in &lazy_stages {
-            for obj_id in 0..store.objs.len() {
-                if store.objs.eager.get(obj_id).copied().unwrap_or(false)
-                    && store.objs.stage.get(obj_id).copied().unwrap_or(0) <= stage
-                {
-                    store.objs.active[obj_id] = true;
-                }
-            }
-            loop {
-                archive_rounds += 1;
-                let (reduced, discarded_comdats) = run_one_round(store, Some(stage), stage);
-                let mut demanded: Vec<(u32, u32)> = Vec::new();
-                for entry in &reduced {
-                    if let SymResolution::LazyArchiveMember {
-                        archive_id,
-                        member_id,
-                        demanded_by: Some(_),
-                    } = entry.resolution
-                    {
-                        demanded.push((archive_id, member_id));
-                    }
-                }
-                last_reduced = reduced;
-                last_discarded = discarded_comdats;
-                if demanded.is_empty() {
-                    had_stale_lazy = false;
-                    break;
-                }
-                demanded.sort_unstable();
-                demanded.dedup();
-                let newly_activated = store.activate_archive_members(&demanded)?;
-                extracted_archive_members += newly_activated;
-                if newly_activated == 0 {
-                    had_stale_lazy = true;
-                    break;
-                }
-            }
-        }
-
-        let last_stage = *lazy_stages.last().unwrap();
-        let mut any_trailing_input = false;
-        for obj_id in 0..store.objs.len() {
-            if store.objs.eager.get(obj_id).copied().unwrap_or(false) && !store.objs.active[obj_id]
-            {
-                store.objs.active[obj_id] = true;
-                any_trailing_input = true;
-            }
-        }
-        if store.dso_stages.iter().any(|&ds| ds > last_stage) {
-            any_trailing_input = true;
-        }
-        if any_trailing_input || had_stale_lazy {
-            archive_rounds += 1;
-            run_one_round(store, None, u32::MAX)
-        } else {
-            (last_reduced, last_discarded)
-        }
-    };
+        active.join_delta(store, &delta, &mut shards);
+    }
 
     if store.arch.is_none() {
         return Err(LinkError::NoInputs);
     }
+    // At the final fixed point no live demand can still select an archive. Now
+    // overlay DSOs on the remaining references (including referenced weak ones).
+    let mut entries: Vec<_> = shards
+        .into_par_iter()
+        .flat_map_iter(|symbols| {
+            symbols.into_iter().filter_map(|(name, value)| {
+                let mut resolution = value.resolution(&name, store, &active);
+                if resolution == SymResolution::Bottom {
+                    return None;
+                }
+                if matches!(
+                    resolution,
+                    SymResolution::Undefined { .. } | SymResolution::WeakUndefined { .. }
+                ) && let Some(&def) = shared.get(&name)
+                {
+                    resolution = SymResolution::SharedDef(def);
+                }
+                Some(ResolvedSymbol {
+                    name,
+                    name_hash_128: value.hash,
+                    resolution,
+                })
+            })
+        })
+        .collect();
+    sort_symbols(&mut entries);
+    let discarded_comdat_groups = active.comdats.discarded_groups;
 
     // Verify no duplicate strong symbol errors exist.
     let mut by_name = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
@@ -758,6 +911,8 @@ pub fn resolve_symbols_with_policy(
         by_name.insert(sym.name.clone(), idx);
     }
 
+    // Relocation and export planning look up references by their bound name.
+    active.bind_versions(store);
     Ok(GlobalSymTable {
         entries,
         by_name,

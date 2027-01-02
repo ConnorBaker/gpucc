@@ -626,8 +626,16 @@ pub fn test_dir(suite: &str, sub: &str) -> PathBuf {
 
 /// Run `program args` (retrying a transient `ETXTBSY`); returns `(success, stdout, stderr)`.
 pub fn run(program: &str, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if program == "ld" && args.contains(&"--dynamic-linker=/lib/ld-linux-aarch64.so.1") {
+        // A GNU ld reference explicitly using the host loader must also run with
+        // host libc. Do not let Nix's ld wrapper append its own glibc to RUNPATH.
+        // Explicit -rpath arguments (including the test's DSOs) are unaffected.
+        cmd.env("NIX_DONT_SET_RPATH_aarch64_unknown_linux_gnu", "1");
+    }
     let out = (0..200)
-        .find_map(|attempt| match Command::new(program).args(args).output() {
+        .find_map(|attempt| match cmd.output() {
             Ok(o) => Some(o),
             Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
                 std::thread::sleep(std::time::Duration::from_millis(1));

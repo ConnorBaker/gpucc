@@ -771,12 +771,22 @@ impl ColumnarStore {
         &mut self,
         demanded: &[(u32, u32)],
     ) -> Result<usize, LinkError> {
+        self.activate_archive_members_into(demanded, &mut Vec::new())
+    }
+
+    /// Record exactly the newly activated IDs while looking up the extraction batch.
+    pub(crate) fn activate_archive_members_into(
+        &mut self,
+        demanded: &[(u32, u32)],
+        activated: &mut Vec<usize>,
+    ) -> Result<usize, LinkError> {
         let mut to_parse_indices: Vec<usize> = Vec::new();
         for &key in demanded {
             if let Some(&slot_idx) = self.archive_lookup.get(&key) {
                 let obj_id = self.archive_members[slot_idx].obj_id as usize;
                 if !self.objs.active[obj_id] {
                     self.objs.active[obj_id] = true;
+                    activated.push(obj_id);
                     if !self.objs.parsed[obj_id] {
                         to_parse_indices.push(slot_idx);
                     }
