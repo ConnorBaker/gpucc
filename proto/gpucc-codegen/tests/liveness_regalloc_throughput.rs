@@ -15,8 +15,8 @@ use gpucc_codegen::regalloc::{
 };
 use gpucc_fe::compile_pipeline;
 use gpucc_ir::mir::{
-    ExecSpace, MirBlock, MirCond, MirFunc, MirInst, MirModule, MirOp, MirStackSlot, MirType,
-    NO_VREG, SymLinkage, compute_mir_liveness, optimize_and_analyze_mir_func,
+    ATOMIC_RMW_CAS, ExecSpace, MirBlock, MirCond, MirFunc, MirInst, MirModule, MirOp, MirStackSlot,
+    MirType, NO_VREG, SymLinkage, compute_mir_liveness, optimize_and_analyze_mir_func,
 };
 use rayon::ThreadPoolBuilder;
 
@@ -137,7 +137,9 @@ fn fusion_and_immediates_preserve_intervals_plans_and_elf() {
     for (name, live, float, dst) in [
         ("dead", false, false, 2),
         ("live", true, false, 2),
-        ("alias", false, false, 0),
+        ("alias_lhs", false, false, 0),
+        ("alias_rhs", false, false, 1),
+        ("prior_def", false, false, 3),
         ("fp_eq", false, true, 2),
         ("fp_ne", false, true, 2),
     ] {
@@ -168,20 +170,27 @@ fn fusion_and_immediates_preserve_intervals_plans_and_elf() {
             ],
             &[1, 2],
         );
+        // Reusing v3 as the result must preserve the earlier (now dead) definition.
+        let fallback = if dst == 3 { 0 } else { 3 };
         block(
             &mut f,
-            &[inst(MirOp::Ret, NO_VREG, if live { dst } else { 3 }, 0)],
+            &[inst(
+                MirOp::Ret,
+                NO_VREG,
+                if live { dst } else { fallback },
+                0,
+            )],
             &[],
         );
-        block(&mut f, &[inst(MirOp::Ret, NO_VREG, 3, 0)], &[]);
+        block(&mut f, &[inst(MirOp::Ret, NO_VREG, fallback, 0)], &[]);
         for target in TARGETS {
             let isa = target.isa_id();
-            let fold = isa == IsaId::AArch64 && !float;
+            let fold = isa == IsaId::AArch64 && !float && dst != 1;
             let (result, fused) = checked_reference(&f, isa, Some(&[false, fold, false, false]));
             assert_eq!(fused[3], !(live || (float && isa == IsaId::X86_64)));
             assert_eq!(
                 result.intervals[dst as usize].is_none(),
-                fused[3] && dst != 0
+                fused[3] && dst == 2
             );
             assert_eq!(result.intervals[1].is_none(), fold);
         }
@@ -254,6 +263,93 @@ fn throwing_calls_preserve_previous_values_even_on_redefinition() {
     check_objects(&MirModule {
         funcs: vec![f],
         unwind_tables: true,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn dead_writes_have_locations_and_cas_reads_its_old_destination() {
+    let mut f = function("cas", 7);
+    f.param_tys.push(MirType::Ptr);
+    f.param_struct_layouts.push(None);
+    f.vreg_types[1] = MirType::Ptr;
+    let mut body = vec![
+        inst(MirOp::Param, 0, 0, 0), // unused ABI parameter
+        MirInst {
+            ty: MirType::Ptr,
+            ..inst(MirOp::Param, 1, 1, 0)
+        },
+        inst(MirOp::Load, 2, 1, 0), // only this nonvolatile load can disappear
+        MirInst {
+            aux: 1,
+            ..inst(MirOp::Load, 3, 1, 0)
+        },
+        MirInst::const_int(4, MirType::I32, 42),
+        MirInst::const_int(5, MirType::I32, 7),
+        inst(MirOp::Call, 6, 0, 0),
+        MirInst {
+            aux: ATOMIC_RMW_CAS,
+            ..inst(MirOp::AtomicFetchAdd, 4, 1, 5)
+        },
+        inst(MirOp::Ret, NO_VREG, 5, 0),
+    ];
+    block(&mut f, &body, &[]);
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    body.remove(2);
+    assert_eq!(f.insts, body);
+    let (live, _) = checked_reference(&f, IsaId::AArch64, None);
+    for (v, idx) in [(0, 0), (3, 2), (6, 5)] {
+        let iv = live.intervals[v].unwrap();
+        assert_eq!((iv.start, iv.end), (idx, idx));
+        assert!(!iv.crosses_call && !iv.live_into_eh_pad);
+    }
+    // The CAS result is dead, but its expected value must survive the call.
+    assert!(!live.inst_live_out[6].contains(4));
+    assert!(live.inst_live_in[6].contains(4));
+    assert!(live.intervals[4].unwrap().crosses_call);
+    check_objects(&MirModule {
+        funcs: vec![f],
+        ..Default::default()
+    });
+}
+
+#[test]
+fn dce_keeps_in_place_updates_used_only_on_the_backedge() {
+    let mut f = function("increment", 3);
+    block(
+        &mut f,
+        &[
+            inst(MirOp::Param, 0, 0, 0),
+            MirInst::const_int(1, MirType::I32, 1),
+            inst(MirOp::Br, NO_VREG, 1, 0),
+        ],
+        &[1],
+    );
+    let add = inst(MirOp::Add, 0, 0, 1);
+    block(
+        &mut f,
+        &[
+            inst(MirOp::CallArg, NO_VREG, 0, 0),
+            MirInst {
+                aux: 1,
+                ..inst(MirOp::Call, 2, 0, 0)
+            },
+            add,
+            add,
+            branch(2, 1, 2),
+        ],
+        &[1, 2],
+    );
+    block(&mut f, &[inst(MirOp::Ret, NO_VREG, 2, 0)], &[]);
+    let original = f.insts.clone();
+    optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+    assert_eq!(f.insts, original);
+    let (live, _) = checked_reference(&f, IsaId::X86_64, None);
+    assert!(live.block_live_in[1].contains(0) && live.block_live_out[1].contains(0));
+    assert!(live.intervals[0].unwrap().crosses_call);
+    assert!(!live.intervals[2].unwrap().crosses_call);
+    check_objects(&MirModule {
+        funcs: vec![f],
         ..Default::default()
     });
 }
@@ -365,7 +461,12 @@ fn sparse_temporary_and_indirect_callee_are_not_live_across_the_call() {
             ty: MirType::Ptr,
             ..inst(MirOp::Param, 1, 1, 0)
         },
-        inst(MirOp::CallIndirect, 2, 1, 0),
+        inst(MirOp::Neg, 3, 0, 0),
+        inst(MirOp::CallArg, NO_VREG, 3, 0),
+        MirInst {
+            aux: 1,
+            ..inst(MirOp::CallIndirect, 2, 1, 0)
+        },
     ];
     for _ in 0..64 {
         body.push(inst(MirOp::Add, 8192, 0, 2));
@@ -377,7 +478,9 @@ fn sparse_temporary_and_indirect_callee_are_not_live_across_the_call() {
     assert_eq!(f.insts, body);
     let (live, _) = checked_reference(&f, IsaId::AArch64, None);
     assert!(live.intervals[0].unwrap().crosses_call);
-    for v in [1, 2, 8192] {
+    assert_eq!(live.intervals[3].unwrap().end, 3); // CallArg, not CallIndirect
+    assert_eq!(live.intervals[1].unwrap().end, 4); // indirect callee
+    for v in [1, 2, 3, 8192] {
         assert!(!live.intervals[v].unwrap().crosses_call);
     }
     check_objects(&MirModule {
