@@ -1222,9 +1222,9 @@ int main() {
 
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("multi_kern.cu", cu_src)], &backend)
-        .expect("compile multi_kern.cu");
-    assert!(pipeline.hir.has_cuda_launches);
-    let pipeline = pipeline.into_mir_pipeline();
+        .expect("compile multi_kern.cu")
+        .into_mir_pipeline();
+    assert!(!pipeline.split.device.funcs.is_empty());
 
     let ptx = emit_ptx_module_with_arch(&pipeline.split.device, "sm_121")
         .expect("emit PTX for multi_kern.cu");

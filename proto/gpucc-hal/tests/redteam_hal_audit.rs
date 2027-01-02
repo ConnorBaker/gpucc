@@ -4,16 +4,16 @@
 //! `VK_LAYER_KHRONOS_validation` + `VK_LAYER_VALIDATE_SYNC=1`).
 
 use gpucc_algebra::{
-    AffineAlign, Bicyclic, ComputeBackend, DyckMonoid, EulerMonoid, LexEndo16, LivenessTransfer,
-    Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend,
-    VRegBitSet, cpu_lex_cpp20_source_states, lex_state,
+    AffineAlign, Bicyclic, ComputeBackend, DelimKind, DyckMonoid, EulerMonoid, LexEndo16,
+    LivenessTransfer, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic,
+    SequentialBackend, VRegBitSet, cpu_lex_cpp20_source_states, lex_state,
 };
-use gpucc_fe::dyck::dyck_from_tok_kind;
-use gpucc_fe::lexer::{N_STATES, TokKind, lex_endo_from_bytes};
 use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
     SelectionEnv, WaveBackend, WaveDevicePreference,
 };
+
+const N_STATES: usize = 16;
 use gpucc_vk::wave_batch::{AdaptiveWaveEngine, cpu_code_only_dyck_summaries};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -118,8 +118,9 @@ impl Rng {
 
 fn sample_ir_lexer(rng: &mut Rng) -> LexEndo16 {
     const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
-    let p = |r: &mut Rng| B[r.below(B.len() as u64) as usize];
-    lex_endo_from_bytes(p(rng), Some(p(rng)), Some(p(rng)))
+    let p = |r: &mut Rng| LexEndo16::from_source_byte(B[r.below(B.len() as u64) as usize]);
+    let (a, b) = (p(rng), p(rng));
+    a.combine_const(b)
 }
 
 fn sample_lex_endo16(rng: &mut Rng) -> LexEndo16 {
@@ -158,16 +159,15 @@ fn sample_euler(rng: &mut Rng) -> EulerMonoid {
 }
 
 fn sample_dyck_monoid(rng: &mut Rng) -> DyckMonoid {
-    const TOKS: &[TokKind] = &[
-        TokKind::LBrace,
-        TokKind::RBrace,
-        TokKind::LParen,
-        TokKind::RParen,
-        TokKind::LBracket,
-        TokKind::RBracket,
-        TokKind::Ident,
-    ];
-    dyck_from_tok_kind(TOKS[rng.below(TOKS.len() as u64) as usize])
+    match rng.below(7) {
+        0 => DyckMonoid::open(DelimKind::Brace),
+        1 => DyckMonoid::close(DelimKind::Brace),
+        2 => DyckMonoid::open(DelimKind::Paren),
+        3 => DyckMonoid::close(DelimKind::Paren),
+        4 => DyckMonoid::open(DelimKind::Bracket),
+        5 => DyckMonoid::close(DelimKind::Bracket),
+        _ => DyckMonoid::identity(),
+    }
 }
 
 fn sample_liveness(rng: &mut Rng) -> LivenessTransfer {

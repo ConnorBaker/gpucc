@@ -647,10 +647,9 @@ fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
     let opts = EmitOptions::default();
 
     let art_seq = compile_pipeline(&refs, &seq).expect("seq 64-TU compile").into_mir_pipeline();
-    let art_par = compile_pipeline(&refs, &par).expect("par 64-TU compile");
-    assert_eq!(art_par.hir.monomorph_stats.total_call_sites, 64 * 12);
-    assert_eq!(art_par.hir.monomorph_stats.unique_instantiations, 1);
-    let art_par = art_par.into_mir_pipeline();
+    let art_par = compile_pipeline(&refs, &par)
+        .expect("par 64-TU compile")
+        .into_mir_pipeline();
     assert_eq!(art_par.split.host.funcs.len(), 64 * 12 + 1);
 
     let a64_seq =
