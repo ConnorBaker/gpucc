@@ -132,3 +132,20 @@ Curated external workspace dependencies (`proto/Cargo.toml`): `ash` (`0.38`, run
 | **W-06** | **Wire GPU Parse Wave Into `daemon.rs` & Unify C/C++/CUDA Frontend Onto `gpucc-cir` (Delete `Box<CxxExpr>`, `ConstExpr`, `HirModule`, `lower_mir.rs`)** | `fh/fh-unified-gpu-cir-frontend` | Staged cleanly after `W-01` + `W-02` + `W-05` | **QUEUED P0** | Stop dropping `wave` at `daemon.rs:830`; absorb GNU token normalization into `gpucc-preproc`; centralize shared builtins/SIMD/`_Complex`/CUDA `CIR -> CIR` outlining in `gpucc-cir`; replace `cxx/ast.rs` + 256 MiB stack + `hir.rs` + `lower_mir.rs` with one flat-array GPU-driven `CIR` frontend. |
 | **W-07** | **SPIR-V 1.6 GPU Kernels for `CIR`/`MIR` Dataflow, Codegen & `gpucc-ld` Relocation/Symbol Passes** | `fh/fh-gpu-vk-midend-ld-kernels` | Parallel once `W-05` lands | **QUEUED P1** | Extend VRAM-resident SPIR-V 1.6 pipelines to `AffineAlign` record layout, `MIR` per-block `(Gen, Kill)` / `KnownBitsEndo64` reductions, workgroup-per-function machine emission, and `gpucc-ld` symbol hashing + relocation scatter (verified in both `ZeroCopyUma` and `StagedDeviceLocal`). |
 | **W-08** | **Nixpkgs Graduation Ladder & Upstream `gcc.c-torture` / `mold` Pass-Rate Drive** | `nix/graduation-real.nix` + subsystems | Continuous alongside `W-06`/`W-07` | **QUEUED P1** | Graduate `pkgs.ucx` (`1.23.2`) & `ucc-cuda` (`1.9.0`) (unblocked by contextual `override`/`final` + CCCL/CUDA headers), then `cudaPackages.cutlass` (`4.8.1`), `cudaPackages.nccl` (`2.32.7-1`), `pkgs.opencv4` (`4.14.0`), and `python3Packages.torch`. |
+
+---
+
+## 5. Explicit Legacy / Wrong-Implementation Deletion Ledger (`69,580` `src` LOC Slated for Complete Removal)
+
+No legacy CPU parser, redundant IR, or compatibility wrapper is retained once its GPU-first / 2-IR replacement lands:
+
+| Legacy Subsystem / Wrong Implementation | Exact Files to Delete Outright | `src` LOC | Replacement & Deletion Track |
+|---|---|---:|---|
+| **IR #4: Disconnected `RewriteInst`/`RewriteBlock` + unused `gpucc-cir` dep in `gpucc-codegen`** | `proto/gpucc-codegen/src/{rewrite.rs,dataflow.rs}` (+ ~1,350 LOC duplicate folding in `nanopass.rs` & `mir.rs`) | **2,303** | **DELETED in `W-02` (`272e5a5`)**; replaced by 16B `MirInst` `proto/gpucc-ir/src/mir_rewrite.rs`. |
+| **Discrete-GPU rejection & disabled GPU grain workarounds** | `require_coherent_unified_memory: true` + `usize::MAX` grains in `proto/gpucc-hal/src/backend.rs`; PCIe-bound `scan_staged` in `proto/gpucc-vk/src/engine.rs` | *(in-place)* | **Deleted in `W-05`** (`MemoryTransport::{ZeroCopyUma, StagedDeviceLocal}`). |
+| **IR #5: Secondary `ConstExpr`/`ConstStmt` AST & bridge** | `proto/gpucc-ir/src/constexpr_eval.rs` (`1,087`), `proto/gpucc-fe/src/cxx/constexpr_bridge.rs` (`1,897`) | **2,984** | **Deleted in `W-06`**; replaced by `proto/gpucc-cir/src/const_eval.rs` (`W-02`). |
+| **IR #6: `HirModule`, `HIR -> MIR` bypass, `String` GNU normalizer, CPU `Vec`-stack `dyck.rs` & `lexer.rs`** | `proto/gpucc-fe/src/{hir.rs (13,720), lower_mir.rs (5,917), gnu_norm.rs (2,417), lexer.rs (768), layout_euler.rs (272), dyck.rs (263)}` | **23,357** | **Deleted in `W-06`**; replaced by `W-01` SPIR-V 1.6 GPU parse wave + `gpucc-preproc` token norm + `gpucc-cir` lowering. |
+| **IR #3: 256 MiB-stack CPU recursive-descent `Box<CxxExpr>` AST & direct `CXX -> MIR` lowering** | `proto/gpucc-fe/src/cxx/{ast.rs, cursor.rs, parser_*.rs, lower_*.rs, mod.rs, overload.rs, substitution.rs, templates.rs, traits.rs, types.rs}` | **39,431** | **Deleted in `W-06`**; replaced by one `LangOpts`-parameterized flat-array GPU-driven `CIR` frontend. |
+| **Duplicate `MIR`-level manual CUDA `dim3` / `cudart` ABI lowering** | `proto/gpucc-fe/src/cuda_abi.rs` (`598`), `proto/gpucc-ir/src/cuda_abi.rs` (`907`) | **1,505** | **Deleted in `W-06`**; replaced by `CIR -> CIR` host/device outlining ahead of `TargetAbi` dissolution. |
+| **Total Legacy `proto/` Code Scheduled for Deletion** | | **69,580** | Leaves strictly **1 unified GPU-driven frontend** and **2 flat IRs (`CIR` + `MIR`)**. |
+
