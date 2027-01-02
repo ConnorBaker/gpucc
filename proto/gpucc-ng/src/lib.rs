@@ -1131,6 +1131,9 @@ fn execute_timed(
     let fe_opts = FrontendOptions { char_is_unsigned };
 
     let backend = if tus.iter().any(|tu| !tu.is_cxx && !tu.kind.is_assembly()) {
+        // The local path also pays for ParseWave backend creation. Keep
+        // cold Vulkan setup in the same phase as the submission itself.
+        let _frontend = clock.start(Phase::FrontendMir);
         gpucc_hal::select_backend()
     } else {
         gpucc_hal::HybridBackend::cpu_only(ParallelCpuBackend::default())
@@ -1738,10 +1741,11 @@ pub fn compile_sources_to_link_objects(
         return Err("`--target=nvptx64` emits PTX text, not host link objects".to_string());
     }
     let gencodes = effective_gencode_specs(parsed);
-    let pic = parsed
-        .codegen_abi_flags
-        .iter()
-        .any(|f| matches!(f.as_str(), "-fPIC" | "-fpic" | "-fPIE" | "-fpie"));
+    let pic = effective_pic(parsed);
+    let fe_opts = FrontendOptions {
+        char_is_unsigned: parsed.hosted.char_unsigned_override
+            .unwrap_or_else(|| ir_arch.plain_char_is_unsigned()),
+    };
     let mut per_tu_obj_bytes: Vec<(String, Vec<u8>)> =
         Vec::with_capacity(loaded_sources.len() + 1);
     let mut fatbin_images: Vec<FatbinImage> = Vec::new();
@@ -1839,7 +1843,7 @@ pub fn compile_sources_to_link_objects(
                     wave.lane(tu_idx, tu)?,
                     tu_idx,
                     ir_arch,
-                    &ir_arch.frontend_options(),
+                    &fe_opts,
                     &backend,
                     &clock,
                 )?

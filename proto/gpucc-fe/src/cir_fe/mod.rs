@@ -200,7 +200,7 @@ fn parse_view<B: ComputeBackend>(
 
 #[derive(Clone, Copy)]
 enum Binding {
-    Typedef(Ty),
+    Typedef(Ty, Option<VarId>),
     Global(DeclId),
     Local(VarId),
     Constant(i128, Ty),
@@ -230,13 +230,18 @@ struct Parser<'a, B> {
     nesting: usize,
     loops: usize,
     switches: Vec<stmt::Switch>,
-    labels: FxHashSet<StrId>,
-    gotos: Vec<(StrId, usize)>,
-    // Dimension byte counts, outermost first. Subarray designators carry
-    // the same shape plus an index (CIR array types remain hash-consed).
+    labels: FxHashMap<StrId, Vec<usize>>,
+    gotos: Vec<(StrId, usize, Vec<usize>)>,
+    // C 6.8.6.1 applies even to typedefs and pointers which do not move SP.
+    active_vm: Vec<usize>,
+    cast_temps: Vec<StmtId>,
+    // Runtime byte counts, outermost first. Designators index the stride
+    // of the *next* dereference (0 for a pointer-to-VLA, 1 for an array).
+    // This is per declaration, never per hash-consed CIR array type.
     vla_sizes: FxHashMap<VarId, Vec<VarId>>,
     vla_subarrays: FxHashMap<ExprId, (VarId, usize)>,
-    in_params: usize,
+    // None outside a parameter list, Some(true) in prototype scope.
+    prototype: Option<bool>,
     source_map: Option<&'a gpucc_preproc::norm::ByteSourceMap>,
     mentions: FxHashMap<&'a str, usize>,
 }
@@ -276,13 +281,16 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
             switches: vec![],
             labels: Default::default(),
             gotos: vec![],
+            active_vm: vec![],
+            cast_temps: vec![],
             vla_sizes: Default::default(),
             vla_subarrays: Default::default(),
-            in_params: 0,
+            prototype: None,
             mentions: Default::default(),
             source_map: None,
         };
         let mut end = 0;
+        let mut indirect = Vec::new();
         for (i, tok) in v.tokens.iter().enumerate() {
             let start = tok.offset as usize;
             let next = start + tok.len as usize;
@@ -303,12 +311,17 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
                     *p.mentions.entry(name).or_default() += 1;
                 }
             }
+            if matches!(word, "alias" | "__alias__") {
+                indirect.push(i);
+            }
             if word.starts_with("__")
                 && let Some((elem, n)) = simd::acle_type(word)
                 && !p.scopes[0].names.contains_key(word)
             {
                 let ty = p.t.intern_vector(elem, n);
-                p.scopes[0].names.insert(word.into(), Binding::Typedef(ty));
+                p.scopes[0]
+                    .names
+                    .insert(word.into(), Binding::Typedef(ty, None));
             }
             if word.as_bytes().contains(&b'\\') && word.as_bytes().contains(&b'\n') {
                 p.spliced
@@ -355,6 +368,27 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
                     && matches!(v.tokens[i - 1].kind, k::RPAREN | k::INC | k::DEC))
             {
                 p.contextual.push(i);
+            }
+        }
+        // Resolve alias targets after validating all token spans, but before
+        // deciding whether to parse optional system-header inline bodies.
+        // Raw string tokens do not account for escapes or concatenation.
+        for i in indirect {
+            if p.word(i + 1) == "(" {
+                let mut target = String::new();
+                let mut j = i + 2;
+                while v.tokens.get(j).is_some_and(|t| t.kind == k::STRING) {
+                    target.push_str(&gpucc_preproc::norm::decode_c_string_literal(p.word(j)));
+                    j += 1;
+                }
+                if let Some(count) = p.mentions.get_mut(target.as_str()) {
+                    *count += 1;
+                }
+            }
+        }
+        for name in p.spliced.values() {
+            if let Some(count) = p.mentions.get_mut(name.as_str()) {
+                *count += 1;
             }
         }
         Ok(p)

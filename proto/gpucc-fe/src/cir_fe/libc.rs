@@ -12,7 +12,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
         self.a.get_bytes(lit).get(usize::try_from(off).ok()?..)
     }
     fn object_bytes(&self, mut id: ExprId, subobject: bool) -> Option<u64> {
-        let mut offset = 0u64;
+        // Walk back to the base before clamping: (&a[4] - 2) still
+        // points inside a, even though the first offset seen is negative.
+        let mut offset = 0i128;
         let mut addressed = false;
         loop {
             let expr = self.a.expr(id);
@@ -33,7 +35,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     id = operand;
                 }
                 E::Binary {
-                    op: Op::Add,
+                    op: Op::Add | Op::Sub,
                     lhs,
                     rhs,
                 }
@@ -51,7 +53,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         .ok()?
                         .as_i128()?;
                     let stride = self.t.size_of(self.pointee(self.a.expr(p).ty)?).max(1);
-                    offset = offset.checked_add(stride.checked_mul(n.try_into().ok()?)?)?;
+                    let delta = i128::from(stride).checked_mul(n)?;
+                    offset = if matches!(expr.kind, E::Binary { op: Op::Sub, .. }) {
+                        offset.checked_sub(delta)?
+                    } else {
+                        offset.checked_add(delta)?
+                    };
                     id = p;
                     addressed = false;
                 }
@@ -61,9 +68,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     field_idx,
                     is_arrow,
                 } if !subobject => {
-                    offset = offset.checked_add(
+                    offset = offset.checked_add(i128::from(
                         self.t.record_layout(record)?.fields[field_idx as usize].byte_offset,
-                    )?;
+                    ))?;
                     id = base;
                     addressed = !is_arrow;
                 }
@@ -71,7 +78,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 _ if self.t.is_complete(expr.ty)
                     && (addressed || matches!(self.kind(expr.ty), T::Array { .. })) =>
                 {
-                    return Some(self.t.size_of(expr.ty).saturating_sub(offset));
+                    return Some(
+                        self.t
+                            .size_of(expr.ty)
+                            .saturating_sub(offset.try_into().unwrap_or(u64::MAX)),
+                    );
                 }
                 _ => return None,
             }

@@ -150,7 +150,29 @@ pub fn normalize_preprocessed_text(
     lang: LangMode,
     target: PreprocTarget,
 ) -> Result<NormalizedSourceBuffer, String> {
-    let (tokens, files) = lex_preprocessed_text(raw, label)?;
+    normalize_preprocessed_text_with_trigraphs(raw, label, lang, target, false)
+}
+
+/// As above, but optionally perform strict pre-C23 phase one before
+/// reconstructing locations, as on the direct token-stream path.
+pub fn normalize_preprocessed_text_with_trigraphs(
+    raw: &str,
+    label: &str,
+    lang: LangMode,
+    target: PreprocTarget,
+    trigraphs: bool,
+) -> Result<NormalizedSourceBuffer, String> {
+    let translated = trigraphs
+        .then(|| crate::include_cache::replace_trigraphs(raw.as_bytes()))
+        .flatten();
+    let (raw, columns) = match &translated {
+        Some((bytes, cols)) => (
+            std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
+            Some(cols),
+        ),
+        None => (raw, None),
+    };
+    let (tokens, files) = lex_preprocessed_text(raw, label, columns)?;
     normalize(&tokens, files, lang, target, true)
 }
 
@@ -503,6 +525,7 @@ pub(crate) fn line_control(
 fn lex_preprocessed_text(
     raw_text: &str,
     file_label: &str,
+    columns: Option<&crate::include_cache::TrigraphColumns>,
 ) -> Result<(Vec<PpToken>, SourceFileTable), String> {
     let (mut tokens, mut splices) = crate::macro_expand::lex_with_splices(raw_text, file_label)
         .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
@@ -546,6 +569,9 @@ fn lex_preprocessed_text(
         }
         for tok in line {
             let physical = (tok.line, tok.col);
+            if let Some(cols) = columns {
+                tok.col = cols.physical(tok.line, tok.col);
+            }
             tok.file_id = file_id;
             tok.is_system_header = files.is_system_header(file_id);
             tok.line = (i64::from(tok.line) + delta).clamp(1, i64::from(u32::MAX)) as u32;

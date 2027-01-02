@@ -45,9 +45,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 return Err(self.err(at, "invalid atomic pointer update"));
             }
             // C pointer increments scale; the GNU RMW primitive takes bytes.
-            let stride = self
-                .a
-                .uint_lit(self.t.size_of(pointee).into(), Types::U64, self.span(at));
+            let stride = if let Some((v, level)) = self.vla_stride(lhs) {
+                self.raw(E::VarRef(self.vla_sizes[&v][level]), at)
+            } else {
+                self.a
+                    .uint_lit(self.t.size_of(pointee).into(), Types::U64, self.span(at))
+            };
             value = self.bin(Op::Mul, value, stride, at);
         }
         let addr = self.raw(

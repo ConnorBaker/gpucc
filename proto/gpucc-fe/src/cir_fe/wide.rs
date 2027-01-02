@@ -786,7 +786,18 @@ impl Wide<'_> {
             E::Unary {
                 op: U::Neg,
                 operand,
-            } if ty == Types::F80_X87 => out.helper(&x87::operation("neg"), &[operand], storage),
+            } if matches!(ty, Types::F80_X87 | Types::F128) => {
+                // Negation changes only the sign bit. Do not load signaling
+                // NaNs or unsupported x87 encodings into the FPU.
+                let lo = out.lit(0);
+                let hi = out.lit(if ty == Types::F80_X87 {
+                    1 << 15
+                } else {
+                    1 << 63
+                });
+                let sign = out.make(lo, hi, storage);
+                out.op(Op::BitXor, operand, sign)
+            }
             E::Cast { src, .. } if ty == Types::F80_X87 => match from {
                 Types::F32 => out.helper(&x87::operation("from_f32"), &[src], storage),
                 Types::F64 => out.helper(&x87::operation("from_f64"), &[src], storage),
@@ -856,10 +867,6 @@ impl Wide<'_> {
                     r
                 }
             }
-            E::Unary {
-                op: U::Neg,
-                operand,
-            } if ty == Types::F128 => out.helper("__negtf2", &[operand], storage),
             E::Cast { src, .. } if ty == Types::F128 => {
                 let (sym, via) = match from {
                     Types::F32 => ("__extendsftf2", from),

@@ -20,6 +20,10 @@ struct Attrs {
     dtor: Option<Option<u16>>,
     mode: Option<String>,
 }
+// Saved byte count and optional declaration-time initializer. A typedef or
+// typeof of an existing array reuses its sizes, never the bound expressions.
+type Extent = (VarId, Option<ExprId>);
+
 #[derive(Default)]
 struct Spec {
     typedef: bool,
@@ -29,6 +33,7 @@ struct Spec {
     inline: bool,
     constexpr: bool,
     inferred: bool,
+    base_shape: Vec<Extent>,
     attrs: Attrs,
 }
 
@@ -38,7 +43,7 @@ struct Declarator {
     params: Vec<VarId>,
     // Reverse declaration order: the byte count for an inner VLA is a
     // dependency of the next outer count. Fixed inner extents stay in T.
-    vla: Vec<(VarId, ExprId)>,
+    vla: Vec<Extent>,
     param_bounds: Vec<StmtId>,
 }
 
@@ -213,7 +218,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
         ) || (self.opts.c23() && matches!(w, "typeof_unqual" | "bool"))
             || w == "typeof"
                 && (self.opts.c23() || self.opts.gnu_extensions || self.word(i + 1) == "(")
-            || matches!(self.lookup(w), Some(Binding::Typedef(_)))
+            || matches!(self.lookup(w), Some(Binding::Typedef(..)))
             || qualifier(w).is_some()
             || self.attr_start(i)
     }
@@ -306,9 +311,28 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     self.expect(*i + 1, "(")?;
                     let close = self.close(*i + 1, end)?;
                     let ty = if self.type_start(*i + 2) {
-                        self.type_name(*i + 2, close)?
+                        let d = self.type_declarator(*i + 2, close)?;
+                        spec.base_shape = d.vla;
+                        d.ty
                     } else {
                         let e = self.expr(*i + 2, close)?;
+                        if let Some((v, level)) = self.vla_designator(e) {
+                            let array = matches!(self.kind(self.a.expr(e).ty), T::Array { .. });
+                            let skip = level.saturating_sub(usize::from(array));
+                            spec.base_shape = self.saved_extents(v, skip);
+                            if let Some(extent) = spec.base_shape.last_mut()
+                                && expr_has_side_effects(&self.a, &self.t, e)
+                            {
+                                let size = self.raw(E::VarRef(extent.0), *i);
+                                let eval = self.bin(Op::Comma, e, size, *i);
+                                let var = self.a.fresh_temp_var(
+                                    "typeof_bytes",
+                                    Types::U64,
+                                    self.span(*i),
+                                );
+                                *extent = (var, Some(self.synth(eval)?));
+                            }
+                        }
                         let (mut tc, a) = self.checker();
                         tc.typeof_expr(a, e).map_err(|e| self.err(*i, e))?
                     };
@@ -316,7 +340,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     *i = close;
                 }
                 _ if signed.is_none() && !short && long == 0 && !complex => match self.lookup(w) {
-                    Some(Binding::Typedef(ty)) => base = Some(ty),
+                    Some(Binding::Typedef(ty, shape)) => {
+                        base = Some(ty);
+                        if let Some(key) = shape {
+                            spec.base_shape = self.saved_extents(key, 0);
+                        }
+                    }
                     _ => break,
                 },
                 _ => break,
@@ -517,7 +546,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
             loop {
                 let mut attr = spec.attrs.clone();
                 let Declarator { name, ty, vla, .. } =
-                    self.declarator(i, close, base, &mut attr)?;
+                    self.declarator(i, close, base, &spec.base_shape, &mut attr)?;
                 if !vla.is_empty() {
                     return Err(self.err(*i, "VLA member is not permitted"));
                 }
@@ -622,6 +651,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
         i: &mut usize,
         end: usize,
         base: Ty,
+        base_shape: &[Extent],
         a: &mut Attrs,
     ) -> Result<Declarator> {
         self.enter(*i)?;
@@ -669,7 +699,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
             ty = self.t.intern_qualified(ptr, q);
         }
         let mut params = vec![];
-        let mut vla = Vec::new();
+        let mut vla = base_shape.to_vec();
         let mut param_bounds = Vec::new();
         for (open, close) in suffixes.into_iter().rev() {
             if self.word(open) == "[" {
@@ -679,17 +709,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 {
                     start += 1;
                 }
-                let len = if start == close || start + 1 == close && self.word(start) == "*" {
-                    if self.in_params != 0 && !vla.is_empty() {
-                        // `T a[][n]`: only the inner bound survives adjustment.
-                        let span = self.span(start);
-                        let size = self.a.fresh_temp_var("adjusted", Types::U64, span);
-                        let zero = self.a.uint_lit(0, Types::U64, span);
-                        vla.push((size, zero));
-                    }
+                let mut variable = false;
+                let len = if start == close {
                     None
+                } else if start + 1 == close && self.word(start) == "*" {
+                    if self.prototype != Some(true) {
+                        return Err(self.err(start, "[*] requires function prototype scope"));
+                    }
+                    // C 6.7.6.2: unspecified VLA extents are complete types,
+                    // unlike [] and distinct from GNU zero-length arrays.
+                    variable = true;
+                    Some(0)
                 } else {
-                    let n = if self.current.is_some() || self.in_params != 0 {
+                    let n = if self.current.is_some() || self.prototype.is_some() {
                         let e = self.expr(start, close)?;
                         if !self.t.is_integral_or_unscoped_enum(self.a.expr(e).ty) {
                             return Err(self.err(start, "non-integer array bound"));
@@ -707,12 +739,6 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         {
                             n
                         } else {
-                            if group.is_some() {
-                                return Err(self.err(
-                                    start,
-                                    "variably modified pointer declarator is not supported",
-                                ));
-                            }
                             if constant.is_some_and(|n| n < 0) {
                                 return Err(self.err(start, "negative array bound"));
                             }
@@ -726,8 +752,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                             let bytes = self.bin(Op::Mul, count, width, start);
                             let bytes = self.synth(bytes)?;
                             let size = self.a.fresh_temp_var("vla_bytes", Types::U64, span);
-                            vla.push((size, bytes));
-                            0
+                            vla.push((size, Some(bytes)));
+                            variable = constant.is_none();
+                            constant.unwrap_or(0)
                         }
                     } else {
                         self.constant(start, close)?
@@ -744,10 +771,15 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     }
                     Some(n)
                 };
-                ty = self
+                let array = self
                     .t
                     .try_intern_array(ty, len)
                     .map_err(|e| self.err(open, e))?;
+                ty = if variable {
+                    self.t.intern_variable_array(ty)
+                } else {
+                    array
+                };
             } else {
                 let mut param_tys = vec![];
                 let mut variadic = open + 1 == close
@@ -763,7 +795,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     && self.ident(open + 1)
                     && !self.decl_start(open + 1)
                     && matches!(self.word(open + 2), "," | ")");
-                self.in_params += 1;
+                let outer = self.prototype.replace(self.word(*i) != "{");
                 self.scopes.push(Scope::default());
                 for (mut pos, last) in self.parts(open + 1, close) {
                     if self.word(pos) == "..." && pos + 1 == last && last == close {
@@ -783,7 +815,8 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     } else {
                         self.spec(&mut pos, last)?
                     };
-                    let d = self.declarator(&mut pos, last, pty, &mut spec.attrs)?;
+                    let d =
+                        self.declarator(&mut pos, last, pty, &spec.base_shape, &mut spec.attrs)?;
                     if pos != last || self.t.is_void(d.ty) {
                         return Err(self.err(pos, "invalid parameter"));
                     }
@@ -806,20 +839,24 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     let param = *params.last().unwrap();
                     // C 6.9.1: parameter bound expressions are evaluated at
                     // function entry, not when a prototype is encountered.
-                    self.bind_vla_shape(param, &d.vla, &mut param_bounds);
+                    // The outer bound of an array parameter is evaluated
+                    // but not part of the adjusted pointer's stride.
+                    let adjusted = matches!(self.kind(d.ty), T::Array { len: Some(_), .. });
+                    self.bind_vla_shape(param, &d.vla, adjusted, &mut param_bounds);
                     if let Some(ident) = d.name {
                         self.scope().names.insert(ident, Binding::Local(param));
                     }
                 }
                 self.scopes.pop();
-                self.in_params -= 1;
+                self.prototype = outer;
                 if old_style {
                     let mut seen = FxHashSet::default();
                     while *i < end && self.decl_start(*i) {
                         let (base, spec) = self.spec(i, end)?;
                         loop {
                             let mut attr = spec.attrs.clone();
-                            let param = self.declarator(i, end, base, &mut attr)?;
+                            let param =
+                                self.declarator(i, end, base, &spec.base_shape, &mut attr)?;
                             let n = param
                                 .name
                                 .ok_or_else(|| self.err(*i, "expected parameter name"))?;
@@ -871,7 +908,15 @@ impl<B: ComputeBackend> Parser<'_, B> {
         }
         let result = if let Some((mut lo, hi)) = group {
             let mut inner = Attrs::default();
-            let d = self.declarator(&mut lo, hi, ty, &mut inner)?;
+            let mut d = self.declarator(&mut lo, hi, ty, &[], &mut inner)?;
+            if !vla.is_empty() {
+                // In `T (*p)[n]` the suffix belongs to the pointee. Bind
+                // its saved count to p, not to a stack allocation for p.
+                if !d.vla.is_empty() || d.ty != ty && self.pointee(d.ty) != Some(ty) {
+                    return Err(self.err(lo, "unsupported nested variably modified declarator"));
+                }
+                d.vla = vla;
+            }
             if lo != hi {
                 return Err(self.err(lo, "invalid parenthesized declarator"));
             }
@@ -891,20 +936,29 @@ impl<B: ComputeBackend> Parser<'_, B> {
     pub(super) fn type_name(&mut self, lo: usize, hi: usize) -> Result<Ty> {
         Ok(self.type_name_with_size(lo, hi)?.0)
     }
-    pub(super) fn type_name_with_size(
-        &mut self,
-        mut lo: usize,
-        hi: usize,
-    ) -> Result<(Ty, Option<ExprId>)> {
+    fn type_declarator(&mut self, mut lo: usize, hi: usize) -> Result<Declarator> {
         let (ty, mut spec) = self.spec(&mut lo, hi)?;
-        let d = self.declarator(&mut lo, hi, ty, &mut spec.attrs)?;
+        let d = self.declarator(&mut lo, hi, ty, &spec.base_shape, &mut spec.attrs)?;
         if lo != hi || d.name.is_some() {
             return Err(self.err(lo, "expected type name"));
         }
+        Ok(d)
+    }
+    pub(super) fn type_name_with_size(
+        &mut self,
+        lo: usize,
+        hi: usize,
+    ) -> Result<(Ty, Option<ExprId>)> {
+        let d = self.type_declarator(lo, hi)?;
+        if !matches!(self.kind(d.ty), T::Array { .. }) {
+            return Ok((d.ty, None));
+        }
         let mut sizes = d.vla.into_iter().rev();
-        let bytes = sizes.next().map(|(_, outer)| {
-            sizes.fold(outer, |body, (tmp_var, init)| {
-                self.value(
+        let bytes = sizes.next().map(|(var, init)| {
+            let outer = init.unwrap_or_else(|| self.raw(E::VarRef(var), lo));
+            sizes.fold(outer, |body, (tmp_var, init)| match init {
+                None => body,
+                Some(init) => self.value(
                     E::LetTmp {
                         tmp_var,
                         init,
@@ -912,25 +966,82 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     },
                     Types::U64,
                     lo,
-                )
+                ),
             })
         });
         Ok((d.ty, bytes))
     }
-    fn bind_vla_shape(&mut self, var: VarId, shape: &[(VarId, ExprId)], out: &mut Vec<StmtId>) {
-        if shape.is_empty() {
-            return;
+    /// Bound storage belongs to the function, but assignments must stay at
+    /// the cast site (including inside a short-circuit or unevaluated arm).
+    pub(super) fn cast_type(
+        &mut self,
+        lo: usize,
+        hi: usize,
+    ) -> Result<(Ty, Option<(VarId, ExprId)>)> {
+        let d = self.type_declarator(lo, hi)?;
+        if d.vla.is_empty() || !self.t.is_pointer(d.ty) {
+            return Ok((d.ty, None));
         }
+        let mut sequence = None;
+        for &(var, init) in &d.vla {
+            if let Some(rhs) = init {
+                self.cast_temps.push(
+                    self.a
+                        .push_stmt(S::VarDecl { var, init: None }, self.span(lo)),
+                );
+                let lhs = self.raw(E::VarRef(var), lo);
+                let store = self.raw(
+                    E::Assign {
+                        op: AssignOp::Assign,
+                        lhs,
+                        rhs,
+                    },
+                    lo,
+                );
+                sequence = Some(match sequence {
+                    None => store,
+                    Some(prev) => self.bin(Op::Comma, prev, store, lo),
+                });
+            }
+        }
+        let key = d.vla.last().unwrap().0;
         self.vla_sizes
-            .insert(var, shape.iter().rev().map(|&(id, _)| id).collect());
-        for &(var, bytes) in shape {
-            out.push(self.a.push_stmt(
-                S::VarDecl {
-                    var,
-                    init: Some(bytes),
-                },
-                self.a.var(var).span,
-            ));
+            .insert(key, d.vla.iter().rev().map(|&(id, _)| id).collect());
+        Ok((
+            d.ty,
+            Some((key, sequence.unwrap_or_else(|| self.int(0, lo)))),
+        ))
+    }
+    fn saved_extents(&self, owner: VarId, skip: usize) -> Vec<Extent> {
+        self.vla_sizes[&owner]
+            .iter()
+            .skip(skip)
+            .rev()
+            .map(|&v| (v, None))
+            .collect()
+    }
+    fn bind_vla_shape(
+        &mut self,
+        owner: VarId,
+        shape: &[Extent],
+        adjusted: bool,
+        out: &mut Vec<StmtId>,
+    ) {
+        if shape.len() > usize::from(adjusted) {
+            let sizes = shape
+                .iter()
+                .rev()
+                .skip(usize::from(adjusted))
+                .map(|&(id, _)| id);
+            self.vla_sizes.insert(owner, sizes.collect());
+        }
+        for &(var, init) in shape {
+            if init.is_some() {
+                out.push(
+                    self.a
+                        .push_stmt(S::VarDecl { var, init }, self.a.var(var).span),
+                );
+            }
         }
     }
     fn static_assert(&mut self, i: &mut usize, end: usize) -> Result<bool> {
@@ -1012,6 +1123,15 @@ impl<B: ComputeBackend> Parser<'_, B> {
         }
         Ok(())
     }
+    fn compatible_prototypes(&self, x: FuncSigId, y: FuncSigId) -> bool {
+        let (a, b) = (self.t.func_sig(x), self.t.func_sig(y));
+        a.ret_ty == b.ret_ty && a.is_variadic == b.is_variadic
+            && a.params.len() == b.params.len()
+            && a.params.iter().zip(&b.params).all(|(&l, &r)| {
+                l == r || matches!((self.pointee(l), self.pointee(r)), (Some(p), Some(q))
+                    if self.t.top_quals(p) == self.t.top_quals(q) && self.t.compatible_c_arrays(p, q))
+            })
+    }
     pub(super) fn declaration(
         &mut self,
         i: &mut usize,
@@ -1040,7 +1160,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 return Ok(());
             }
         }
-        let (base, spec) = self.spec(i, end)?;
+        let (base, mut spec) = self.spec(i, end)?;
+        // Evaluate a shared typeof specifier once for all declarators.
+        for (var, init) in &mut spec.base_shape {
+            if init.is_some() {
+                out.push(self.a.push_stmt(
+                    S::VarDecl {
+                        var: *var,
+                        init: init.take(),
+                    },
+                    self.a.var(*var).span,
+                ));
+            }
+        }
         if self.word(*i) == ";" && matches!(self.kind(base), T::Record(_) | T::Enum(_)) {
             *i += 1;
             return Ok(());
@@ -1054,22 +1186,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 name,
                 mut ty,
                 params,
-                vla,
+                mut vla,
                 param_bounds,
-            } = self.declarator(i, end, base, &mut attrs)?;
+            } = self.declarator(i, end, base, &spec.base_shape, &mut attrs)?;
             let ident = name.ok_or_else(|| self.err(at, "expected declarator name"))?;
             let name = self.a.intern_str(&ident);
             let init = self.word(*i) == "=";
-            if !vla.is_empty()
-                && (init
-                    || spec.external
-                    || spec.internal
-                    || spec.tls
-                    || spec.typedef
-                    || !matches!(self.kind(ty), T::Array { .. }))
-            {
-                return Err(self.err(at, "VLA requires an uninitialized automatic object"));
-            }
             if spec.constexpr && !init {
                 return Err(self.err(at, "constexpr object requires an initializer"));
             }
@@ -1093,7 +1215,41 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 let e = self.expr(*i + 1, next)?;
                 ty = self.a.expr(e).ty;
-                inferred = Some(e);
+                if let Some((v, level)) = self.vla_stride(e) {
+                    vla = self.saved_extents(v, level);
+                }
+                inferred = Some(match self.kind(ty) {
+                    T::Array { elem, .. } => {
+                        ty = self.t.intern_ptr(elem);
+                        self.check(e, ty)?
+                    }
+                    T::Func(_) => {
+                        ty = self.t.intern_ptr(ty);
+                        self.check(e, ty)?
+                    }
+                    _ => e,
+                });
+            }
+            let array = matches!(self.kind(ty), T::Array { .. });
+            let zero_vla = array
+                && init
+                && self.opts.c23()
+                && next == *i + 3
+                && self.word(*i + 1) == "{"
+                && self.word(*i + 2) == "}";
+            if !vla.is_empty()
+                && (global
+                    || spec.constexpr
+                    || spec.external
+                    || spec.internal
+                    || spec.tls
+                    || array && init && !zero_vla
+                    || !array && !self.t.is_pointer(ty))
+            {
+                return Err(self.err(at, "VLA requires an uninitialized automatic object"));
+            }
+            if !vla.is_empty() {
+                self.active_vm.push(at);
             }
             if spec.typedef {
                 if let Some(align) = attrs.align {
@@ -1102,8 +1258,15 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         .apply_gnu_typedef_align(ty, align.bytes())
                         .map_err(|e| self.err(at, e))?;
                 }
-                if let Some(old) = self.scope().names.insert(ident, Binding::Typedef(ty))
-                    && !matches!(old,Binding::Typedef(t) if ty==t)
+                let shape = vla.last().map(|&(key, _)| {
+                    self.bind_vla_shape(key, &vla, false, out);
+                    key
+                });
+                if let Some(old) = self
+                    .scope()
+                    .names
+                    .insert(ident, Binding::Typedef(ty, shape))
+                    && !matches!(old,Binding::Typedef(t, None) if ty==t && shape.is_none())
                 {
                     return Err(self.err(at, "conflicting typedef"));
                 }
@@ -1160,6 +1323,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                                     *slot = ty;
                                 }
                             }
+                            (T::Func(x), T::Func(y)) if self.compatible_prototypes(x, y) => {}
                             (T::Func(x), T::Func(y))
                                 if !self.opts.c23()
                                     && self.t.func_sig(x).ret_ty == self.t.func_sig(y).ret_ty
@@ -1275,18 +1439,25 @@ impl<B: ComputeBackend> Parser<'_, B> {
                             }
                         }
                         let (mut body, _) = self.block(i, end, false)?;
-                        for (target, pos) in std::mem::take(&mut self.gotos) {
-                            if !self.labels.contains(&target) {
+                        for (target, pos, active) in std::mem::take(&mut self.gotos) {
+                            let Some(destination) = self.labels.get(&target) else {
                                 return Err(self.err(
-                                    pos,
+                                    pos + 1,
                                     format!("undefined label `{}`", self.a.get_str(target)),
                                 ));
+                            };
+                            if !active.starts_with(destination) {
+                                return Err(self.err(pos, format!(
+                                    "{ident}: goto {} enters a cleanup scope, bypassing a variably modified declaration",
+                                    self.a.get_str(target)
+                                )));
                             }
                         }
                         self.labels.clear();
                         if unused {
                             self.omit.insert(id);
                         }
+                        conversions.append(&mut self.cast_temps);
                         conversions.extend(param_bounds);
                         if !conversions.is_empty() {
                             conversions.push(body);
@@ -1409,8 +1580,8 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 {
                     return Err(self.err(at, "redeclaration of local"));
                 }
-                let value = if let Some(&(len, _)) = vla.last() {
-                    self.bind_vla_shape(var, &vla, out);
+                self.bind_vla_shape(var, &vla, false, out);
+                let value = if array && let Some(&(len, _)) = vla.last() {
                     let size = self.raw(E::VarRef(len), at);
                     let size = self.synth(size)?;
                     let align = self
@@ -1421,6 +1592,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         BuiltinId::StackAlloc {
                             align,
                             scoped: true,
+                            zeroed: zero_vla,
                         },
                         &[size],
                         ty,

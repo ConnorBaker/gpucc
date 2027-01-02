@@ -6,6 +6,7 @@ pub(super) struct Switch {
     labels: Vec<(StmtId, usize, Option<i128>)>,
     seen: std::collections::BTreeMap<i128, i128>,
     default: bool,
+    vm_depth: usize,
 }
 
 impl<B: ComputeBackend> Parser<'_, B> {
@@ -30,6 +31,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
         let close = self.close(start, end)?;
         *i += 1;
         self.scopes.push(Scope::default());
+        let depth = self.active_vm.len();
         let mut stmts = vec![];
         while *i < close {
             if matches!(self.word(*i), "case" | "default") {
@@ -56,6 +58,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
         } else {
             None
         };
+        self.active_vm.truncate(depth);
         let scope = self.scopes.pop().unwrap();
         let body = self.scope_stmt(&stmts, &scope.cleanups, start);
         *i += 1;
@@ -93,7 +96,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
     fn label(&mut self, i: &mut usize) -> Result<StmtId> {
         let name = self.word(*i).to_owned();
         let label = self.a.intern_str(&name);
-        if !self.labels.insert(label) {
+        if self.labels.insert(label, self.active_vm.clone()).is_some() {
             return Err(self.err(*i, format!("duplicate label `{name}`")));
         }
         let span = self.span(*i);
@@ -143,7 +146,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 let name = self.word(*i).to_owned();
                 let target = self.a.intern_str(&name);
-                self.gotos.push((target, *i));
+                self.gotos.push((target, at, self.active_vm.clone()));
                 self.expect(*i + 1, ";")?;
                 *i += 2;
                 S::Goto { target }
@@ -194,6 +197,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 let close = self.close(*i, end)?;
                 *i += 1;
                 self.scopes.push(Scope::default());
+                let depth = self.active_vm.len();
                 let mut initial = vec![];
                 if self.decl_start(*i) {
                     self.declaration(i, close, &mut initial)?;
@@ -231,6 +235,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     },
                     self.span(at),
                 );
+                self.active_vm.truncate(depth);
                 let scope = self.scopes.pop().unwrap();
                 initial.push(loop_stmt);
                 return Ok(self.scope_stmt(&initial, &scope.cleanups, at));
@@ -297,11 +302,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
     }
     fn case_label(&mut self, i: &mut usize, end: usize) -> Result<StmtId> {
         let at = *i;
-        let ty = self
+        let switch = self
             .switches
             .last()
-            .ok_or_else(|| self.err(at, "case outside switch"))?
-            .ty;
+            .ok_or_else(|| self.err(at, "case outside switch"))?;
+        if self.active_vm.len() != switch.vm_depth {
+            return Err(self.err(at, "switch enters a variably modified declaration's scope"));
+        }
+        let ty = switch.ty;
         let T::Int { bits, signed } = self.kind(ty) else {
             return Err(self.err(at, "invalid switch type"));
         };
@@ -377,6 +385,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
             labels: vec![],
             seen: Default::default(),
             default: false,
+            vm_depth: self.active_vm.len(),
         });
         let compound = self.word(*i) == "{";
         let body = self.statement(i, end)?;

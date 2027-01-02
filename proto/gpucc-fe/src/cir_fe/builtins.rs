@@ -315,6 +315,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     Builtin::StackAlloc {
                         align,
                         scoped: false,
+                        zeroed: false,
                     },
                     &[bytes],
                     ptr,
@@ -503,12 +504,47 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     Types::F32 => (f32::INFINITY.to_bits().into(), 22),
                     _ => (f64::INFINITY.to_bits().into(), 51),
                 };
-                let bits = if !nan {
-                    infinity
-                } else if name.starts_with("nans") {
-                    infinity | 1
+                if parts.len() != usize::from(nan) {
+                    return Err(self.err(at, "invalid floating constant arity"));
+                }
+                let bits = if nan {
+                    let (lo, hi) = parts[0];
+                    let tag = self.expr(lo, hi)?;
+                    let E::StringLit(id) = self.a.expr(tag).kind else {
+                        // A nonliteral tag may have side effects, so do not
+                        // discard it and silently synthesize a default NaN.
+                        if name.starts_with("nans") {
+                            return Err(self.err(lo, "expected signaling NaN payload literal"));
+                        }
+                        let ptr = self.t.intern_ptr(self.t.plain_char_ty());
+                        let arg = self.cast(tag, ptr, lo)?;
+                        return Ok(Some(self.custom(name, &[arg], ty, at)));
+                    };
+                    let bytes = self.a.get_bytes(id).split(|&b| b == 0).next().unwrap();
+                    let tag = std::str::from_utf8(bytes).unwrap_or("");
+                    let (digits, radix) = if let Some(s) =
+                        tag.strip_prefix("0x").or_else(|| tag.strip_prefix("0X"))
+                    {
+                        (s, 16)
+                    } else if tag.starts_with('0') {
+                        (tag, 8)
+                    } else {
+                        (tag, 10)
+                    };
+                    let payload =
+                        u128::from_str_radix(digits, radix).unwrap_or(0) & ((1 << quiet) - 1);
+                    if name.starts_with("nans") {
+                        infinity
+                            | if payload == 0 {
+                                1 << (quiet - 1)
+                            } else {
+                                payload
+                            }
+                    } else {
+                        infinity | (1 << quiet) | payload
+                    }
                 } else {
-                    infinity | (1 << quiet)
+                    infinity
                 };
                 self.value(E::FloatLit(bits), ty, at)
             }

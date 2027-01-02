@@ -327,6 +327,9 @@ impl CirConstEval<'_> {
             (Neg, V::F32(x)) => V::F32(-x),
             (Neg, V::F64(x)) => V::F64(-x),
             (Neg, V::F128(x)) => V::F128(x ^ (1 << 127)),
+            (Neg, V::FloatBits(x)) if self.types.unqualified(ty) == Types::F80_X87 => {
+                V::FloatBits(x ^ (1 << 79))
+            }
             (Neg, V::Int { raw, bits, signed }) => {
                 if signed && raw == 1 << (bits - 1) {
                     return Err(Error::SignedOverflow);

@@ -712,3 +712,60 @@ fn c_cutover_decl_annotations_and_intrinsic_opcodes() {
         );
     }
 }
+
+#[test]
+fn variably_modified_scopes_and_fixed_bounds_are_checked() {
+    for src in [
+        "void f(int n){goto x; int (*p)[n]; x:;}",
+        "void f(int n, int a[*][*]){}",
+        "void f(int a[3][4]); void f(int a[3][5]){}",
+        "void f(int n){goto x; typedef int row[n]; x:;}",
+        "void f(int n){switch(n){case 1: int (*p)[n]; case 2:;}}",
+        "void f(int n){int a[n][4]; int (*p)[3]=a;}",
+        "void f(int n){int a[n]; int (*p)[n]=&a; p+=1.0;}",
+        "void f(int n){int a[n]; int (*p)[n]=&a; p[1.0][0]=0;}",
+        "void f(int n){int a[n]={1};}",
+        "void f(void){int (*p)[0]; int (*q)[4]=p;}",
+    ] {
+        let bytes = src.as_bytes();
+        let result = parse_tu(
+            cpu_parse_tu(bytes).as_view(bytes),
+            FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu23),
+        )
+        .and_then(|c| c.lower(&SequentialBackend));
+        assert!(result.is_err(), "accepted {src}");
+    }
+}
+
+#[test]
+fn static_inline_roots_are_retained_and_unreferenced_bodies_still_pruned() {
+    both(
+        r#"
+        static inline int unused(void){return 0;}
+        static inline int stored(void){return 1;}
+        static inline int local(void){return 2;}
+        static inline void release(int *p){*p=3;}
+        static inline void __attribute__((constructor)) start(void){}
+        static inline void __attribute__((destructor)) stop(void){}
+        static inline int target(void){return 4;}
+        int (*global)(void)=&stored;
+        extern int exported(void) __attribute__((alias("t\141r" "get")));
+        int f(void){
+            static int (*pf)(void)=local;
+            int x __attribute__((cleanup(release)))=5;
+            return pf()+global()+exported();
+        }
+        "#,
+        |_, pipe| {
+            let host = &pipe.split.host;
+            let emitted = |name: &str| host.funcs.iter().any(|f| f.name == name);
+            assert!(!emitted("unused"));
+            for name in ["stored", "local", "release", "start", "stop", "target"] {
+                assert!(emitted(name), "pruned {name}");
+            }
+            assert_eq!(host.ctors[0].func_name, "start");
+            assert_eq!(host.dtors[0].func_name, "stop");
+            assert_eq!(host.symbol_aliases[0].target_name, "target");
+        },
+    );
+}

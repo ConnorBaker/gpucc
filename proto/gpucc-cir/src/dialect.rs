@@ -383,16 +383,21 @@ impl FpTest {
         let exp = (raw >> fraction) & max;
         let sig = raw & ((1u128 << fraction) - 1);
         let infinite = exp == max && sig == if bits == 80 { 1 << 63 } else { 0 };
-        let normal = exp != 0 && exp != max;
+        // The x87 integer bit is explicit. Pseudo-denormals encode the
+        // same normal values as exponent 1; an absent integer bit with a
+        // nonzero exponent is an unsupported encoding (NaN).
+        let integer = bits == 80 && sig >> 63 != 0;
+        let finite = exp != max && (bits != 80 || exp == 0 || integer);
+        let normal = finite && (exp != 0 || integer);
         Some(match self {
             Self::Sign => sign,
-            Self::Finite => i32::from(exp != max),
+            Self::Finite => i32::from(finite),
             Self::Infinite => i32::from(infinite),
             Self::InfSign => i32::from(infinite) * (1 - 2 * sign),
-            Self::Nan => i32::from(exp == max && !infinite),
+            Self::Nan => i32::from(!finite && !infinite),
             Self::Normal => i32::from(normal),
-            Self::Class if normal => 4,
-            Self::Class if exp == 0 => 2 + i32::from(sig != 0),
+            Self::Class if normal => 2,
+            Self::Class if finite => 3 + i32::from(sig == 0),
             Self::Class => i32::from(infinite),
         })
     }
@@ -466,6 +471,8 @@ pub enum BuiltinId {
     StackAlloc {
         align: u32,
         scoped: bool,
+        /// C23 empty initialization of a variable-length array.
+        zeroed: bool,
     },
     FrameAddress,
     ReturnAddress,
@@ -1359,6 +1366,48 @@ mod tests {
                 );
             }
             _ => panic!("expected Scope"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod floating_tests {
+    use super::FpTest::*;
+
+    #[test]
+    fn class_argument_order_and_x87_explicit_integer_bit() {
+        for (bits, shift, max, integer) in [
+            (32, 23, 255, 0),
+            (64, 52, 2047, 0),
+            (80, 64, 32767, 1u128 << 63),
+            (128, 112, 32767, 0),
+        ] {
+            let inf = (max << shift) | integer;
+            for (raw, class) in [
+                (0, 4),
+                (1, 3),
+                ((1 << shift) | integer, 2),
+                (inf, 1),
+                (inf | 1, 0),
+            ] {
+                for sign in [0, 1] {
+                    let value = raw | ((sign as u128) << (bits - 1));
+                    assert_eq!(Class.eval(bits, value), Some(class));
+                    assert_eq!(Sign.eval(bits, value), Some(sign));
+                    assert_eq!(
+                        InfSign.eval(bits, value),
+                        Some(if class == 1 { 1 - 2 * sign } else { 0 })
+                    );
+                }
+            }
+        }
+        let pseudo = (1u128 << 63) | 17;
+        let unnormal = (1u128 << 64) | 17;
+        for (raw, class) in [(pseudo, 2), (unnormal, 0), (32767u128 << 64, 0)] {
+            assert_eq!(Class.eval(80, raw), Some(class));
+            assert_eq!(Normal.eval(80, raw), Some(i32::from(class == 2)));
+            assert_eq!(Finite.eval(80, raw), Some(i32::from(class == 2)));
+            assert_eq!(Nan.eval(80, raw), Some(i32::from(class == 0)));
         }
     }
 }

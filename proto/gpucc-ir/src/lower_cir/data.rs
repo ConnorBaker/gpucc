@@ -299,13 +299,14 @@ impl<'a> Context<'a> {
             (true, false, false) => Tbss,
             (true, false, true) => Tdata,
             (false, true, _) => Extern,
-            (false, false, false) => Bss,
             // The ELF emitter only attaches relocations to .data/.tdata.
-            (false, false, true)
+            (false, false, _)
                 if (is_const || self.types.top_quals(ty).is_const()) && relocs.is_empty() =>
             {
+                bytes.resize(size as usize, 0);
                 Rodata
             }
+            (false, false, false) => Bss,
             _ => Data,
         };
         mir.globals.push(MirGlobalVar {

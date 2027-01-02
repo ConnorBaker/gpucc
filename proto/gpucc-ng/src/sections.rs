@@ -37,12 +37,20 @@ pub(super) fn place_objects(
         .map(|(i, s)| (s.name.clone(), i))
         .collect();
     let mut sections = FxHashMap::default();
+    let code: rustc_hash::FxHashSet<_> = host
+        .funcs
+        .iter()
+        .filter_map(|f| annotations.get(&f.name))
+        .collect();
     let mut retained = Vec::new();
     for g in std::mem::take(&mut host.globals) {
         let Some(name) = annotations.get(&g.name).filter(|_| !g.section.is_extern()) else {
             retained.push(g);
             continue;
         };
+        if code.contains(name) {
+            return Err(format!("section type conflict for `{name}`"));
+        }
         let mut flags = SHF_ALLOC;
         if g.section != GlobalSectionKind::Rodata {
             flags |= SHF_WRITE;
@@ -50,12 +58,15 @@ pub(super) fn place_objects(
         if g.section.is_tls() {
             flags |= SHF_TLS;
         }
-        let kind = match name.as_str() {
-            ".bss" | ".tbss" => SHT_NOBITS,
-            ".init_array" => SHT_INIT_ARRAY,
-            ".fini_array" => SHT_FINI_ARRAY,
-            ".preinit_array" => SHT_PREINIT_ARRAY,
-            _ => SHT_PROGBITS,
+        // Match GNU as section families, including priority and per-symbol
+        // suffixes. A similarly prefixed name such as .bssdata is unrelated.
+        let family = name.strip_prefix('.').and_then(|s| s.split('.').next());
+        let (kind, entsize) = match family {
+            Some("bss" | "tbss") => (SHT_NOBITS, 0),
+            Some("init_array") => (SHT_INIT_ARRAY, 8),
+            Some("fini_array") => (SHT_FINI_ARRAY, 8),
+            Some("preinit_array") => (SHT_PREINIT_ARRAY, 8),
+            _ => (SHT_PROGBITS, 0),
         };
         let index = *sections.entry(name).or_insert_with(|| {
             module.sections.push(Section {
@@ -63,7 +74,7 @@ pub(super) fn place_objects(
                 kind,
                 flags,
                 align: 1,
-                entsize: 0,
+                entsize,
                 data: vec![],
                 size: 0,
                 relocs: vec![],

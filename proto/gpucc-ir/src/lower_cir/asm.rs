@@ -179,7 +179,7 @@ const X86: [[&str; 4]; 11] = [
     ["r12", "r12d", "r12w", "r12b"],
 ];
 fn gp_clobber(arm: bool, name: &str) -> Option<usize> {
-    let name = name.trim_start_matches('%').to_ascii_lowercase();
+    let name = name.trim().trim_start_matches('%').to_ascii_lowercase();
     if arm {
         match name.as_str() {
             "ip0" => Some(16),
@@ -328,8 +328,12 @@ impl Builder<'_, '_> {
                     .filter_map(|op| fixed(class(op))),
             );
         }
+        // Prefer call-clobbered registers. If the template itself uses
+        // these, the stub can preserve x19..x28 around the operation.
+        // Never allocate the platform register, frame pointer or LR.
         let mut available = (0..if arm { 18 } else { X86.len() })
             .rev()
+            .chain(19..if arm { 29 } else { 19 })
             .filter(|i| !reserved.contains(i));
         let frame = available.next().ok_or("no register for asm operands")?;
         let base = spelling(arm, frame, 8);
@@ -403,7 +407,9 @@ impl Builder<'_, '_> {
                 if !unavailable.insert(index) {
                     return Err("conflicting fixed register asm constraints".into());
                 }
-                if !arm && matches!(index, 1 | 10) {
+                if arm && index >= 19 {
+                    saved.push(spelling(true, index, 8));
+                } else if !arm && matches!(index, 1 | 10) {
                     saved.push(X86[index][0].into());
                 }
                 index
@@ -454,7 +460,9 @@ impl Builder<'_, '_> {
                 memory: mem,
             });
         }
-        if !arm && matches!(frame, 1 | 10) {
+        if arm && frame >= 19 {
+            saved.push(base);
+        } else if !arm && matches!(frame, 1 | 10) {
             saved.push(X86[frame][0].into());
         }
         // Operands need not appear textually in the template. In particular

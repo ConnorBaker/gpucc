@@ -55,7 +55,13 @@ impl Builder<'_, '_> {
             self.stack_op(arm, x86, &[mark], false);
         }
     }
-    pub(super) fn stack_alloc(&mut self, amount: ExprId, align: u32, scoped: bool) -> Result<Reg> {
+    pub(super) fn stack_alloc(
+        &mut self,
+        amount: ExprId,
+        align: u32,
+        scoped: bool,
+        zeroed: bool,
+    ) -> Result<Reg> {
         if self.cx.target == TargetArch::Ptx || !align.is_power_of_two() {
             return Err("invalid host stack allocation".into());
         }
@@ -105,6 +111,18 @@ impl Builder<'_, '_> {
          subq %%rsi, %%rsp
          pushq %%r11";
         let addr = self.stack_op(arm, x86, &[bytes, boundary, mask], true);
+        if zeroed {
+            // C23 6.7.11: `{}` zeroes all elements. Avoid a libc call even
+            // in freestanding mode and tolerate GNU zero-length allocations.
+            let init = self.block();
+            let done = self.block();
+            let nonempty = self.truth(bytes, false)?;
+            self.branch(nonempty, init, done)?;
+            self.current = init;
+            self.memory_loop(addr, None, bytes, false)?;
+            self.br(done);
+            self.current = done;
+        }
         if !scoped
             && self
                 .live

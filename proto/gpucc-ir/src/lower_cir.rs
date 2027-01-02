@@ -1162,9 +1162,8 @@ impl<'a, 'm> Builder<'a, 'm> {
             let dest = *dest;
             self.current = source;
             self.blocks[source].pop();
-            for &action in active[prefix..].iter().rev() {
-                self.cleanup(action);
-            }
+            self.live = active;
+            self.cleanup_to(prefix);
             self.br(dest);
         }
         self.finish_stack()?;
@@ -1496,33 +1495,8 @@ impl<'a, 'm> Builder<'a, 'm> {
         // can come from packed records, so use byte transfers on the device.
         let device = self.cx.target == TargetArch::Ptx;
         if size > 128 || (device && size > 16) {
-            let i = self.reg(MirType::I64);
-            self.emit(MirInst::const_int(i, MirType::I64, 0));
-            let loop_bb = self.block();
-            let end = self.block();
-            self.br(loop_bb);
-            self.current = loop_bb;
-            let val = if let Some(src) = src {
-                let p = self.op(MirOp::PtrAdd, MirType::Ptr, src, i);
-                self.value(MirOp::Load, MirType::U8, p, 0, volatile.into())
-            } else {
-                self.zero(MirType::U8)
-            };
-            let p = self.op(MirOp::PtrAdd, MirType::Ptr, dest, i);
-            self.store(p, val, MirType::U8);
-            let one = self.int(MirType::I64, 1);
-            self.emit(MirInst {
-                op: MirOp::Add,
-                ty: MirType::I64,
-                dst: i,
-                src0: i,
-                src1: one,
-                aux: 0,
-            });
             let n = self.int(MirType::I64, size.into());
-            let again = self.compare(MirCond::Ne, i, n);
-            self.branch(again, loop_bb, end)?;
-            self.current = end;
+            self.memory_loop(dest, src, n, volatile)?;
             return Ok(());
         }
         for ty in [MirType::U64, MirType::U32, MirType::U16, MirType::U8] {
@@ -1541,6 +1515,35 @@ impl<'a, 'm> Builder<'a, 'm> {
                 off += ty.byte_size();
             }
         }
+        Ok(())
+    }
+    fn memory_loop(&mut self, dest: Reg, src: Option<Reg>, n: Reg, volatile: bool) -> Result<()> {
+        let i = self.reg(MirType::I64);
+        self.emit(MirInst::const_int(i, MirType::I64, 0));
+        let loop_bb = self.block();
+        let end = self.block();
+        self.br(loop_bb);
+        self.current = loop_bb;
+        let val = if let Some(src) = src {
+            let p = self.op(MirOp::PtrAdd, MirType::Ptr, src, i);
+            self.value(MirOp::Load, MirType::U8, p, 0, volatile.into())
+        } else {
+            self.zero(MirType::U8)
+        };
+        let p = self.op(MirOp::PtrAdd, MirType::Ptr, dest, i);
+        self.store(p, val, MirType::U8);
+        let one = self.int(MirType::I64, 1);
+        self.emit(MirInst {
+            op: MirOp::Add,
+            ty: MirType::I64,
+            dst: i,
+            src0: i,
+            src1: one,
+            aux: 0,
+        });
+        let again = self.compare(MirCond::Ne, i, n);
+        self.branch(again, loop_bb, end)?;
+        self.current = end;
         Ok(())
     }
     fn snapshot(&mut self, src: Reg, ty: Ty) -> Result<Reg> {
@@ -1597,8 +1600,20 @@ impl<'a, 'm> Builder<'a, 'm> {
         self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
     }
     fn cleanup_to(&mut self, mark: usize) {
+        // A cleanup declared *before* a VLA may have acquired its address.
+        // Run every exiting callback in reverse construction order while the
+        // whole frame is still live, including on deferred goto edges. Only
+        // the oldest exiting mark is needed; an intervening alloca advances
+        // every enclosing mark on the path where it executes.
+        let mut restore = None;
         for i in (mark..self.live.len()).rev() {
-            self.cleanup(self.live[i]);
+            match self.live[i] {
+                action @ ActiveCleanup::RestoreStack(_) => restore = Some(action),
+                action => self.cleanup(action),
+            }
+        }
+        if let Some(action) = restore {
+            self.cleanup(action);
         }
     }
     fn exit(&mut self, target: Exit) -> Result<()> {
@@ -1837,7 +1852,16 @@ impl<'a, 'm> Builder<'a, 'm> {
                 for (i, arm) in arms.iter().enumerate() {
                     self.current = labels[i];
                     self.stmts(arm.body)?;
-                    self.check_join(depth, "switch dispatch")?;
+                    if i + 1 < arms.len() {
+                        self.check_join(depth, "switch dispatch")?;
+                    } else {
+                        // No subsequent label can bypass a declaration in
+                        // the last arm. Exit its lifetimes on fallthrough.
+                        if !self.terminated() {
+                            self.cleanup_to(depth);
+                        }
+                        self.live.truncate(depth);
+                    }
                     self.br(labels.get(i + 1).copied().unwrap_or(end));
                 }
                 self.breaks.pop();
@@ -2922,8 +2946,15 @@ impl<'a, 'm> Builder<'a, 'm> {
         use BuiltinId::*;
         match (b, args) {
             (FpTest { op, bits }, &[arg]) => return self.fp_test(op, bits, arg),
-            (StackAlloc { align, scoped }, &[amount]) => {
-                return self.stack_alloc(amount, align, scoped);
+            (
+                StackAlloc {
+                    align,
+                    scoped,
+                    zeroed,
+                },
+                &[amount],
+            ) => {
+                return self.stack_alloc(amount, align, scoped, zeroed);
             }
             (FrameAddress | ReturnAddress, []) if self.cx.target != TargetArch::Ptx => {
                 return Ok(self.value(

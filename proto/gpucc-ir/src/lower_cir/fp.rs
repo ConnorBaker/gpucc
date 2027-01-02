@@ -44,27 +44,43 @@ impl Builder<'_, '_> {
         let shift = self.int(U64, frac);
         let exp = self.op(MirOp::LShr, U64, raw, shift);
         let exp = self.op(MirOp::And, U64, exp, mask);
-        let finite = self.compare(MirCond::Ne, exp, mask);
-        if op == FpTest::Finite {
-            return Ok(finite);
-        }
-        let exp_set = self.compare(MirCond::Ne, exp, zero);
-        let normal = self.op(MirOp::And, I32, finite, exp_set);
-        if op == FpTest::Normal {
-            return Ok(normal);
-        }
         let fraction_mask = self.int(U64, (1 << frac) - 1);
         let mut fraction = self.op(MirOp::And, U64, raw, fraction_mask);
         if bits > 64 {
             let low = self.op(MirOp::Load, U64, ptr, 0);
             fraction = self.op(MirOp::Or, U64, fraction, low);
         }
+        let mut finite = self.compare(MirCond::Ne, exp, mask);
+        let leading = if bits == 80 {
+            // As in FpTest::eval, the explicit integer bit determines
+            // normality even with exponent zero. Reject unnormals as NaNs.
+            let shift = self.int(U64, 63);
+            let integer = self.op(MirOp::LShr, U64, fraction, shift);
+            let integer = self.cast(integer, I32)?;
+            let tiny = self.compare(MirCond::Eq, exp, zero);
+            let valid = self.op(MirOp::Or, I32, integer, tiny);
+            finite = self.op(MirOp::And, I32, finite, valid);
+            integer
+        } else {
+            self.compare(MirCond::Ne, exp, zero)
+        };
+        if op == FpTest::Finite {
+            return Ok(finite);
+        }
+        let normal = self.op(MirOp::And, I32, finite, leading);
+        if op == FpTest::Normal {
+            return Ok(normal);
+        }
         let expected = self.int(U64, if bits == 80 { i64::MIN } else { 0 });
         let special = self.compare(MirCond::Eq, exp, mask);
         let no_payload = self.compare(MirCond::Eq, fraction, expected);
         let infinite = self.op(MirOp::And, I32, special, no_payload);
         Ok(match op {
-            FpTest::Nan => self.op(MirOp::Xor, I32, special, infinite),
+            FpTest::Nan => {
+                let number = self.op(MirOp::Or, I32, finite, infinite);
+                let one = self.int(I32, 1);
+                self.op(MirOp::Xor, I32, number, one)
+            }
             FpTest::Infinite => infinite,
             FpTest::InfSign => {
                 let neg = self.op(MirOp::And, I32, sign, infinite);
@@ -72,14 +88,14 @@ impl Builder<'_, '_> {
                 self.op(MirOp::Sub, I32, infinite, twice)
             }
             FpTest::Class => {
-                // nan=0, inf=1, zero=2, subnormal=3, normal=4.
-                let nonzero = self.compare(MirCond::Ne, fraction, zero);
-                let tiny = self.compare(MirCond::Eq, exp, zero);
-                let sub = self.op(MirOp::And, I32, nonzero, tiny);
-                let base = self.op(MirOp::Add, I32, finite, normal);
-                let base = self.op(MirOp::Add, I32, base, base);
-                let extra = self.op(MirOp::Or, I32, infinite, sub);
-                self.op(MirOp::Add, I32, base, extra)
+                // GCC argument order: NaN, infinite, normal, subnormal, zero.
+                let tiny = self.op(MirOp::Sub, I32, finite, normal);
+                let empty = self.compare(MirCond::Eq, fraction, zero);
+                let is_zero = self.op(MirOp::And, I32, tiny, empty);
+                let base = self.op(MirOp::Add, I32, finite, finite);
+                let extra = self.op(MirOp::Or, I32, infinite, tiny);
+                let base = self.op(MirOp::Add, I32, base, extra);
+                self.op(MirOp::Add, I32, base, is_zero)
             }
             _ => unreachable!(),
         })

@@ -1265,6 +1265,7 @@ struct ResolvedInclude {
 struct ActiveUnitFrame {
     // Translation phase one may give `unit` a different digest.
     physical_digest: ContentDigest128,
+    columns: TrigraphColumns,
     unit: Arc<CachedHeaderUnit>,
     physical_path: PathBuf,
     logical_file: String,
@@ -1424,7 +1425,7 @@ impl Preprocessor {
         }
 
         // 2. Execute root translation unit iteratively on an explicit heap frame stack.
-        let root_unit = session.parse_unit(&root_blob, &root_label)?;
+        let (root_unit, columns) = session.parse_unit(&root_blob, &root_label)?;
         if let Err(ref cond_err) = root_unit.cond_validation {
             return Err(PreprocError::ConditionalNesting {
                 file: root_label,
@@ -1433,6 +1434,7 @@ impl Preprocessor {
         }
         let mut frame_stack = vec![ActiveUnitFrame {
             physical_digest: root_blob.digest,
+            columns,
             unit: root_unit,
             physical_path: root_path.to_path_buf(),
             logical_file: root_label,
@@ -1477,25 +1479,59 @@ struct TuSession {
     output_tokens: Vec<PpToken>,
 }
 
+/// Sparse phase-one edits in *translated* coordinates. Keep them in
+/// the physical include frame, not the cached unit: `??<` and `{` may
+/// share a parsed unit but must never share diagnostic columns.
+#[derive(Default)]
+pub(crate) struct TrigraphColumns(Vec<(u32, u32)>);
+
+impl TrigraphColumns {
+    pub(crate) fn physical(&self, line: u32, col: u32) -> u32 {
+        if self.0.is_empty() {
+            return col;
+        }
+        let start = self.0.partition_point(|&(l, _)| l < line);
+        let n = self.0[start..].partition_point(|&(l, c)| l == line && c < col);
+        col.saturating_add((n as u32).saturating_mul(2))
+    }
+}
+
 /// ISO C through C17 translates trigraphs *before* splicing, directive
 /// recognition and comment removal. Do not reinterpret macro expansions.
-pub fn replace_trigraphs(src: &[u8]) -> Option<Vec<u8>> {
-    let first = src.windows(2).position(|w| w == b"??")?;
+pub(crate) fn replace_trigraphs(src: &[u8]) -> Option<(Vec<u8>, TrigraphColumns)> {
+    if !src.windows(2).any(|w| w == b"??") {
+        return None;
+    }
+    let mut columns = TrigraphColumns::default();
     let mut out = Vec::with_capacity(src.len());
-    out.extend_from_slice(&src[..first]);
-    let mut i = first;
+    let (mut line, mut col) = (1, 1);
+    let mut i = if src.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
+    out.extend_from_slice(&src[..i]);
     while i < src.len() {
         if let [b'?', b'?', third, ..] = &src[i..]
             && let Some(idx) = b"=/'()!<>-".iter().position(|c| c == third)
         {
+            columns.0.push((line, col));
             out.push(b"#\\^[]|{}~"[idx]);
             i += 3;
         } else {
             out.push(src[i]);
             i += 1;
         }
+        match out.last() {
+            Some(b'\n') => {
+                line += 1;
+                col = 1;
+            }
+            Some(b'\r') => (),
+            _ => col += 1,
+        }
     }
-    Some(out)
+    Some((out, columns))
 }
 
 impl TuSession {
@@ -1503,17 +1539,21 @@ impl TuSession {
         &self,
         blob: &VfsBlob,
         label: &str,
-    ) -> Result<Arc<CachedHeaderUnit>, PreprocError> {
+    ) -> Result<(Arc<CachedHeaderUnit>, TrigraphColumns), PreprocError> {
         // Cache the translated spelling separately, while dependency digests
         // and pragma-once identities continue to use the physical contents.
         if self.trigraphs
-            && let Some(bytes) = replace_trigraphs(&blob.bytes)
+            && let Some((bytes, columns)) = replace_trigraphs(&blob.bytes)
         {
-            return self
+            let unit = self
                 .cache
-                .get_or_parse_unit(&self.cache.vfs.ingest_bytes(&bytes), label);
+                .get_or_parse_unit(&self.cache.vfs.ingest_bytes(&bytes), label)?;
+            return Ok((unit, columns));
         }
-        self.cache.get_or_parse_unit(blob, label)
+        Ok((
+            self.cache.get_or_parse_unit(blob, label)?,
+            TrigraphColumns::default(),
+        ))
     }
 
     fn new(config: &PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
@@ -1727,7 +1767,7 @@ impl TuSession {
         }
 
         let label = resolved.path.to_string_lossy().into_owned();
-        let unit = self.parse_unit(&blob, &label)?;
+        let (unit, columns) = self.parse_unit(&blob, &label)?;
 
         // $O(1)$ classic `#ifndef GUARD_H / #define GUARD_H ... #endif` MIOPT skip!
         if let Some(ref guard_macro) = unit.detected_include_guard
@@ -1753,6 +1793,7 @@ impl TuSession {
 
         frame_stack.push(ActiveUnitFrame {
             physical_digest: digest,
+            columns,
             unit,
             physical_path: resolved.path.clone(),
             logical_file: label,
@@ -1805,6 +1846,7 @@ impl TuSession {
         self.expander
             .expand_tokens_into(raw_code, &mut exp_ctx, |mut tok| {
                 let physical = (tok.line, tok.col);
+                tok.col = frame.columns.physical(tok.line, tok.col);
                 tok.file_id = frame.file_id;
                 tok.line =
                     ((tok.line as i64) + frame.line_delta).clamp(1, i64::from(u32::MAX)) as u32;

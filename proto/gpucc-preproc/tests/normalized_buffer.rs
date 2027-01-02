@@ -514,3 +514,33 @@ fn iso_trigraphs_precede_splices_without_changing_physical_header_identity() {
         );
     }
 }
+
+#[test]
+fn translated_units_keep_physical_columns_even_on_a_header_cache_hit() {
+    let mut cfg = PreprocConfig::new(TARGET, LangMode::C11).with_nostdlibinc();
+    cfg.gnu_extensions = false;
+    let pp = Preprocessor::with_new_cache(cfg);
+    for braces in ["{", "??<", "{"] {
+        let src = format!("#line 77 \"virtual.h\"\nint f(void){braces}return missing;}}\n");
+        let col = src.lines().nth(1).unwrap().find("missing").unwrap() as u32 + 1;
+        let stream = pp.preprocess_tokens_str(&src, Path::new("root.c")).unwrap();
+        for n in [
+            stream
+                .into_normalized_buffer(LangMode::C11, TARGET)
+                .unwrap(),
+            norm::normalize_preprocessed_text_with_trigraphs(
+                &src,
+                "root.i",
+                LangMode::C11,
+                TARGET,
+                true,
+            )
+            .unwrap(),
+        ] {
+            let off = text(&n).find("missing").unwrap();
+            let (_, name, line, column) = n.source_map.lookup(off as u32, 7).unwrap();
+            assert_eq!((name, line, column), ("virtual.h", 77, col));
+        }
+    }
+    assert_eq!(pp.cache().stats().unit_cache_hits, 2);
+}

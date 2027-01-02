@@ -8,7 +8,7 @@ use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_normalized_tu};
 use gpucc_hal::ParseWave;
 use gpucc_preproc::{
     LangMode, PreprocTarget,
-    norm::{ByteSourceMap, NormalizedSourceBuffer, normalize_preprocessed_text},
+    norm::{ByteSourceMap, NormalizedSourceBuffer, normalize_preprocessed_text_with_trigraphs},
 };
 
 pub(crate) struct WaveInput(Option<NormalizedSourceBuffer>);
@@ -35,15 +35,17 @@ impl WaveInput {
             stream.into_normalized_buffer(lang, target)?
         } else {
             let raw = std::mem::take(&mut tu.raw_preproc_text);
-            let translated = matches!(
+            let trigraphs = matches!(
                 tu.standard,
                 Standard::C89 | Standard::C95 | Standard::C99 | Standard::C11 | Standard::C17
-            )
-            .then(|| gpucc_preproc::include_cache::replace_trigraphs(raw.as_bytes()))
-            .flatten();
-            let text = std::str::from_utf8(translated.as_deref().unwrap_or(raw.as_bytes()))
-                .map_err(|e| e.to_string())?;
-            normalize_preprocessed_text(text, &tu.path.to_string_lossy(), lang, target)?
+            );
+            normalize_preprocessed_text_with_trigraphs(
+                &raw,
+                &tu.path.to_string_lossy(),
+                lang,
+                target,
+                trigraphs,
+            )?
         };
         if buf.as_bytes().len() > gpucc_vk::VulkanComputeEngine::MAX_PARSE_TU_BYTES {
             return Err(format!("parse TU too large: {}", tu.path.display()));

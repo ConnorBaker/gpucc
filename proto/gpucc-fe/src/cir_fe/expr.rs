@@ -255,16 +255,35 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
             }
             if let Some(bin) = op.compound_bin_op()
-                && let Some(rmw) = self.atomic_update(lhs, bin, Some(rhs), false, at)?
+                && let Some(rmw) = self.update(lhs, bin, Some(rhs), false, at)?
             {
                 return Ok(rmw);
             }
             E::Assign { op, lhs, rhs }
         } else {
             let op = binary(self.word(at)).ok_or_else(|| self.err(at, "expected operator"))?;
+            if matches!(op, Op::Add | Op::Sub) && !self.vla_sizes.is_empty() {
+                if let Some(shape) = self.vla_stride(lhs) {
+                    return self.vla_offset(lhs, rhs, op, shape, at);
+                }
+                if op == Op::Add
+                    && let Some(shape) = self.vla_stride(rhs)
+                {
+                    return self.vla_offset(rhs, lhs, op, shape, at);
+                }
+            }
             E::Binary { op, lhs, rhs }
         };
-        Ok(self.raw(kind, at))
+        let id = self.raw(kind, at);
+        let base = match kind {
+            E::Assign { .. } => lhs,
+            E::Binary { op: Op::Comma, .. } => rhs,
+            _ => return Ok(id),
+        };
+        if let Some(shape) = self.vla_stride(base) {
+            self.vla_subarrays.insert(id, shape);
+        }
+        Ok(id)
     }
     /// Resolve context-sensitive keys locally, e.g. `(T)*p` vs `(x)*y`,
     /// the full-expression middle arm of `?:`, or C `<` marked as an angle.
@@ -331,6 +350,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 let len = pending.len();
                 for (op, cond, then_expr, tmp) in pending.into_iter().rev() {
+                    let shape = self
+                        .vla_stride(tmp.map_or(then_expr, |(_, init)| init))
+                        .or_else(|| self.vla_stride(lhs));
                     lhs = self.raw(
                         E::Select {
                             cond,
@@ -352,6 +374,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     if len > 16 {
                         self.synth(lhs)?;
                         lhs = ConstFoldPass::new(&self.t).fold_expr(&mut self.a, lhs);
+                    }
+                    if let Some(shape) = shape {
+                        self.vla_subarrays.insert(lhs, shape);
                     }
                 }
                 chain.value = lhs;
@@ -385,7 +410,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
             *i += 1;
             let operand = self.bind(i, end, 16)?;
             if matches!(op, U::PreInc | U::PreDec)
-                && let Some(rmw) = self.atomic_update(
+                && let Some(rmw) = self.update(
                     operand,
                     if op == U::PreInc { Op::Add } else { Op::Sub },
                     None,
@@ -395,7 +420,22 @@ impl<B: ComputeBackend> Parser<'_, B> {
             {
                 return Ok(rmw);
             }
-            return Ok(self.raw(E::Unary { op, operand }, at));
+            let id = self.raw(E::Unary { op, operand }, at);
+            if let Some((v, level)) = self.vla_designator(operand) {
+                match op {
+                    U::Deref if level < self.vla_sizes[&v].len() => {
+                        self.vla_subarrays.insert(id, (v, level + 1));
+                    }
+                    U::AddrOf if level > 0 => {
+                        let ty = self.ty(operand)?;
+                        if matches!(self.kind(ty), T::Array { .. }) {
+                            self.vla_subarrays.insert(id, (v, level - 1));
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            return Ok(id);
         }
         if self.word(at) == "__extension__" {
             *i += 1;
@@ -428,11 +468,13 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 if size
                     && matches!(self.kind(self.a.expr(e).ty), T::Array { .. })
                     && let Some((v, level)) = self.vla_designator(e)
+                    && level > 0
+                    && let Some(&size) = self.vla_sizes[&v].get(level - 1)
                 {
-                    let bytes = self.raw(E::VarRef(self.vla_sizes[&v][level]), at);
+                    let bytes = self.raw(E::VarRef(size), at);
                     // sizeof of a VLA evaluates a subarray designator, but
                     // never re-evaluates the bound at the declaration site.
-                    return Ok(if level == 0 {
+                    return Ok(if matches!(self.a.expr(e).kind, E::VarRef(_)) {
                         bytes
                     } else {
                         self.bin(Op::Comma, e, bytes, at)
@@ -469,7 +511,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 self.raw(E::StmtExpr { body, result }, at)
             } else if self.type_start(at + 1) {
-                let mut ty = self.type_name(at + 1, close)?;
+                let (mut ty, shape) = self.cast_type(at + 1, close)?;
                 if *i < end && self.word(*i) == "{" {
                     let after = self.close(*i, end)? + 1;
                     let init = self.initializer(&mut ty, *i, after)?;
@@ -502,7 +544,13 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     }
                 } else {
                     let src = self.bind(i, end, 16)?;
-                    return self.cast(src, ty, at);
+                    let value = self.cast(src, ty, at)?;
+                    if let Some((v, bounds)) = shape {
+                        let id = self.bin(Op::Comma, bounds, value, at);
+                        self.vla_subarrays.insert(id, (v, 0));
+                        return Ok(id);
+                    }
+                    return Ok(value);
                 }
             } else {
                 self.build(at + 1, close)?
@@ -521,7 +569,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 Some(Binding::Local(var)) => self.raw(E::VarRef(var), at),
                 Some(Binding::Global(d)) => self.raw(E::GlobalRef(d), at),
                 Some(Binding::Constant(n, ty)) => self.a.int_lit(n, ty, self.span(at)),
-                Some(Binding::Typedef(_)) => return Err(self.err(at, "type where value expected")),
+                Some(Binding::Typedef(..)) => return Err(self.err(at, "type where value expected")),
                 None => match self.word(at) {
                     "true" | "false" if self.opts.c23() => {
                         self.a.bool_lit(self.word(at) == "true", self.span(at))
@@ -609,23 +657,13 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     let close = self.close(at, end)?;
                     let index = self.build(at + 1, close)?;
                     let ty = self.ty(lhs)?;
-                    if let Some((v, level)) = self.vla_designator(lhs)
-                        && let Some(&stride) = self.vla_sizes[&v].get(level + 1)
+                    // C defines both p[i] and i[p] as *(p + i).
+                    if let Some((base, index, shape)) = self
+                        .vla_stride(lhs)
+                        .map(|shape| (lhs, index, shape))
+                        .or_else(|| self.vla_stride(index).map(|shape| (index, lhs, shape)))
                     {
-                        // Replace the ordinary fixed-stride subscript with
-                        // *(Row *)((char *)a + (ptrdiff_t)i * saved_stride).
-                        let row = self
-                            .pointee(ty)
-                            .ok_or_else(|| self.err(at, "expected VLA base"))?;
-                        let bytes = self.t.intern_ptr(Types::U8);
-                        let base = self.cast(lhs, bytes, at)?;
-                        let index = self.check(index, Types::I64)?;
-                        let stride = self.raw(E::VarRef(stride), at);
-                        let stride = self.cast(stride, Types::I64, at)?;
-                        let offset = self.bin(Op::Mul, index, stride, at);
-                        let addr = self.bin(Op::Add, base, offset, at);
-                        let ptr = self.t.intern_ptr(row);
-                        let operand = self.cast(addr, ptr, at)?;
+                        let operand = self.vla_offset(base, index, Op::Add, shape, at)?;
                         lhs = self.raw(
                             E::Unary {
                                 op: U::Deref,
@@ -633,7 +671,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                             },
                             at,
                         );
-                        self.vla_subarrays.insert(lhs, (v, level + 1));
+                        self.vla_subarrays.insert(lhs, (shape.0, shape.1 + 1));
                         *i = close + 1;
                         continue;
                     }
@@ -670,7 +708,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         U::PostDec
                     };
                     let bin = if op == U::PostInc { Op::Add } else { Op::Sub };
-                    lhs = if let Some(rmw) = self.atomic_update(lhs, bin, None, true, at)? {
+                    lhs = if let Some(rmw) = self.update(lhs, bin, None, true, at)? {
                         rmw
                     } else {
                         self.raw(E::Unary { op, operand: lhs }, at)
@@ -682,11 +720,143 @@ impl<B: ComputeBackend> Parser<'_, B> {
         }
         Ok(lhs)
     }
-    fn vla_designator(&self, e: ExprId) -> Option<(VarId, usize)> {
+    pub(super) fn vla_designator(&self, e: ExprId) -> Option<(VarId, usize)> {
+        if self.vla_sizes.is_empty() {
+            return None;
+        }
         match self.a.expr(e).kind {
-            E::VarRef(v) if self.vla_sizes.contains_key(&v) => Some((v, 0)),
+            E::VarRef(v) if self.vla_sizes.contains_key(&v) => match self.kind(self.a.var(v).ty) {
+                T::Array { .. } => Some((v, 1)),
+                T::Ptr { .. } => Some((v, 0)),
+                // A typedef or cast keys its shape by a saved size variable.
+                // A use of the size itself is never an array designator.
+                _ => None,
+            },
             _ => self.vla_subarrays.get(&e).copied(),
         }
+    }
+    pub(super) fn vla_stride(&self, e: ExprId) -> Option<(VarId, usize)> {
+        let (v, level) = self.vla_designator(e)?;
+        (level < self.vla_sizes[&v].len()).then_some((v, level))
+    }
+    /// A VLA's array type alone cannot identify its saved extent. Express
+    /// dynamic scaling in ordinary typed CIR, before the common checker and
+    /// nanopasses assume a fixed sizeof(*p). Preserve the shape of p +/- i.
+    fn vla_offset(
+        &mut self,
+        base: ExprId,
+        index: ExprId,
+        op: Op,
+        shape: (VarId, usize),
+        at: usize,
+    ) -> Result<ExprId> {
+        let row_ty = self.ty(base)?;
+        let row = self
+            .pointee(row_ty)
+            .ok_or_else(|| self.err(at, "expected VLA base"))?;
+        let bytes = self.t.intern_ptr(Types::U8);
+        let lhs = self.cast(base, bytes, at)?;
+        let stride = self.raw(E::VarRef(self.vla_sizes[&shape.0][shape.1]), at);
+        let stride = self.cast(stride, Types::I64, at)?;
+        let index_ty = self.ty(index)?;
+        if op == Op::Sub
+            && self
+                .pointee(index_ty)
+                .is_some_and(|t| t == row || self.t.compatible_c_arrays(t, row))
+        {
+            let rhs = self.cast(index, bytes, at)?;
+            let delta = self.bin(Op::Sub, lhs, rhs, at);
+            return Ok(self.bin(Op::Div, delta, stride, at));
+        }
+        if !self.t.is_integral_or_unscoped_enum(index_ty) {
+            return Err(self.err(at, "expected integer VLA offset"));
+        }
+        let index = self.check(index, Types::I64)?;
+        let offset = self.bin(Op::Mul, index, stride, at);
+        let addr = self.bin(op, lhs, offset, at);
+        let ptr = self.t.intern_ptr(row);
+        let result = self.cast(addr, ptr, at)?;
+        self.vla_subarrays.insert(result, shape);
+        Ok(result)
+    }
+    fn update(
+        &mut self,
+        lhs: ExprId,
+        op: Op,
+        rhs: Option<ExprId>,
+        post: bool,
+        at: usize,
+    ) -> Result<Option<ExprId>> {
+        let Some(shape) = self.vla_stride(lhs) else {
+            return self.atomic_update(lhs, op, rhs, post, at);
+        };
+        let ty = self.ty(lhs)?;
+        if !matches!(op, Op::Add | Op::Sub) || !self.t.is_pointer(ty) {
+            return Err(self.err(at, "invalid VLA pointer update"));
+        }
+        let amount = rhs.unwrap_or_else(|| self.int(1, at));
+        let amount_ty = self.ty(amount)?;
+        if !self.t.is_integral_or_unscoped_enum(amount_ty) {
+            return Err(self.err(at, "expected integer VLA offset"));
+        }
+        if let Some(rmw) = self.atomic_update(lhs, op, Some(amount), post, at)? {
+            self.vla_subarrays.insert(rmw, shape);
+            return Ok(Some(rmw));
+        }
+        // Capture both address and old value once, including volatile reads.
+        let addr = self.raw(
+            E::Unary {
+                op: U::AddrOf,
+                operand: lhs,
+            },
+            at,
+        );
+        let ptr_ty = self.t.intern_ptr(ty);
+        let ptr = self.a.fresh_temp_var("vla_ptr", ptr_ty, self.span(at));
+        let operand = self.raw(E::VarRef(ptr), at);
+        let place = self.raw(
+            E::Unary {
+                op: U::Deref,
+                operand,
+            },
+            at,
+        );
+        let old = self
+            .a
+            .fresh_temp_var("vla_old", self.t.unqualified(ty), self.span(at));
+        let saved = self.raw(E::VarRef(old), at);
+        let next = self.vla_offset(saved, amount, op, shape, at)?;
+        let store = self.raw(
+            E::Assign {
+                op: AssignOp::Assign,
+                lhs: place,
+                rhs: next,
+            },
+            at,
+        );
+        let body = if post {
+            self.bin(Op::Comma, store, saved, at)
+        } else {
+            store
+        };
+        let body = self.raw(
+            E::LetTmp {
+                tmp_var: old,
+                init: place,
+                body,
+            },
+            at,
+        );
+        let id = self.raw(
+            E::LetTmp {
+                tmp_var: ptr,
+                init: addr,
+                body,
+            },
+            at,
+        );
+        self.vla_subarrays.insert(id, shape);
+        Ok(Some(id))
     }
     // GNU expression alignment includes declaration and packed-field attributes,
     // unlike a query on the unadorned type. Never lower the operand itself.
