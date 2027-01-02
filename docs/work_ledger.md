@@ -100,10 +100,10 @@ Curated external workspace dependencies (`proto/Cargo.toml`): `ash` (`0.38`, run
 
 ### 3.2 Measured Conformance, Speed & Nixpkgs Graduation Scoreboards
 
-- **Upstream Conformance Suites (`fh/fh-upstream-torture-mold-harnesses`, ready to merge)**:
-  - `gcc.c-torture/compile` (AArch64): **`1,289 / 1,637` (`78.74%`)**
-  - `gcc.c-torture/execute` (AArch64): **`1,305 / 1,582` (`82.49%`)**
-  - `mold/tests/elf` (AArch64): **`124 / 491` (`25.25%`)**
+- **Upstream Conformance Suites (`W-03`, zero-false-positive hardened scoreboards)**:
+  - `gcc.c-torture/compile` (GNU11, AArch64): **`1,285 / 1,633` (`78.69%`)** (`348` failed, `384` target/dialect excluded, `0` unexpected GCC reference failures)
+  - `gcc.c-torture/execute` (GNU11, AArch64): **`1,305 / 1,582` (`82.49%`)** (`277` failed, `120` target/dialect excluded, `0` unexpected GCC reference failures)
+  - `mold/tests/elf` (AArch64): **`123 / 535` (`22.99%`)** (`412` failed incl. all 32 LTO `-plugin` cases counted honestly as failures; `204` host/arch excluded)
 - **Real Unmodified Nixpkgs Packages Graduated 100% Natively via `gpuccNgStdenv` (`8` graduated)**:
   1. `pkgs.zlib` (`1.4`) — PASS
   2. `pkgs.lz4` (`1.11.1`) — PASS
@@ -124,9 +124,9 @@ Curated external workspace dependencies (`proto/Cargo.toml`): `ash` (`0.38`, run
 
 | ID | Track | Branch / Worktree | Owner / Reviewer | Status | Scope & Exit Criteria |
 |---|---|---|---|---|---|
-| **W-01** | SPIR-V 1.6 GPU Frontend Parse Kernels (`GpuToken` compaction, `()[]{}<<<>>>` + `< >` matching, stackless `MinAnsvKey` ANSV forest) | `fh/fh-gpu-vk-parse-kernels` | `cb1e7cb1876c` $\to$ review `ce3de27b8d3c` | **IN FLIGHT (`task-3152`)** | Pure-Rust binary SPIR-V 1.6 shaders in `gpucc-{algebra,vk,hal}`, `spirv-val`, Khronos validation `0` warnings, `stats.gpu_dispatches > 0` on GB10, bit-exact CPU parity. |
-| **W-02** | Collapse IR #4 (`RewriteInst`) & Land Direct `CirConstEval` Over `CirArena` | `fh/fh-collapse-irs-cir-consteval` | `ce3de27b8d3c` $\to$ review `cb1e7cb1876c` | **IN FLIGHT (`task-3153`)** | Delete `gpucc-codegen/src/{rewrite,dataflow}.rs` (`-2,303` LOC) & unused `gpucc-cir` dep; wire 16B `MirInst` `mir_rewrite.rs` `KnownBits` into `mir.rs`; land `gpucc-cir/src/const_eval.rs`. |
-| **W-03** | Upstream `gcc.c-torture` & `mold/tests/elf` Conformance Harnesses | `fh/fh-upstream-torture-mold-harnesses` (`93a8bd5`) | `cb1e7cb1876c` $\to$ review `ce3de27b8d3c` | **CODED, AWAITING REVIEW & MERGE** | Automated smoke + full scoreboard runners in `gpucc-codegen` and `gpucc-ld`. |
+| **W-01** | SPIR-V 1.6 GPU Frontend Parse Kernels (`GpuToken` compaction, `()[]{}<<<>>>` + `< >` matching, stackless `MinAnsvKey` ANSV forest) | `fh/fh-gpu-vk-parse-kernels` (`cf7c299`) | `cb1e7cb1876c` $\to$ review `ce3de27b8d3c` | **CODED (`cf7c299`), IN CROSS-ACCOUNT REVIEW (`task-3494`)** | 23 new pure-Rust binary SPIR-V 1.6 shaders in `gpucc-{algebra,vk,hal}`, `spirv-val`, Khronos validation `0` warnings, `486.2 MB/s` (`219.1 M tok/s`) on GB10, bit-exact CPU parity. |
+| **W-02** | Collapse IR #4 (`RewriteInst`) & Land Direct `CirConstEval` Over `CirArena` | `fh/fh-collapse-irs-cir-consteval` (`272e5a5`) | `ce3de27b8d3c` $\to$ review `cb1e7cb1876c` | **CODED (`272e5a5`), IN CROSS-ACCOUNT REVIEW (`task-3421`)** | Deleted `gpucc-codegen/src/{rewrite,dataflow}.rs` (`-2,303` LOC) & unused `gpucc-cir` dep; wired 16B `MirInst` `mir_rewrite.rs` `KnownBits` into `mir.rs`; landed `gpucc-cir/src/const_eval.rs`. |
+| **W-03** | Upstream `gcc.c-torture` & `mold/tests/elf` Conformance Harnesses | `fh/fh-upstream-torture-mold-harnesses` (`9b06569`) | `cb1e7cb1876c` + `ce3de27b8d3c` | **MERGED** | Automated smoke + full zero-false-positive scoreboard runners in `gpucc-codegen` and `gpucc-ld` (`12/12` Gate A & B). |
 | **W-04** | `-ftime-report` 6-Phase Profiler & 128-Bit BLAKE3 Daemon `.o` Memoization | `fh/fh-ng-timereport-daemon-memo` (`0f7372c`) | `ce3de27b8d3c` $\to$ review `cb1e7cb1876c` | **CODED, FINISH INTERRUPTED REVIEW & MERGE** | Sub-10 µs warm daemon cache hits (`38×` C++ template rebuild speedup) + per-phase telemetry. |
 | **W-05** | **Discrete PCIe GPU `StagedDeviceLocal` + UMA `ZeroCopyUma` Dual-Tier Vulkan 1.4 Transport** | `fh/fh-vk-discrete-staged-transport` | Next free slot immediately after `W-01` merges | **NEXT P0** | `HalConfig::default().require_coherent_unified_memory = false`; pure `DEVICE_LOCAL` VRAM compute arenas + `vkCmdCopyBuffer2` upload & `HOST_CACHED` readback staging; zero mid-pipeline PCIe transfers; UMA vs discrete `GrainTable`; mandatory `GPUCC_VK_TRANSPORT=staged` Khronos tests. |
 | **W-06** | **Wire GPU Parse Wave Into `daemon.rs` & Unify C/C++/CUDA Frontend Onto `gpucc-cir` (Delete `Box<CxxExpr>`, `ConstExpr`, `HirModule`, `lower_mir.rs`)** | `fh/fh-unified-gpu-cir-frontend` | Staged cleanly after `W-01` + `W-02` + `W-05` | **QUEUED P0** | Stop dropping `wave` at `daemon.rs:830`; absorb GNU token normalization into `gpucc-preproc`; centralize shared builtins/SIMD/`_Complex`/CUDA `CIR -> CIR` outlining in `gpucc-cir`; replace `cxx/ast.rs` + 256 MiB stack + `hir.rs` + `lower_mir.rs` with one flat-array GPU-driven `CIR` frontend. |
