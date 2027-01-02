@@ -4,19 +4,22 @@
 //! Vulkan 1.4 Core Architecture & Soundness Invariants:
 //!   - Strict `VK_API_VERSION_1_4` minimum with `maintenance5` inline `VkShaderModuleCreateInfo`
 //!     (zero `VkShaderModule` handle lifecycle) and `synchronization2` (`vkCmdPipelineBarrier2`).
-//!   - Generic `GpuMonoid: Monoid + BdaPod` trait dispatch unifying all 4 algebraic monoids
-//!     (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) across staged and zero-copy scans.
+//!   - Generic `GpuMonoid: Monoid + BdaPod` trait dispatch unifying algebraic monoids
+//!     (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `ProductBicyclic`, `EulerMonoid`, `PolyHashEndo64`) across staged and zero-copy scans.
 //!   - `DeviceCore` owns `ash::Device` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
 //!     `BdaBuffer` / `UnifiedBuffer<T>` and `VkInstance`/`libvulkan.so.1` always outlives `VkDevice`.
 //!   - `UnifiedBuffer<T>` owns an invariant-initialized (`T::SAFE_INIT`), cache-coherent `HOST_CACHED`
 //!     unified allocation enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
+
+pub mod parse;
 
 use crate::device::{
     MIN_REQUIRED_PUSH_CONSTANTS_BYTES, PhysicalDeviceProbe, PhysicalDeviceVulkan14Features,
     VK_API_VERSION_1_4, VulkanInstance,
 };
 use crate::monoid::{
-    AffineAlign, BicyclicDyck, CopyMonoid, LexEndo16, PolyHashEndo64, lex_cpp20_source_states_with,
+    AffineAlign, BicyclicDyck, CopyMonoid, EulerMonoid, LexEndo16, PolyHashEndo64, ProductBicyclic,
+    lex_cpp20_source_states_with,
 };
 use crate::spirv_emit::{
     MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, cached_monoid_kernel_spirv,
@@ -103,6 +106,23 @@ pub unsafe trait BdaPod: Copy + Send + Sync + 'static {
     }
 }
 
+// SAFETY: repr(C) fixed-width integers only, no padding or invalid bit patterns.
+unsafe impl BdaPod for ProductBicyclic {
+    const SAFE_INIT: Self = Self::IDENTITY;
+}
+unsafe impl BdaPod for EulerMonoid {
+    const SAFE_INIT: Self = Self::IDENTITY;
+}
+unsafe impl BdaPod for gpucc_algebra::GpuToken {
+    const SAFE_INIT: Self = Self::EMPTY;
+}
+unsafe impl BdaPod for gpucc_algebra::GpuExprNode {
+    const SAFE_INIT: Self = Self::EMPTY;
+}
+unsafe impl BdaPod for gpucc_algebra::GpuMinAnsvKey {
+    const SAFE_INIT: Self = Self([u32::MAX; 4]);
+}
+
 unsafe impl BdaPod for u8 {
     const SAFE_INIT: Self = 0;
 }
@@ -137,6 +157,12 @@ pub trait GpuMonoid: CopyMonoid + BdaPod {
 
 pub use GpuMonoid as ScanMonoid;
 
+impl GpuMonoid for ProductBicyclic {
+    const KIND: MonoidKind = MonoidKind::ProductBicyclic;
+}
+impl GpuMonoid for EulerMonoid {
+    const KIND: MonoidKind = MonoidKind::Euler;
+}
 impl GpuMonoid for LexEndo16 {
     const KIND: MonoidKind = MonoidKind::LexEndo16;
 }
@@ -463,7 +489,8 @@ pub fn compute_dispatch_grid_2d(
 pub struct VulkanComputeEngine {
     pub probe: PhysicalDeviceProbe,
     exec: Mutex<ExecutionContext>,
-    pipelines: [MonoidPipelines; 4],
+    pipelines: [MonoidPipelines; 7],
+    parse_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
     pipeline_layout: OwnedPipelineLayout,
     /// Indexed by `FusedFrontendOptions::compute_hash_index as usize`.
     fused_tile: [FusedTilePipelines; 2],
@@ -575,11 +602,15 @@ impl VulkanComputeEngine {
 
             let pipeline_layout =
                 create_layout(std::mem::size_of::<PushConstantsBda>(), "monoid")?;
+            let compile = |kind| Self::compile_monoid_pipelines(&core, pipeline_layout.handle, kind);
             let pipelines = [
-                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::LexEndo16)?,
-                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::AffineAlign)?,
-                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::BicyclicDyck)?,
-                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::PolyHashEndo64)?,
+                compile(MonoidKind::LexEndo16)?,
+                compile(MonoidKind::AffineAlign)?,
+                compile(MonoidKind::BicyclicDyck)?,
+                compile(MonoidKind::PolyHashEndo64)?,
+                compile(MonoidKind::ProductBicyclic)?,
+                compile(MonoidKind::Euler)?,
+                compile(MonoidKind::WordAdd)?,
             ];
 
             let fused_pipeline_layout =
@@ -640,6 +671,7 @@ impl VulkanComputeEngine {
                     fused_arena: None,
                 }),
                 pipelines,
+                parse_pipes: std::sync::OnceLock::new(),
                 pipeline_layout,
                 fused_tile,
                 fused_pipeline_layout,
@@ -843,7 +875,25 @@ impl VulkanComputeEngine {
         min_floor: usize,
         role: BufferMemoryRole,
     ) -> Result<BdaBuffer, String> {
-        let alloc_bytes = byte_len.max(min_floor).next_multiple_of(256);
+        // SAFETY: public buffers are always initialized before exposure.
+        unsafe { Self::allocate_bda(core, byte_len, min_floor, role, true) }
+    }
+
+    /// # Safety
+    /// With `clear=false`, the caller must keep this allocation private and
+    /// initialize every byte in the visible range before exposing it to Rust.
+    unsafe fn allocate_bda(
+        core: &Arc<DeviceCore>,
+        byte_len: usize,
+        min_floor: usize,
+        role: BufferMemoryRole,
+        clear: bool,
+    ) -> Result<BdaBuffer, String> {
+        let alloc_bytes = byte_len
+            .max(min_floor)
+            .checked_next_multiple_of(256)
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or("BDA allocation size overflow")?;
         unsafe {
             let buf_info = vk::BufferCreateInfo::default()
                 .size(alloc_bytes as u64)
@@ -921,7 +971,9 @@ impl VulkanComputeEngine {
                     }
                 };
                 let ptr_u8 = mapped_void.cast::<u8>();
-                ptr::write_bytes(ptr_u8, 0, alloc_bytes);
+                if clear {
+                    ptr::write_bytes(ptr_u8, 0, alloc_bytes);
+                }
                 ptr_u8
             } else {
                 ptr::null_mut()

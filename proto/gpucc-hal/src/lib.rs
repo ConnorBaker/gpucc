@@ -8,7 +8,10 @@
 //! [`gpucc_algebra::ParallelCpuBackend`] as the deterministic fallback, and exposes the
 //! single-submit zero-copy multi-TU frontend pipeline via
 //! [`HybridBackend::fused_frontend_multi_tu_wave`]. [`select_backend`] picks Vulkan or CPU for the
-//! process.
+//! process. For resident source, [`HybridBackend::gpu_parse_frontend_wave_zero_copy`]
+//! submits tokenization, delimiter matching and ANSV construction in one wave.
+//! [`HybridBackend::gpu_parse_frontend_wave`] accepts ordinary byte slices and
+//! performs one bulk upload. Both return the same dense [`ParseWave`] columns.
 //!
 //! - [`codec`]: dispatch and embeddings from gpucc-algebra monoids into gpucc-vk kernels.
 //! - [`backend`]: the backend, its configuration, fused multi-TU wave execution and selection logic.
@@ -31,4 +34,9 @@ pub use gpucc_vk::engine::FusedFrontendOptions;
 pub use gpucc_vk::wave_batch::{
     FusedMultiTuFrontendWave, FusedWaveReport, MultiTuHashIndex, TuCodeDyckSummaries,
     TuDyckSummary, WaveBackend, WaveDevicePreference,
+};
+
+pub use gpucc_vk::{
+    GpuExprNode, GpuMinAnsvKey, GpuToken, ParseBuffer, ParseReport, ParseTu, ParseWave,
+    UnifiedBuffer, token_kind,
 };

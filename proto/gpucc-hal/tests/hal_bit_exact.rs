@@ -462,7 +462,7 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
 
     // Now that `gpucc_algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
     // `TypeId::of::<M>()`: on real GPUs the 155 kB monolithic TU's Pass-1 `LexEndo16` scan runs on
-    // Vulkan, while software ICDs (`MEASURED_SOFTWARE_ICD == NEVER`) stay on CPU by default.
+    // Vulkan, as does its 67,615-token native product scan. Software ICDs stay on CPU.
     for (name, backend) in &devices {
         let stats = backend.stats();
         let expected_gpu = u64::from(
@@ -470,7 +470,15 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
                 .vulkan_device()
                 .is_some_and(|probe| probe.device_kind != DeviceKind::Cpu),
         );
-        assert_eq!(stats.gpu_scans(), expected_gpu, "{name}:\n{stats}");
+        assert_eq!(
+            stats.class(MonoidClass::LexEndo16).calls(Route::Gpu),
+            expected_gpu
+        );
+        assert_eq!(
+            stats.class(MonoidClass::ProductBicyclic).calls(Route::Gpu),
+            expected_gpu
+        );
+        assert_eq!(stats.gpu_scans(), 2 * expected_gpu, "{name}:\n{stats}");
         assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
         assert!(stats.total_calls() > 0 && stats.compile_batches > 0, "{name}:\n{stats}");
         assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
@@ -821,7 +829,7 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
         assert_eq!(hal.inclusive_scan_static(&dyck), SequentialBackend.inclusive_scan(&dyck));
 
         // Outside the exact domain of the EulerMonoid embedding (sum of |delta| exceeds i32::MAX)
-        // although no partial sum overflows: the scan must fall back, not approximate.
+        // although no partial sum overflows: the native Euler kernel must handle this exactly.
         let swing: Vec<EulerMonoid> = (0..2_000)
             .map(|i| EulerMonoid {
                 delta_depth: if i % 2 == 0 { i32::MAX } else { -i32::MAX },
@@ -864,9 +872,21 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
         assert_eq!(stats.class(MonoidClass::Flagged).calls(Route::CpuNoKernel), 1);
         assert_eq!(stats.class(MonoidClass::Opposite).calls(Route::CpuNoKernel), 1);
         assert_eq!(stats.cpu_no_kernel_scans(), 4, "{name}:\n{stats}");
-        let euler_route = if on_device { Route::CpuOutsideDomain } else { Route::CpuNoDevice };
-        assert_eq!(stats.class(MonoidClass::EulerMonoid).calls(euler_route), 1, "{name}:\n{stats}");
-        assert_eq!(stats.gpu_scans(), 2 * u64::from(on_device), "{name}:\n{stats}");
+        let euler_route = if on_device {
+            Route::Gpu
+        } else {
+            Route::CpuNoDevice
+        };
+        assert_eq!(
+            stats.class(MonoidClass::EulerMonoid).calls(euler_route),
+            1,
+            "{name}:\n{stats}"
+        );
+        assert_eq!(
+            stats.gpu_scans(),
+            3 * u64::from(on_device),
+            "{name}:\n{stats}"
+        );
         assert!(stats.parallel_map_calls >= 2, "segmented scan maps twice");
     }
 }
@@ -1061,8 +1081,23 @@ fn trait_path_census_of_the_compile_pipeline() {
                 && corpus.tus.len() == 1
                 && corpus.total_bytes() >= GrainTable::MEASURED_GB10.lex_endo16,
         );
-        assert_eq!(stats.gpu_scans(), expected_gpu, "{}:\n{stats}", corpus.name);
-        assert_eq!(stats.cpu_opaque_type_scans(), 0, "{}:\n{stats}", corpus.name);
+        let product = stats.class(MonoidClass::ProductBicyclic);
+        let expected_product = u64::from(
+            is_real_gpu && product.max_len >= GrainTable::MEASURED_GB10.product_bicyclic as u64,
+        );
+        assert_eq!(product.calls(Route::Gpu), expected_product);
+        assert_eq!(
+            stats.gpu_scans(),
+            expected_gpu + expected_product,
+            "{}:\n{stats}",
+            corpus.name
+        );
+        assert_eq!(
+            stats.cpu_opaque_type_scans(),
+            0,
+            "{}:\n{stats}",
+            corpus.name
+        );
         assert!(stats.compile_batches >= 3, "{}:\n{stats}", corpus.name);
 
         let lexer = stats.class(MonoidClass::LexEndo16);

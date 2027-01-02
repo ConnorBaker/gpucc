@@ -31,7 +31,7 @@ pub enum MonoidClass {
     LivenessTransfer,
     /// `Opposite<LivenessTransfer>`, Pass 5 backward suffix scans. No GPU kernel.
     OppositeLivenessTransfer,
-    /// `gpucc_algebra::MinAnsvKey`. No GPU kernel.
+    /// `gpucc_algebra::MinAnsvKey`. Dedicated parse kernel, no generic scan.
     MinAnsvKey,
     /// Any `FlaggedMonoid<M>` (segmented scans). No GPU kernel.
     Flagged,
@@ -125,8 +125,10 @@ impl MonoidClass {
         match self {
             Self::LexEndo16 => Some(Kernel::LexEndo16),
             Self::AffineAlign => Some(Kernel::AffineAlign),
-            Self::Bicyclic | Self::ProductBicyclic => Some(Kernel::BicyclicDyck),
-            Self::PolyHashEndo64 | Self::EulerMonoid => Some(Kernel::PolyHashEndo64),
+            Self::Bicyclic => Some(Kernel::BicyclicDyck),
+            Self::ProductBicyclic => Some(Kernel::ProductBicyclic),
+            Self::PolyHashEndo64 => Some(Kernel::PolyHashEndo64),
+            Self::EulerMonoid => Some(Kernel::Euler),
             Self::DyckMonoid
             | Self::LivenessTransfer
             | Self::OppositeLivenessTransfer
@@ -223,6 +225,7 @@ pub struct BackendStats {
     unified_buffer_reuses: AtomicU64,
     fused_waves: AtomicU64,
     fused_gpu_waves: AtomicU64,
+    gpu_dispatches: AtomicU64,
     fused_lex_dyck_waves: AtomicU64,
     fused_source_bytes: AtomicU64,
     gpu_encode_nanos: AtomicU64,
@@ -261,6 +264,10 @@ impl BackendStats {
             &self.unified_buffer_allocations
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_parse(&self, dispatches: u64) {
+        self.gpu_dispatches.fetch_add(dispatches, Ordering::Relaxed);
     }
 
     pub(crate) fn record_fused_wave(
@@ -319,6 +326,7 @@ impl BackendStats {
             &self.unified_buffer_reuses,
             &self.fused_waves,
             &self.fused_gpu_waves,
+            &self.gpu_dispatches,
             &self.fused_lex_dyck_waves,
             &self.fused_source_bytes,
             &self.gpu_encode_nanos,
@@ -353,6 +361,7 @@ impl BackendStats {
             unified_buffer_reuses: load(&self.unified_buffer_reuses),
             fused_waves: load(&self.fused_waves),
             fused_gpu_waves: load(&self.fused_gpu_waves),
+            gpu_dispatches: load(&self.gpu_dispatches),
             fused_lex_dyck_waves: load(&self.fused_lex_dyck_waves),
             fused_source_bytes: load(&self.fused_source_bytes),
             gpu_encode_time: Duration::from_nanos(load(&self.gpu_encode_nanos)),
@@ -405,6 +414,8 @@ pub struct BackendStatsSnapshot {
     pub unified_buffer_reuses: u64,
     pub fused_waves: u64,
     pub fused_gpu_waves: u64,
+    /// Actual vkCmdDispatch count in completed parse waves.
+    pub gpu_dispatches: u64,
     pub fused_lex_dyck_waves: u64,
     pub fused_source_bytes: u64,
     pub gpu_encode_time: Duration,

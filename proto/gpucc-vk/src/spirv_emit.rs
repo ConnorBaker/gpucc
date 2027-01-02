@@ -1,13 +1,16 @@
 //! Pure-Rust Direct Binary SPIR-V 1.6 Emitter for Vulkan 1.4 `PhysicalStorageBuffer64` Compute.
 //!
 //! Emits zero-descriptor `PushConstant` + `PhysicalStorageBuffer64` compute shaders directly as
-//! `Vec<u32>` words without `glslc` or `shaderc` across all 4 algebraic monoids
-//! (`12` scan kernels = `4 monoids x 3 stages`), and shares its `SpirvBuilder` infrastructure with
+//! `Vec<u32>` words without `glslc` or `shaderc` across algebraic monoids
+//! (`3 stages` per monoid), and shares its `SpirvBuilder` infrastructure with
 //! [`crate::spirv_fused_tile`]'s register-coarsened tile-summary frontend kernels:
 //!   1. `MonoidKind::LexEndo16`      — 16-state C++20/CUDA Lexical DFA Endomorphism (`u64`, 8 B)
 //!   2. `MonoidKind::AffineAlign`    — Closed-Form 3-Tuple Struct/Section Layout (`(u32, u32, u64)`, 16 B)
 //!   3. `MonoidKind::BicyclicDyck`   — Delimiter & `#if..#endif` Nesting Monoid (`(u32, u32)`, 8 B)
 //!   4. `MonoidKind::PolyHashEndo64` — Modular Polynomial Rolling Hash Endomorphism (`(u64, u64)`, 16 B)
+//!   5. `MonoidKind::ProductBicyclic` — Three independent Dyck lanes (24 B)
+//!   6. `MonoidKind::Euler` — Wrapping pairwise addition (`(i32, u32)`, 8 B)
+//!   7. `MonoidKind::WordAdd` — Tile ranks and signed depth deltas (4 B)
 
 use crate::monoid::{AffineAlign, BicyclicDyck, LexEndo16, PolyHashEndo64};
 use rustc_hash::FxHashMap;
@@ -38,14 +41,20 @@ pub enum MonoidKind {
     AffineAlign = 1,
     BicyclicDyck = 2,
     PolyHashEndo64 = 3,
+    ProductBicyclic = 4,
+    Euler = 5,
+    WordAdd = 6,
 }
 
 impl MonoidKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::LexEndo16,
         Self::AffineAlign,
         Self::BicyclicDyck,
         Self::PolyHashEndo64,
+        Self::ProductBicyclic,
+        Self::Euler,
+        Self::WordAdd,
     ];
 }
 
@@ -210,7 +219,7 @@ pub(crate) struct SpirvBuilder {
     pub(crate) cur_block: u32,
 }
 
-/// Generic multi-scalar SSA tuple representing a monoid value in registers (1..=3 scalar SSA IDs).
+/// Generic multi-scalar SSA tuple representing a monoid value in registers (1..=6 scalar SSA IDs).
 #[derive(Clone)]
 pub(crate) struct SpvVal(pub(crate) Vec<u32>);
 
@@ -673,6 +682,15 @@ impl SpirvBuilder {
                 8,
                 "BicyclicDyckMem",
             ),
+            MonoidKind::WordAdd => (vec![self.ty_u32], &[0], 4, 4, "WordAdd"),
+            MonoidKind::Euler => (vec![self.ty_u32; 2], &[0, 4], 8, 8, "EulerMem"),
+            MonoidKind::ProductBicyclic => (
+                vec![self.ty_u32; 6],
+                &[0, 4, 8, 12, 16, 20],
+                24,
+                8,
+                "ProductMem",
+            ),
             MonoidKind::PolyHashEndo64 => (
                 vec![self.ty_u64, self.ty_u64],
                 &[0, 8],
@@ -731,6 +749,9 @@ impl SpirvBuilder {
 
     pub(crate) fn identity_val(&mut self, kind: MonoidKind) -> SpvVal {
         SpvVal(match kind {
+            MonoidKind::WordAdd => vec![self.k(0)],
+            MonoidKind::Euler => vec![self.k(0); 2],
+            MonoidKind::ProductBicyclic => vec![self.k(0); 6],
             MonoidKind::LexEndo16 => vec![self.const_u64(LexEndo16::IDENTITY.0)],
             MonoidKind::AffineAlign => {
                 let id = AffineAlign::IDENTITY;
@@ -869,6 +890,27 @@ impl SpirvBuilder {
         rhs: &SpvVal,
     ) -> SpvVal {
         match kind {
+            MonoidKind::WordAdd | MonoidKind::Euler => SpvVal(
+                lhs.0
+                    .iter()
+                    .zip(&rhs.0)
+                    .map(|(&a, &b)| self.u(OP_IADD, a, b))
+                    .collect(),
+            ),
+            MonoidKind::ProductBicyclic => {
+                let mut out = Vec::with_capacity(6);
+                for (a, b) in lhs.0.chunks_exact(2).zip(rhs.0.chunks_exact(2)) {
+                    out.extend(
+                        self.emit_combine_val(
+                            MonoidKind::BicyclicDyck,
+                            &SpvVal(a.to_vec()),
+                            &SpvVal(b.to_vec()),
+                        )
+                        .0,
+                    );
+                }
+                SpvVal(out)
+            }
             MonoidKind::LexEndo16 => {
                 let (l, r) = (lhs.0[0], rhs.0[0]);
                 let mask_f = self.k64(0xF);
@@ -1386,7 +1428,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spirv_val_accepts_all_12_monoid_spirv16_kernels() {
+    fn spirv_val_accepts_all_21_monoid_spirv16_kernels() {
         let have_spirv_val = std::process::Command::new("spirv-val")
             .arg("--version")
             .output()

@@ -3,10 +3,7 @@
 //! multi-threaded CPU fallback, fused single-submit zero-copy multi-TU frontend wave execution,
 //! and [`select_backend`].
 
-use crate::codec::{
-    KernelDispatch, KernelMonoid, ProductLayout, SumTally, affine_slice_in_domain,
-    bicyclic_slice_in_domain,
-};
+use crate::codec::{KernelDispatch, SumTally, affine_slice_in_domain, bicyclic_slice_in_domain};
 use crate::stats::{BackendStats, BackendStatsSnapshot, MonoidClass, Route};
 use gpucc_algebra::{
     AffineAlign, BicyclicDyck, ComputeBackend, CopyMonoid, EulerMonoid, LexEndo16, Monoid,
@@ -20,6 +17,7 @@ use gpucc_vk::wave_batch::{
     rank_wave_devices,
 };
 use gpucc_vk::{GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
+#[cfg(test)]
 use rayon::prelude::*;
 use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -28,7 +26,7 @@ use std::time::Instant;
 /// Smallest `UnifiedBuffer` the pool allocates, in elements.
 const MIN_POOLED_ELEMS: usize = 16_384;
 
-/// Default elements per CPU thread while encoding into and decoding out of the slab.
+/// Legacy adapter setting, retained for source compatibility. Native scans do not repack.
 pub const DEFAULT_CODEC_PAR_GRAIN: usize = 131_072;
 
 // ============================================================================
@@ -47,14 +45,17 @@ pub struct GrainTable {
 }
 
 impl GrainTable {
-    /// Hardware defaults: gpucc-vk's lexical grain and GB10 crossover lengths for other monoids.
+    /// GB10 resident-scan crossover (release, median of seven warm runs;
+    /// `cargo test --release -p gpucc-hal --test parse_frontend calibrate -- --ignored --nocapture`).
+    /// The Vec-returning ComputeBackend compatibility API additionally pays for
+    /// upload and readback. Explicit resident calls always dispatch on Vulkan.
     pub const MEASURED_GB10: Self = Self {
         lex_endo16: DEFAULT_GPU_MIN_GRAIN,
-        affine_align: usize::MAX,
-        bicyclic: usize::MAX,
-        product_bicyclic: usize::MAX,
+        affine_align: 131_072,
+        bicyclic: 262_144,
+        product_bicyclic: 65_536,
         poly_hash: 65_536,
-        euler: usize::MAX,
+        euler: 131_072,
     };
 
     /// Software ICDs (Mesa lavapipe): CPU is faster at every measured length.
@@ -123,6 +124,7 @@ pub struct HalConfig {
     pub require_coherent_unified_memory: bool,
     pub grain: GrainPolicy,
     pub cpu: ParallelCpuBackend,
+    /// Legacy codec setting; native scans bypass per-element conversion.
     pub codec_par_grain: usize,
     pub max_pooled_buffers: usize,
 }
@@ -166,12 +168,24 @@ struct Pools {
     affine: Pool<AffineAlign>,
     dyck: Pool<BicyclicDyck>,
     poly: Pool<PolyHashEndo64>,
+    product: Pool<ProductBicyclic>,
+    euler: Pool<EulerMonoid>,
 }
 
 trait PooledWire: GpuMonoid {
     fn pool(pools: &Pools) -> &Pool<Self>;
 }
 
+impl PooledWire for ProductBicyclic {
+    fn pool(pools: &Pools) -> &Pool<Self> {
+        &pools.product
+    }
+}
+impl PooledWire for EulerMonoid {
+    fn pool(pools: &Pools) -> &Pool<Self> {
+        &pools.euler
+    }
+}
 impl PooledWire for LexEndo16 {
     fn pool(pools: &Pools) -> &Pool<Self> {
         &pools.lex
@@ -235,6 +249,7 @@ impl<W: PooledWire> Drop for Lease<'_, W> {
 // Parallel slab fill (`rayon`)
 // ============================================================================
 
+#[cfg(test)]
 fn par_fill<T, A, F>(out: &mut [T], threads: usize, fill: &F) -> Option<Vec<A>>
 where
     T: Send,
@@ -259,60 +274,16 @@ where
         .collect()
 }
 
-type LaneTallies = [SumTally; ProductLayout::LANES];
-
-/// De-interleave `ProductBicyclic` (`[BicyclicDyck; 3]`) directly into three contiguous
-/// `BicyclicDyck` lanes in one pass, with zero struct conversion.
-fn fill_product_lanes(
-    items: &[ProductBicyclic],
-    slab: &mut [BicyclicDyck],
-    layout: &ProductLayout,
-    threads: usize,
-) -> LaneTallies {
-    let n = layout.len();
-    let (lane0, rest) = slab.split_at_mut(layout.boundary_index(0));
-    let (lane1, rest) = rest[1..].split_at_mut(n);
-    let lane2 = &mut rest[1..];
-    assert!(lane0.len() == n && lane1.len() == n && lane2.len() == n && items.len() == n);
-
-    type Lane<'a> = &'a mut [BicyclicDyck];
-    let fill_chunk = |(src, ((l0, l1), l2)): (&[ProductBicyclic], ((Lane<'_>, Lane<'_>), Lane<'_>))| {
-        let mut tallies = LaneTallies::default();
-        for (((item, s0), s1), s2) in src.iter().zip(l0).zip(l1).zip(l2) {
-            let [b0, b1, b2] = item.0;
-            tallies[0].add(u64::from(b0.closes), u64::from(b0.opens));
-            tallies[1].add(u64::from(b1.closes), u64::from(b1.opens));
-            tallies[2].add(u64::from(b2.closes), u64::from(b2.opens));
-            *s0 = b0;
-            *s1 = b1;
-            *s2 = b2;
-        }
-        tallies
-    };
-
-    let threads = threads.min(n).max(1);
-    let per_chunk: Vec<LaneTallies> = if threads == 1 {
-        vec![fill_chunk((items, ((lane0, lane1), lane2)))]
-    } else {
-        let chunk_len = n.div_ceil(threads);
-        (
-            items.par_chunks(chunk_len),
-            (
-                (lane0.par_chunks_mut(chunk_len), lane1.par_chunks_mut(chunk_len)),
-                lane2.par_chunks_mut(chunk_len),
-            ),
-        )
-            .into_par_iter()
-            .map(fill_chunk)
-            .collect()
-    };
-    let mut merged = LaneTallies::default();
-    for tallies in per_chunk {
-        for (total, tally) in merged.iter_mut().zip(tallies) {
-            *total = SumTally::merged(*total, tally);
+/// u32 associativity bound for each independent lane of a native product scan.
+fn product_slice_in_domain(items: &[ProductBicyclic]) -> bool {
+    let mut sums = [SumTally::default(); 3];
+    for item in items {
+        for (tally, d) in sums.iter_mut().zip(item.0) {
+            tally.add(d.closes.into(), d.opens.into());
         }
     }
-    merged
+    sums.iter()
+        .all(|s| s.first <= u32::MAX as u64 && s.second <= u32::MAX as u64)
 }
 
 // ============================================================================
@@ -330,13 +301,6 @@ impl KernelDispatch {
             Self::Euler => table.euler,
         }
     }
-}
-
-#[inline(always)]
-fn view_as<M: 'static, K: 'static>(item: &M) -> &K {
-    (item as &dyn Any)
-        .downcast_ref::<K>()
-        .expect("typed dispatch established M == K")
 }
 
 fn cast_owned<A: 'static, B: 'static>(value: A) -> B {
@@ -357,6 +321,7 @@ struct Scanned<K> {
     total: Option<K>,
 }
 
+#[cfg(test)]
 fn collect_shape<K, F>(n: usize, shape: Shape, threads: usize, prefix_at: &F) -> Option<Scanned<K>>
 where
     K: Monoid,
@@ -582,7 +547,7 @@ impl HybridBackend {
         self.inner.cpu_reason.as_deref()
     }
 
-    fn vulkan_engine(&self) -> Option<&VulkanComputeEngine> {
+    pub fn vulkan_engine(&self) -> Option<&VulkanComputeEngine> {
         self.inner.wave.as_ref()?.vulkan_engine()
     }
 
@@ -658,36 +623,49 @@ impl HybridBackend {
 
     fn scan_static<M: Monoid>(&self, items: &[M], shape: Shape) -> Option<Scanned<M>> {
         let class = MonoidClass::of::<M>();
-        let outcome = self.plan::<M>(items.len()).and_then(|(known, engine)| match known {
-            KernelDispatch::LexEndo16 => {
-                let src = M::as_lex_endo16_slice(items).expect("M == LexEndo16");
-                self.scan_direct_pod::<M, LexEndo16>(engine, src, shape, |_| true)
-            }
-            KernelDispatch::AffineAlign => {
-                let src = M::as_affine_align_slice(items).expect("M == AffineAlign");
-                self.scan_direct_pod::<M, AffineAlign>(engine, src, shape, affine_slice_in_domain)
-            }
-            KernelDispatch::Bicyclic => {
-                let src = M::as_bicyclic_dyck_slice(items).expect("M == BicyclicDyck");
-                self.scan_direct_pod::<M, BicyclicDyck>(
-                    engine,
-                    src,
-                    shape,
-                    bicyclic_slice_in_domain,
-                )
-            }
-            KernelDispatch::PolyHashEndo64 => {
-                let src = M::as_poly_hash_slice(items).expect("M == PolyHashEndo64");
-                self.scan_direct_pod::<M, PolyHashEndo64>(engine, src, shape, |_| true)
-            }
-            KernelDispatch::Euler => self
-                .scan_elementwise::<M, EulerMonoid>(engine, items, shape)
-                .map(cast_owned),
-            KernelDispatch::ProductBicyclic => {
-                let src = M::as_product_bicyclic_slice(items).expect("M == ProductBicyclic");
-                self.scan_product(engine, src, shape).map(cast_owned)
-            }
-        });
+        let outcome = self
+            .plan::<M>(items.len())
+            .and_then(|(known, engine)| match known {
+                KernelDispatch::LexEndo16 => {
+                    let src = M::as_lex_endo16_slice(items).expect("M == LexEndo16");
+                    self.scan_direct_pod::<M, LexEndo16>(engine, src, shape, |_| true)
+                }
+                KernelDispatch::AffineAlign => {
+                    let src = M::as_affine_align_slice(items).expect("M == AffineAlign");
+                    self.scan_direct_pod::<M, AffineAlign>(
+                        engine,
+                        src,
+                        shape,
+                        affine_slice_in_domain,
+                    )
+                }
+                KernelDispatch::Bicyclic => {
+                    let src = M::as_bicyclic_dyck_slice(items).expect("M == BicyclicDyck");
+                    self.scan_direct_pod::<M, BicyclicDyck>(
+                        engine,
+                        src,
+                        shape,
+                        bicyclic_slice_in_domain,
+                    )
+                }
+                KernelDispatch::PolyHashEndo64 => {
+                    let src = M::as_poly_hash_slice(items).expect("M == PolyHashEndo64");
+                    self.scan_direct_pod::<M, PolyHashEndo64>(engine, src, shape, |_| true)
+                }
+                KernelDispatch::Euler => {
+                    let src = M::as_euler_monoid_slice(items).expect("M == EulerMonoid");
+                    self.scan_direct_pod::<M, EulerMonoid>(engine, src, shape, |_| true)
+                }
+                KernelDispatch::ProductBicyclic => {
+                    let src = M::as_product_bicyclic_slice(items).expect("M == ProductBicyclic");
+                    self.scan_direct_pod::<M, ProductBicyclic>(
+                        engine,
+                        src,
+                        shape,
+                        product_slice_in_domain,
+                    )
+                }
+            });
         match outcome {
             Ok(scanned) => {
                 self.inner.stats.record(class, Route::Gpu, items.len());
@@ -697,6 +675,119 @@ impl HybridBackend {
                 self.inner.stats.record(class, route, items.len());
                 None
             }
+        }
+    }
+
+    /// GPU-first: no grain, no silent retry on a failed Vulkan submission.
+    /// Inputs are uploaded once; use `gpu_parse_frontend_wave_zero_copy` to
+    /// avoid even this upload. Use `ParseWave::tu` for TU-local views and
+    /// `ParseBuffer::unified` to pass the resident columns to other kernels.
+    /// The template classifier is syntactic; it cannot resolve C++ lookup.
+    pub fn gpu_parse_frontend_wave(&self, tus: &[&[u8]]) -> Result<gpucc_vk::ParseWave, String> {
+        let result = if let Some(engine) = self.vulkan_engine() {
+            engine.gpu_parse_frontend_wave(tus)
+        } else {
+            gpucc_vk::cpu_parse_frontend_wave(tus)
+        };
+        self.track_parse(result)
+    }
+
+    pub fn gpu_parse_frontend(&self, src: &[u8]) -> Result<gpucc_vk::ParseWave, String> {
+        self.gpu_parse_frontend_wave(&[src])
+    }
+
+    /// Start directly from coherent resident source, with no staging copy.
+    pub fn gpu_parse_frontend_wave_zero_copy(
+        &self,
+        tus: &[&UnifiedBuffer<u8>],
+    ) -> Result<gpucc_vk::ParseWave, String> {
+        let result = if let Some(engine) = self.vulkan_engine() {
+            engine.gpu_parse_frontend_wave_zero_copy(tus)
+        } else {
+            gpucc_vk::cpu_parse_frontend_wave(&tus.iter().map(|t| t.as_slice()).collect::<Vec<_>>())
+        };
+        self.track_parse(result)
+    }
+
+    pub fn gpu_parse_frontend_zero_copy(
+        &self,
+        src: &UnifiedBuffer<u8>,
+    ) -> Result<gpucc_vk::ParseWave, String> {
+        self.gpu_parse_frontend_wave_zero_copy(&[src])
+    }
+
+    fn track_parse(
+        &self,
+        result: Result<gpucc_vk::ParseWave, String>,
+    ) -> Result<gpucc_vk::ParseWave, String> {
+        match &result {
+            Ok(wave) => self.inner.stats.record_parse(wave.report.gpu_dispatches),
+            Err(e) if self.is_vulkan() => self.inner.stats.record_gpu_error(e.clone()),
+            _ => {}
+        }
+        result
+    }
+
+    /// Out-of-place resident scan. Only `output[..input.len()]` is written;
+    /// on Vulkan both base addresses go directly into the scan dispatch.
+    /// The input domain is the same as for `scan_unified_in_place`.
+    pub fn scan_unified<M: GpuMonoid>(
+        &self,
+        input: &UnifiedBuffer<M>,
+        output: &mut UnifiedBuffer<M>,
+        exclusive: bool,
+    ) -> Result<WaveBackend, String> {
+        if output.len() < input.len() {
+            return Err("resident scan output is too small".into());
+        }
+        if let Some(e) = self.vulkan_engine() {
+            if exclusive {
+                e.scan_exclusive_zero_copy(input, output)?;
+            } else {
+                e.scan_inclusive_zero_copy(input, output)?;
+            }
+            if !input.is_empty() {
+                self.inner.stats.record(MonoidClass::of::<M>(), Route::Gpu, input.len());
+            }
+            Ok(WaveBackend::Vulkan)
+        } else {
+            output[..input.len()].copy_from_slice(input);
+            self.scan_unified_in_place(output, input.len(), exclusive)
+        }
+    }
+
+    /// Direct native-layout scan of exactly `buf[..len]`. Resident buffers
+    /// bypass the Vec adapter, codec, grain and upload/readback pools. As in
+    /// gpucc-vk, callers supply valid alignment and nonoverflowing Dyck inputs.
+    pub fn scan_unified_in_place<M: GpuMonoid>(
+        &self,
+        buf: &mut UnifiedBuffer<M>,
+        len: usize,
+        exclusive: bool,
+    ) -> Result<WaveBackend, String> {
+        if len > buf.len() {
+            return Err("scan exceeds the resident buffer".into());
+        }
+        let class = MonoidClass::of::<M>();
+        if let Some(e) = self.vulkan_engine() {
+            if exclusive {
+                e.scan_exclusive_in_place_zero_copy(buf, len)?;
+            } else {
+                e.scan_inclusive_in_place_zero_copy(buf, len)?;
+            }
+            if len > 0 {
+                self.inner.stats.record(class, Route::Gpu, len);
+            }
+            Ok(WaveBackend::Vulkan)
+        } else {
+            let data = &mut buf[..len];
+            if exclusive && len > 0 {
+                data.copy_within(..len - 1, 1);
+                data[0] = M::IDENTITY;
+            }
+            gpucc_vk::wave_batch::cpu_par_inclusive_scan_in_place(data, self.cpu().num_threads);
+            self.inner.stats.record(class, Route::CpuNoDevice, len);
+            Ok(WaveBackend::Cpu)
         }
     }
 
@@ -753,11 +844,6 @@ impl HybridBackend {
         self.fused_frontend_multi_tu_wave_with_options(tus, FusedFrontendOptions::LEX_DYCK)
     }
 
-    fn codec_threads(&self, elements: usize) -> usize {
-        let config = &self.inner.config;
-        (elements / config.codec_par_grain.max(1)).clamp(1, config.cpu.num_threads.max(1))
-    }
-
     fn gpu_failed(&self, error: String) -> Route {
         self.inner.stats.record_gpu_error(error);
         Route::CpuGpuError
@@ -798,7 +884,7 @@ impl HybridBackend {
     }
 
     /// Direct `memcpy` zero-repacking path for shared `#[repr(C)]` `gpucc-algebra` POD monoids
-    /// (`LexEndo16`, `AffineAlign`, `BicyclicDyck` / `Bicyclic`, `PolyHashEndo64`).
+    /// including native 24-byte products and wrapping 8-byte Euler values.
     fn scan_direct_pod<M, W>(
         &self,
         engine: &VulkanComputeEngine,
@@ -848,95 +934,6 @@ impl HybridBackend {
         Ok(result)
     }
 
-    /// Thin adapter scan for monoids with distinct wire layouts (`EulerMonoid`).
-    fn scan_elementwise<M, K>(
-        &self,
-        engine: &VulkanComputeEngine,
-        items: &[M],
-        shape: Shape,
-    ) -> Result<Scanned<K>, Route>
-    where
-        M: Sync + 'static,
-        K: KernelMonoid,
-        K::Wire: PooledWire,
-    {
-        let n = items.len();
-        if u32::try_from(n).is_err() {
-            return Err(Route::CpuOutsideDomain);
-        }
-        let threads = self.codec_threads(n);
-        let mut lease = self.lease::<K::Wire>(engine, n)?;
-
-        let encode_started = Instant::now();
-        let tallies = par_fill(
-            &mut lease.buffer_mut().as_mut_slice()[..n],
-            threads,
-            &|i, tally: &mut K::Tally| view_as::<M, K>(&items[i]).encode(tally),
-        )
-        .ok_or(Route::CpuOutsideDomain)?;
-        let tally = tallies
-            .into_iter()
-            .fold(K::Tally::default(), K::merge_tally);
-        if !K::tally_in_domain(&tally) {
-            return Err(Route::CpuOutsideDomain);
-        }
-        let encode_time = encode_started.elapsed();
-
-        let scan_time = engine
-            .scan_inclusive_in_place_zero_copy(lease.buffer_mut(), n)
-            .map_err(|e| self.gpu_failed(e))?;
-
-        let decode_started = Instant::now();
-        let scanned = &lease.buffer().as_slice()[..n];
-        let result = collect_shape(n, shape, threads, &|i| K::decode(scanned[i]))
-            .ok_or(Route::CpuOutsideDomain)?;
-        self.inner
-            .stats
-            .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
-        Ok(result)
-    }
-
-    /// `ProductBicyclic`: three `BicyclicDyck` lanes in one slab, one scan (see `ProductLayout`).
-    fn scan_product(
-        &self,
-        engine: &VulkanComputeEngine,
-        items: &[ProductBicyclic],
-        shape: Shape,
-    ) -> Result<Scanned<ProductBicyclic>, Route> {
-        let n = items.len();
-        let layout = ProductLayout::new(n).ok_or(Route::CpuOutsideDomain)?;
-        let wire_len = layout.wire_len();
-        if u32::try_from(wire_len).is_err() {
-            return Err(Route::CpuOutsideDomain);
-        }
-        let threads = self.codec_threads(n);
-        let mut lease = self.lease::<BicyclicDyck>(engine, wire_len)?;
-
-        let encode_started = Instant::now();
-        let slab = &mut lease.buffer_mut().as_mut_slice()[..wire_len];
-        let lane_tallies = fill_product_lanes(items, slab, &layout, threads);
-        if !ProductLayout::in_domain(&lane_tallies) {
-            return Err(Route::CpuOutsideDomain);
-        }
-        for (lane, lane_tally) in lane_tallies.iter().enumerate().take(ProductLayout::LANES - 1) {
-            slab[layout.boundary_index(lane)] = ProductLayout::boundary(lane_tally);
-        }
-        let encode_time = encode_started.elapsed();
-
-        let scan_time = engine
-            .scan_inclusive_in_place_zero_copy(lease.buffer_mut(), wire_len)
-            .map_err(|e| self.gpu_failed(e))?;
-
-        let decode_started = Instant::now();
-        let scanned = &lease.buffer().as_slice()[..wire_len];
-        let bases = layout.bases(scanned).ok_or(Route::CpuOutsideDomain)?;
-        let result = collect_shape(n, shape, threads, &|i| layout.decode_at(scanned, &bases, i))
-            .ok_or(Route::CpuOutsideDomain)?;
-        self.inner
-            .stats
-            .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
-        Ok(result)
-    }
 }
 
 impl core::fmt::Debug for HybridBackend {

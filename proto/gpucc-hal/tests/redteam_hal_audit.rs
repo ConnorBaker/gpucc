@@ -859,25 +859,22 @@ fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_
             verify_compute_backend_methods(&tag, &hal, len, sample_poly_hash); // 16 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_ir_lexer); // 8 B direct (IR lexer)
             verify_compute_backend_methods(&tag, &hal, len, |r| LexEndo16(r.next())); // 8 B raw
-            verify_compute_backend_methods(&tag, &hal, len, sample_product); // 24 B -> 3x8 B
-            verify_compute_backend_methods(&tag, &hal, len, sample_euler); // 8 B -> 16 B
+            verify_compute_backend_methods(&tag, &hal, len, sample_product); // native 24 B
+            verify_compute_backend_methods(&tag, &hal, len, sample_euler); // native 8 B
         }
 
         let stats = hal.stats();
         assert!(stats.last_gpu_error.is_none(), "{dev_name}:\n{stats}");
         if hal.is_vulkan() {
-            // 4 wire pools exist (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`):
-            // at `len = 65_537`, the 4 direct monoids allocate `131_072` each (4 allocs) and
-            // `ProductBicyclic` (`wire_len = 3 * 65_537 + 2 = 196_613 > 131_072`) allocates a
-            // second `262_144` slab in the `BicyclicDyck` pool (5 allocs total), after which all
-            // remaining 427 GPU scans reuse those 5 pooled `UnifiedBuffer`s via `take_best_fit`!
+            // Each of six native wire types gets exactly one slab, including
+            // the 24-byte ProductBicyclic and 8-byte Euler. No codec slab.
             assert_eq!(
-                stats.unified_buffer_allocations, 5,
-                "{dev_name} expected exactly 5 initial UnifiedBuffer allocations:\n{stats}"
+                stats.unified_buffer_allocations, 6,
+                "{dev_name} expected exactly 6 initial UnifiedBuffer allocations:\n{stats}"
             );
             assert_eq!(
-                stats.unified_buffer_reuses, 427,
-                "{dev_name} expected 427 pooled UnifiedBuffer reuses:\n{stats}"
+                stats.unified_buffer_reuses, 426,
+                "{dev_name} expected 426 pooled UnifiedBuffer reuses:\n{stats}"
             );
         }
     }

@@ -159,13 +159,18 @@ fn if_then(
 }
 
 /// One workgroup shared-memory array of scalars.
-struct Smem {
+pub(crate) struct Smem {
     var: u32,
     ptr_elem: u32,
     elem_ty: u32,
 }
 
-fn smem_array(b: &mut SpirvBuilder, elem_ty: u32, len: u32, iface: &mut Vec<u32>) -> Smem {
+pub(crate) fn smem_array(
+    b: &mut SpirvBuilder,
+    elem_ty: u32,
+    len: u32,
+    iface: &mut Vec<u32>,
+) -> Smem {
     let c_len = b.k(len);
     let arr_ty = b.type_array(elem_ty, c_len);
     let ptr_arr = b.type_pointer(SC_WORKGROUP, arr_ty);
@@ -183,23 +188,23 @@ fn smem_ptr(b: &mut SpirvBuilder, s: &Smem, idx: u32) -> u32 {
     b.emit_res(OP_ACCESS_CHAIN, s.ptr_elem, &[s.var, idx])
 }
 
-fn smem_load(b: &mut SpirvBuilder, s: &Smem, idx: u32) -> u32 {
+pub(crate) fn smem_load(b: &mut SpirvBuilder, s: &Smem, idx: u32) -> u32 {
     let ptr = smem_ptr(b, s, idx);
     b.emit_res(OP_LOAD, s.elem_ty, &[ptr])
 }
 
-fn smem_store(b: &mut SpirvBuilder, s: &Smem, idx: u32, val: u32) {
+pub(crate) fn smem_store(b: &mut SpirvBuilder, s: &Smem, idx: u32, val: u32) {
     let ptr = smem_ptr(b, s, idx);
     b.emit_op(OP_STORE, &[ptr, val]);
 }
 
 /// `LexEndo16::from_source_byte` as a 256-entry module-constant `u64` lookup table.
-struct LexLut {
+pub(crate) struct LexLut {
     var: u32,
     ptr_elem: u32,
 }
 
-fn setup_lex_lut(b: &mut SpirvBuilder, iface: &mut Vec<u32>) -> LexLut {
+pub(crate) fn setup_lex_lut(b: &mut SpirvBuilder, iface: &mut Vec<u32>) -> LexLut {
     let ty_u64 = b.ty_u64;
     let c256 = b.k(256);
     let arr_ty = b.type_array(ty_u64, c256);
@@ -224,7 +229,7 @@ fn setup_lex_lut(b: &mut SpirvBuilder, iface: &mut Vec<u32>) -> LexLut {
     LexLut { var, ptr_elem }
 }
 
-fn lex_lut_load(b: &mut SpirvBuilder, lut: &LexLut, byte: u32) -> u32 {
+pub(crate) fn lex_lut_load(b: &mut SpirvBuilder, lut: &LexLut, byte: u32) -> u32 {
     let ptr = b.emit_res(OP_ACCESS_CHAIN, lut.ptr_elem, &[lut.var, byte]);
     b.emit_res(OP_LOAD, b.ty_u64, &[ptr])
 }
