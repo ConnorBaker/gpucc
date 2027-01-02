@@ -17,7 +17,6 @@ use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch
 use gpucc_codegen::emit_cuda_host_elf;
 use gpucc_driver::{FatbinImage, build_fatbin_container};
 use gpucc_fe::compile_pipeline;
-use gpucc_fe::cxx_frontend::should_use_cxx_frontend;
 use gpucc_ir::TargetArch;
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
@@ -196,18 +195,23 @@ int main() {
 
     let backend = ParallelCpuBackend::with_threads(4);
 
-    // 1. Must classify into the C++17 frontend (NO fallback to C frontend on `<<<`, `__shared__`, `__constant__`, `asm`!):
-    assert!(
-        should_use_cxx_frontend(&[("cute_launch.cu", cu_src)], &backend),
-        "single-source C++17 CUDA `.cu` must use `cxx_frontend`"
-    );
-
-    let pipeline =
-        compile_pipeline(&[("cute_launch.cu", cu_src)], &backend).expect("compile cute_launch.cu");
-    assert!(pipeline.hir.has_cuda_launches);
-    assert_eq!(pipeline.hir.constant_vars.len(), 1);
-    assert_eq!(pipeline.hir.constant_vars[0].name, "c_scale_bias");
-    let pipeline = pipeline.into_mir_pipeline();
+    // 1. Check language selection by the actual C++ template specialization
+    // and its CUDA execution attributes, not by a parser routing heuristic.
+    let pipeline = compile_pipeline(&[("cute_launch.cu", cu_src)], &backend)
+        .expect("compile cute_launch.cu")
+        .into_mir_pipeline();
+    let kernel = pipeline
+        .split
+        .device
+        .funcs
+        .iter()
+        .find(|f| f.name == "_Z23cute_tile_reduce_kernelIfLi4ELi8ELi32EEvPKT_PS0_S3_Pi")
+        .expect("instantiated C++ CUDA kernel");
+    assert_eq!(kernel.launch_bounds, Some((32, Some(2))));
+    assert!(pipeline.mir.has_cuda_launches);
+    assert_eq!(pipeline.mir.const_vars.len(), 1);
+    assert_eq!(pipeline.mir.const_vars[0].name, "c_scale_bias");
+    assert_eq!(pipeline.split.device.const_vars.len(), 1);
     assert!(pipeline.split.host.has_cuda_launches);
     assert_eq!(pipeline.split.device.const_vars[0].name, "c_scale_bias");
 

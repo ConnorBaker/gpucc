@@ -163,6 +163,7 @@ pub(crate) const OP_ULESS_THAN_EQUAL: u16 = 178;
 pub(crate) const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 pub(crate) const OP_BITWISE_OR: u16 = 197;
+pub(crate) const OP_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
 pub(crate) const OP_NOT: u16 = 200;
 const OP_CONTROL_BARRIER: u16 = 224;

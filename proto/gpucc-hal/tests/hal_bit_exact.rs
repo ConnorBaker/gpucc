@@ -13,18 +13,13 @@
 //! an NVIDIA device node and no ICD overrides, a missing NVIDIA or lavapipe device is a failure.
 
 use gpucc_algebra::{
-    AffineAlign, Bicyclic, ComputeBackend, DyckMonoid, EulerMonoid, LexEndo16, LivenessTransfer,
-    Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend,
-    align_up,
+    AffineAlign, Bicyclic, ComputeBackend, DelimKind, DyckMonoid, EulerMonoid, FlatForest,
+    GpuToken, LexEndo16, LivenessTransfer, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    ProductBicyclic, SequentialBackend, align_up, cpu_parse_tu, lex_cpp20_source_states_with,
+    lex_state, token_kind as k,
 };
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
 use gpucc_fe::compile_pipeline;
-use gpucc_fe::dyck::{analyze_delimiters, dyck_from_tok_kind};
-use gpucc_fe::layout_euler::{NO_NODE, build_euler_tour, layout_struct};
-use gpucc_fe::lexer::{
-    LexState, N_STATES, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source,
-    scan_lexical_states,
-};
 use gpucc_hal::{
     DeviceKind, FusedFrontendOptions, GrainPolicy, GrainTable, HalConfig, HybridBackend,
     MemoryTransport, MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary,
@@ -102,10 +97,8 @@ fn round3_64_tu() -> Corpus {
     }
 }
 
-/// The round3 program shape as one translation unit of 1024 functions. With a single TU gpucc-fe
-/// hands the lexer and delimiter scans to the backend instead of pinning them to
-/// `SequentialBackend`, and at about 155 kB this is the corpus whose Pass 1 scan is longer than
-/// the default LexEndo16 grain.
+/// The round3 program shape as one translation unit of 1024 functions.
+/// At about 155 kB this corpus exceeds both hardware LexEndo16 grains.
 fn round3_monolithic() -> Corpus {
     let mut src = String::from(MIX_TEMPLATE);
     for t in 0..64usize {
@@ -462,33 +455,12 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
         rows.push((corpus, bytes, times));
     }
 
-    // Now that `gpucc_algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
-    // `TypeId::of::<M>()`: on real GPUs the 155 kB monolithic TU's Pass-1 `LexEndo16` scan runs on
-    // Vulkan. Its 67,615-token product scan crosses only the UMA threshold.
-    // Software ICDs stay on CPU.
+    // Check actual compile/emit routing errors here. The frontend may consume
+    // parse-wave columns directly, so measure the per-monoid crossover on the
+    // same corpora independently in the census below.
     for (name, backend) in &devices {
         let stats = backend.stats();
-        let expected_gpu = u64::from(
-            backend
-                .vulkan_device()
-                .is_some_and(|probe| probe.device_kind != DeviceKind::Cpu),
-        );
-        assert_eq!(
-            stats.class(MonoidClass::LexEndo16).calls(Route::Gpu),
-            expected_gpu
-        );
-        let expected_product = u64::from(67_615 >= backend.grain().product_bicyclic);
-        assert_eq!(
-            stats.class(MonoidClass::ProductBicyclic).calls(Route::Gpu),
-            expected_product
-        );
-        assert_eq!(
-            stats.gpu_scans(),
-            expected_gpu + expected_product,
-            "{name}:\n{stats}"
-        );
         assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
-        assert!(stats.total_calls() > 0 && stats.compile_batches > 0, "{name}:\n{stats}");
         assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
     }
     assert_eq!(hybrid_cpu.stats().gpu_scans(), 0);
@@ -518,122 +490,135 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
 // 2. Pass scans replayed through the typed Vulkan path
 // ============================================================================
 
-fn product_of(kind: TokKind) -> ProductBicyclic {
+fn product_of(kind: u16) -> ProductBicyclic {
     let mut lanes = [Bicyclic::identity(); 3];
     match kind {
-        TokKind::LBrace => lanes[0].opens = 1,
-        TokKind::RBrace => lanes[0].closes = 1,
-        TokKind::LParen => lanes[1].opens = 1,
-        TokKind::RParen => lanes[1].closes = 1,
-        TokKind::LBracket => lanes[2].opens = 1,
-        TokKind::RBracket => lanes[2].closes = 1,
+        k::LBRACE => lanes[0].opens = 1,
+        k::RBRACE => lanes[0].closes = 1,
+        k::LPAREN => lanes[1].opens = 1,
+        k::RPAREN => lanes[1].closes = 1,
+        k::LBRACKET => lanes[2].opens = 1,
+        k::RBRACKET => lanes[2].closes = 1,
         _ => {}
     }
     ProductBicyclic(lanes)
 }
 
-fn untagged_of(kind: TokKind) -> Bicyclic {
-    match kind {
-        TokKind::LBrace | TokKind::LParen | TokKind::LBracket => Bicyclic { closes: 0, opens: 1 },
-        TokKind::RBrace | TokKind::RParen | TokKind::RBracket => Bicyclic { closes: 1, opens: 0 },
+fn untagged_of(t: &GpuToken) -> Bicyclic {
+    match t.kind {
+        k::LBRACE | k::LPAREN | k::LBRACKET | k::LAUNCH => Bicyclic::new(0, 1),
+        k::RBRACE | k::RPAREN | k::RBRACKET | k::END_LAUNCH => Bicyclic::new(1, 0),
+        k::LT if t.flags & GpuToken::ANGLE != 0 => Bicyclic::new(0, 1),
+        k::GT if t.flags & GpuToken::ANGLE != 0 => Bicyclic::new(1, 0),
         _ => Bicyclic::identity(),
     }
 }
 
-/// Run each algebraic pass of gpucc-fe on `src` with `SequentialBackend`, redo its prefix scan on
-/// `hal`'s typed path from the same scan input, and compare the pass-level results.
-/// Returns how many non-empty scans were issued.
+// The algebra lexer returns inclusive states. Pass consumers need the state
+// entering each physical byte, including splices and raw-string interiors.
+fn entering_states(src: &[u8], backend: &impl ComputeBackend) -> Vec<u8> {
+    let mut states =
+        lex_cpp20_source_states_with(src, |actions| Ok(backend.inclusive_scan(actions))).unwrap();
+    if !states.is_empty() {
+        states.rotate_right(1);
+        states[0] = lex_state::CODE;
+    }
+    states
+}
+
+/// Check the complete parse wave against the CPU oracle, then replay the
+/// underlying monoids through HAL's typed path. Count only typed scans.
 fn replay_tu(hal: &HybridBackend, src: &str) -> u64 {
     let seq = SequentialBackend;
     let bytes = src.as_bytes();
     let mut scans = 0u64;
     let mut count = |len: usize| scans += u64::from(len > 0);
+    let tree = cpu_parse_tu(bytes);
+    let wave = hal.gpu_parse_frontend_wave(&[bytes]).unwrap();
+    let got = wave.tu(0).unwrap();
+    assert_eq!(got.tokens, tree.tokens);
+    assert_eq!(got.depth, tree.depth);
+    assert_eq!(got.match_idx, tree.match_idx);
+    assert_eq!(got.parent_open, tree.parent_open);
+    assert_eq!(got.nodes, tree.nodes);
+    assert_eq!(wave.report.gpu_dispatches > 0, hal.is_vulkan());
+    assert_eq!(wave.report.queue_submits, u32::from(hal.is_vulkan()));
 
-    // Pass 1: run the real lexer scan through the trait. Its inclusive prefixes must
-    // give the same entering states as an exclusive scan of the packed byte actions.
-    let endos: Vec<LexEndo16> = (0..bytes.len())
-        .map(|i| lex_endo_from_window(bytes, i))
-        .collect();
-    let entering: Vec<LexState> = seq
-        .exclusive_scan(&endos)
-        .iter()
-        .map(|prefix| LexState::from_u8(prefix.eval(LexState::NormalCode as u8)))
-        .collect();
     count(bytes.len());
-    assert_eq!(
-        scan_lexical_states(bytes, hal),
-        entering,
-        "Pass 1 lexical states differ"
-    );
+    assert_eq!(entering_states(bytes, hal), entering_states(bytes, &seq));
 
-    // Pass 2: per-family delimiter depths (`dyck::analyze_delimiters`, `ProductBicyclic`).
-    let tokens = lex_source(src, &seq);
-    let tree = analyze_delimiters(&tokens, &seq).expect("corpus delimiters are balanced");
-    let product: Vec<ProductBicyclic> = tokens.kinds.iter().map(|&k| product_of(k)).collect();
+    // Compare the three independent delimiter families, then project the
+    // complete forest (including launch and template angles) to one depth.
+    let product: Vec<_> = got.tokens.iter().map(|t| product_of(t.kind)).collect();
     count(product.len());
-    let kind_depths: Vec<[u32; 3]> = hal
-        .exclusive_scan_static(&product)
-        .iter()
-        .map(|p| [p.0[0].opens, p.0[1].opens, p.0[2].opens])
-        .collect();
-    assert!(kind_depths == tree.kind_depths, "Pass 2 per-family depths differ");
-
-    // Pass 2, untagged projection: total nesting depth entering each token (`Bicyclic`).
-    let untagged: Vec<Bicyclic> = tokens.kinds.iter().map(|&k| untagged_of(k)).collect();
+    let prefixes = hal.exclusive_scan_static(&product);
+    let mut depth = [0u32; 3];
+    for (prefix, tok) in prefixes.iter().zip(&tree.tokens) {
+        assert_eq!(prefix.0.map(|p| p.opens), depth);
+        match tok.kind {
+            k::LBRACE => depth[0] += 1,
+            k::RBRACE => depth[0] -= 1,
+            k::LPAREN => depth[1] += 1,
+            k::RPAREN => depth[1] -= 1,
+            k::LBRACKET => depth[2] += 1,
+            k::RBRACKET => depth[2] -= 1,
+            _ => {}
+        }
+    }
+    assert_eq!(depth, [0; 3]);
+    let untagged: Vec<_> = got.tokens.iter().map(untagged_of).collect();
     count(untagged.len());
     let (prefixes, total) = hal.exclusive_scan_with_total_static(&untagged);
     let depth: Vec<u32> = prefixes.iter().map(|prefix| prefix.opens).collect();
-    assert!(depth == tree.depth, "Pass 2 nesting depths differ");
+    assert_eq!(depth, tree.depth, "Pass 2 nesting depths differ");
     assert_eq!(total, Bicyclic::identity(), "balanced source must reduce to the identity");
 
-    // Pass 4: Euler-tour depth and subtree size (`layout_euler::build_euler_tour`) over the
-    // delimiter forest of the TU, with `{` as the scope nodes.
-    let parents: Vec<u32> = tree.parent_open.clone();
-    assert!(parents.iter().all(|&p| p == NO_NODE || (p as usize) < parents.len()));
-    let is_scope: Vec<bool> = tokens.kinds.iter().map(|&k| k == TokKind::LBrace).collect();
-    let euler = build_euler_tour(&parents, &is_scope, &seq);
-    let weights: Vec<EulerMonoid> = euler
-        .tour_events
-        .iter()
-        .map(|&event| if event & 1 == 0 { EulerMonoid::enter() } else { EulerMonoid::exit() })
+    let forest = FlatForest::from_parents(got.parent_open).unwrap();
+    let weights: Vec<_> = forest
+        .to_euler_brackets()
+        .into_iter()
+        .map(|e| e.to_euler_monoid())
         .collect();
     count(weights.len());
     let scan = hal.exclusive_scan_static(&weights);
-    for v in 0..parents.len() {
-        let (enter, exit) = (euler.enter_pos[v] as usize, euler.exit_pos[v] as usize);
-        assert_eq!(scan[enter].delta_depth as u32, euler.depth[v], "Pass 4 depth of node {v}");
-        assert_eq!(
-            scan[exit].enter_count - scan[enter].enter_count,
-            euler.subtree_size[v],
-            "Pass 4 subtree size of node {v}"
-        );
+    let mut stack = Vec::new();
+    for (event, prefix) in weights.iter().zip(scan) {
+        if *event == EulerMonoid::enter() {
+            let v = prefix.enter_count as usize;
+            assert_eq!(prefix.delta_depth as u32, forest.depth[v]);
+            stack.push(v);
+        } else {
+            let v = stack.pop().unwrap();
+            assert_eq!(prefix.enter_count - v as u32, forest.subtree_size[v]);
+        }
     }
+    assert!(stack.is_empty());
 
-    // Pass 4: struct layout (`layout_euler::layout_struct`) of a struct with one field per
-    // source byte (capped), alignment and size derived from the byte.
+    // Compare AffineAlign with the scalar C layout recurrence.
     let fields: Vec<(u32, u32)> = bytes
         .iter()
         .take(20_000)
         .map(|&b| (1u32 << (b % 5), u32::from(b % 23) + 1))
         .collect();
-    let layout = layout_struct(&fields, &seq);
     let elems: Vec<AffineAlign> = fields
         .iter()
         .map(|&(align, size)| AffineAlign::field(align, size))
         .collect();
     count(elems.len());
     let (prefixes, total) = hal.exclusive_scan_with_total_static(&elems);
-    let offsets: Vec<u32> = prefixes
-        .iter()
-        .zip(&fields)
-        .map(|(prefix, &(align, _))| align_up(prefix.apply(0), align))
-        .collect();
-    assert!(offsets == layout.field_offsets, "Pass 4 field offsets differ");
-    if !fields.is_empty() {
-        assert_eq!(total.align, layout.align);
-        assert_eq!(total.apply(0), layout.raw_size);
-        assert_eq!(align_up(total.apply(0), total.align), layout.total_size);
+    let (mut raw_size, mut max_align) = (0, 1);
+    for (prefix, &(align, size)) in prefixes.iter().zip(&fields) {
+        let offset = align_up(raw_size, align);
+        assert_eq!(align_up(prefix.apply(0), align), offset);
+        max_align = max_align.max(align);
+        raw_size = offset + size;
     }
+    assert_eq!(total.align, max_align);
+    assert_eq!(total.apply(0), raw_size);
+    assert_eq!(
+        align_up(total.apply(0), total.align),
+        align_up(raw_size, max_align)
+    );
     scans
 }
 
@@ -706,10 +691,14 @@ impl Rng {
     }
 }
 
-fn random_ir_lexer(rng: &mut Rng) -> LexEndo16 {
+fn random_lexer_window(rng: &mut Rng) -> LexEndo16 {
     const BYTES: &[u8] = b"/*\"'\\\nR(x) #";
     let pick = |rng: &mut Rng| BYTES[rng.below(BYTES.len() as u64) as usize];
-    lex_endo_from_bytes(pick(rng), Some(pick(rng)), Some(pick(rng)))
+    let mut action = LexEndo16::IDENTITY;
+    for _ in 0..3 {
+        action = action.combine(&LexEndo16::from_source_byte(pick(rng)));
+    }
+    action
 }
 
 fn random_affine(rng: &mut Rng) -> AffineAlign {
@@ -770,7 +759,7 @@ fn check_all_monoids(label: &str, hal: &HybridBackend) -> u64 {
     let mut scans = 0;
     for len in RANDOM_LENGTHS {
         scans += check_scans(label, hal, len, random_lex_endo16);
-        scans += check_scans(label, hal, len, random_ir_lexer);
+        scans += check_scans(label, hal, len, random_lexer_window);
         scans += check_scans(label, hal, len, random_affine);
         scans += check_scans(label, hal, len, random_bicyclic);
         scans += check_scans(label, hal, len, random_product);
@@ -831,7 +820,13 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 
         // A monoid with no GPU kernel: the tagged Dyck monoid of Pass 2.
         let dyck: Vec<DyckMonoid> = (0..3_000)
-            .map(|i| dyck_from_tok_kind(if i % 2 == 0 { TokKind::LParen } else { TokKind::RParen }))
+            .map(|i| {
+                if i % 2 == 0 {
+                    DyckMonoid::open(DelimKind::Paren)
+                } else {
+                    DyckMonoid::close(DelimKind::Paren)
+                }
+            })
             .collect();
         assert_eq!(hal.planned_route::<DyckMonoid>(dyck.len()), Route::CpuNoKernel);
         assert_eq!(hal.inclusive_scan_static(&dyck), SequentialBackend.inclusive_scan(&dyck));
@@ -901,27 +896,12 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 
 #[test]
 fn frontend_lexer_generators_use_the_kernel_slice_directly() {
-    let lookaheads = [
-        None,
-        Some(b'/'),
-        Some(b'*'),
-        Some(b'"'),
-        Some(b'('),
-        Some(b'\n'),
-        Some(b'\''),
-        Some(b'0'),
-        Some(b'a'),
-        Some(b'\\'),
-    ];
-    let mut generators = Vec::new();
-    for byte in 0u8..=255 {
-        for next in lookaheads {
-            for next2 in [None, Some(b'('), Some(b'\'')] {
-                generators.push(lex_endo_from_bytes(byte, next, next2));
-            }
-        }
-    }
-    generators.push(lex_endo_from_window(b"1e+'5", 2));
+    let mut generators: Vec<_> = (0..=255).map(LexEndo16::from_source_byte).collect();
+    lex_cpp20_source_states_with(b"1e+'5 R\"(abc)\"_suffix", |actions| {
+        generators.extend_from_slice(actions);
+        Ok(SequentialBackend.inclusive_scan(actions))
+    })
+    .unwrap();
     generators.sort_unstable_by_key(|g| g.0);
     generators.dedup();
     let wire = Monoid::as_lex_endo16_slice(&generators).unwrap();
@@ -930,7 +910,7 @@ fn frontend_lexer_generators_use_the_kernel_slice_directly() {
     for a in wire {
         for b in wire {
             let ab = a.combine(b);
-            for q in 0..N_STATES as u8 {
+            for q in 0..16 {
                 assert_eq!(ab.eval(q), b.eval(a.eval(q)));
             }
         }
@@ -939,47 +919,34 @@ fn frontend_lexer_generators_use_the_kernel_slice_directly() {
 
 #[test]
 fn lexical_states_describe_the_context_before_each_byte() {
-    use LexState::*;
+    use lex_state::*;
 
     // Independent of both the transition builder and the prefix-scan implementation.
-    let cases: &[(&[u8], &[LexState])] = &[
+    let cases: &[(&[u8], &[u8])] = &[
         (b"", &[]),
-        (b"{", &[NormalCode]),
-        (b"\"a\"", &[NormalCode, StringLit, StringLit]),
+        (b"{", &[CODE]),
+        (b"\"a\"", &[CODE, STR, STR]),
         (
             b"/*x*/{",
-            &[
-                NormalCode,
-                BlockCommentOpen,
-                BlockComment,
-                BlockComment,
-                BlockCommentStar,
-                NormalCode,
-            ],
+            &[CODE, SLASH, BLOCK_COM, BLOCK_COM, BLOCK_STAR, CODE],
         ),
-        (
-            b"1'000",
-            &[NormalCode, InPpNumber, InPpNumber, InPpNumber, InPpNumber],
-        ),
-        (
-            b"u8'a'",
-            &[NormalCode, InIdentifier, InIdentifier, CharLit, CharLit],
-        ),
+        (b"1'000", &[CODE, PP_NUM, PP_NUM_SEP, PP_NUM, PP_NUM]),
+        (b"u8'a'", &[CODE, PREFIX_U, PREFIX_L_U_U8, CHR, CHR]),
     ];
     let parallel = ParallelCpuBackend::with_threads(4);
     let hal = HybridBackend::cpu_only(parallel);
     for &(src, entering) in cases {
         assert_eq!(
-            scan_lexical_states(src, &SequentialBackend),
+            entering_states(src, &SequentialBackend),
             entering,
             "sequential: {src:?}"
         );
         assert_eq!(
-            scan_lexical_states(src, &parallel),
+            entering_states(src, &parallel),
             entering,
             "parallel: {src:?}"
         );
-        assert_eq!(scan_lexical_states(src, &hal), entering, "HAL: {src:?}");
+        assert_eq!(entering_states(src, &hal), entering, "HAL: {src:?}");
     }
 }
 
@@ -1004,8 +971,11 @@ fn lexer_scan_uses_the_direct_lex_endo16_grain_and_class() {
         assert_eq!(hal.fused_wave_gpu_min_grain(), src.len());
         for input in [&src[..0], &src[..1], &src[..src.len() - 1], &src[..]] {
             hal.reset_stats();
-            let states = scan_lexical_states(input, &hal);
-            assert_eq!(states, scan_lexical_states(input, &SequentialBackend));
+            if input.is_empty() {
+                assert!(hal.inclusive_scan::<LexEndo16>(&[]).is_empty());
+            }
+            let states = entering_states(input, &hal);
+            assert_eq!(states, entering_states(input, &SequentialBackend));
             let route = if !hal.is_vulkan() {
                 Route::CpuNoDevice
             } else if input.len() < src.len() {
@@ -1066,73 +1036,136 @@ fn monoid_classes_track_shared_algebra_types() {
     }
 }
 
-/// Which backend operations each corpus drives through `ComputeBackend`, by monoid.
+/// Explicitly exercise both fused and trait routing. Don't infer either
+/// from how many private scans happen inside the compile entry point.
 #[test]
 fn trait_path_census_of_the_compile_pipeline() {
     let _vk_guard = lock_vk_test();
     let mut backends = device_backends(GrainPolicy::default());
-    backends.truncate(1);
-    if backends.is_empty() {
-        backends.push(("CPU only".to_string(), cpu_only_hybrid()));
-    }
-    let (name, hal) = &backends[0];
-    let is_real_gpu = hal
-        .vulkan_device()
-        .is_some_and(|probe| probe.device_kind != DeviceKind::Cpu);
-    for corpus in corpora() {
-        hal.reset_stats();
-        let _ = compile_corpus(&corpus, hal);
-        let stats = hal.stats();
-        println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
-        let expected_gpu = u64::from(
-            is_real_gpu && corpus.tus.len() == 1 && corpus.total_bytes() >= hal.grain().lex_endo16,
-        );
-        let product = stats.class(MonoidClass::ProductBicyclic);
-        let expected_product =
-            u64::from(is_real_gpu && product.max_len >= hal.grain().product_bicyclic as u64);
-        assert_eq!(product.calls(Route::Gpu), expected_product);
-        assert_eq!(
-            stats.gpu_scans(),
-            expected_gpu + expected_product,
-            "{}:\n{stats}",
-            corpus.name
-        );
-        assert_eq!(
-            stats.cpu_opaque_type_scans(),
-            0,
-            "{}:\n{stats}",
-            corpus.name
-        );
-        assert!(stats.compile_batches >= 3, "{}:\n{stats}", corpus.name);
+    backends.push(("CPU only".into(), cpu_only_hybrid()));
+    let corpora = corpora();
+    for (name, hal) in &backends {
+        for corpus in &corpora {
+            hal.reset_stats();
+            let _ = compile_corpus(corpus, hal);
+            let stats = hal.stats();
+            println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
+            // If compile requests separate scans instead of using resident
+            // columns, they must still obey the default grain and avoid
+            // dispatching per worker or scanning the same TU twice.
+            for class in [MonoidClass::LexEndo16, MonoidClass::ProductBicyclic] {
+                let scans = stats.class(class);
+                assert!(scans.total_calls() <= u64::from(corpus.tus.len() == 1));
+                if scans.total_calls() == 1 {
+                    let n = scans.max_len as usize;
+                    let route = if class == MonoidClass::LexEndo16 {
+                        assert_eq!(n, corpus.total_bytes());
+                        hal.planned_route::<LexEndo16>(n)
+                    } else {
+                        hal.planned_route::<ProductBicyclic>(n)
+                    };
+                    assert_eq!(scans.calls(route), 1);
+                }
+            }
+            assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
+            assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
 
-        let lexer = stats.class(MonoidClass::LexEndo16);
-        let dyck = stats.class(MonoidClass::DyckMonoid);
-        if corpus.tus.len() == 1 {
-            // One TU: gpucc-fe hands the Pass 1 / Pass 2 scans to the backend.
-            assert_eq!(lexer.total_calls(), 1, "{}:\n{stats}", corpus.name);
-            assert_eq!(lexer.max_len, corpus.total_bytes() as u64);
-            assert_eq!(dyck.calls(Route::CpuNoKernel), 1, "{}:\n{stats}", corpus.name);
-            assert_eq!(stats.class(MonoidClass::ProductBicyclic).total_calls(), 1);
-        } else {
-            // Several TUs: gpucc-fe pins those scans to `SequentialBackend` per TU itself.
-            assert_eq!(lexer.total_calls(), 0, "{}:\n{stats}", corpus.name);
-            assert_eq!(dyck.total_calls(), 0, "{}:\n{stats}", corpus.name);
+            hal.reset_stats();
+            let sources: Vec<_> = corpus.tus.iter().map(|(_, src)| src.as_bytes()).collect();
+            let wave = hal.gpu_parse_frontend_wave(&sources).unwrap();
+            assert_eq!(wave.tu_count(), sources.len());
+            assert_eq!(wave.report.queue_submits, u32::from(hal.is_vulkan()));
+            assert_eq!(wave.report.gpu_dispatches > 0, hal.is_vulkan());
+            // Three independent TU batches: compute CPU columns, per-byte
+            // lexical actions and per-token delimiter actions in parallel.
+            let parsed = hal.parallel_compile_items(&sources, |_, src| cpu_parse_tu(src));
+            let lex = hal.parallel_compile_items(&sources, |_, src| {
+                src.iter()
+                    .copied()
+                    .map(LexEndo16::from_source_byte)
+                    .collect::<Vec<_>>()
+            });
+            let product = hal.parallel_compile_items(&parsed, |_, tree| {
+                tree.tokens
+                    .iter()
+                    .map(|t| product_of(t.kind))
+                    .collect::<Vec<_>>()
+            });
+            for (i, tree) in parsed.iter().enumerate() {
+                assert_eq!(wave.tu(i).unwrap().tokens, tree.tokens);
+            }
+            // Flattening a multi-TU wave must not recursively dispatch a
+            // separate typed scan from each parallel worker.
+            let mut expected_gpu = 0;
+            if sources.len() == 1 {
+                let lex_route = hal.planned_route::<LexEndo16>(lex[0].len());
+                let product_route = hal.planned_route::<ProductBicyclic>(product[0].len());
+                assert_eq!(
+                    hal.inclusive_scan(&lex[0]),
+                    SequentialBackend.inclusive_scan(&lex[0])
+                );
+                assert_eq!(
+                    hal.inclusive_scan(&product[0]),
+                    SequentialBackend.inclusive_scan(&product[0])
+                );
+                let tagged: Vec<_> = product[0]
+                    .iter()
+                    .map(|p| {
+                        for (kind, lane) in p.0.iter().enumerate() {
+                            let tag = DelimKind::from_u8(kind as u8);
+                            if lane.opens != 0 {
+                                return DyckMonoid::open(tag);
+                            }
+                            if lane.closes != 0 {
+                                return DyckMonoid::close(tag);
+                            }
+                        }
+                        DyckMonoid::identity()
+                    })
+                    .collect();
+                assert_eq!(
+                    hal.inclusive_scan(&tagged).last(),
+                    Some(&DyckMonoid::identity())
+                );
+                let stats = hal.stats();
+                assert_eq!(stats.class(MonoidClass::LexEndo16).calls(lex_route), 1);
+                assert_eq!(
+                    stats
+                        .class(MonoidClass::ProductBicyclic)
+                        .calls(product_route),
+                    1
+                );
+                assert_eq!(
+                    stats
+                        .class(MonoidClass::DyckMonoid)
+                        .calls(Route::CpuNoKernel),
+                    1
+                );
+                if corpus.total_bytes() > 128 * 1024 {
+                    assert!(corpus.total_bytes() > GrainTable::MEASURED_DISCRETE_STAGED.lex_endo16);
+                    match hal.vulkan_device().map(|d| d.device_kind) {
+                        Some(DeviceKind::Cpu) => assert_eq!(lex_route, Route::CpuBelowGrain),
+                        Some(_) => {
+                            assert_eq!(lex_route, Route::Gpu);
+                            assert_eq!(
+                                product_route == Route::Gpu,
+                                hal.memory_transport() == Some(MemoryTransport::ZeroCopyUma)
+                            );
+                        }
+                        None => assert_eq!(lex_route, Route::CpuNoDevice),
+                    }
+                }
+                expected_gpu =
+                    u64::from(lex_route == Route::Gpu) + u64::from(product_route == Route::Gpu);
+            }
+            let stats = hal.stats();
+            assert_eq!(stats.compile_batches, 3);
+            assert_eq!(stats.compile_items, 3 * sources.len() as u64);
+            assert_eq!(stats.gpu_scans(), expected_gpu, "{name}:\n{stats}");
+            assert_eq!(stats.total_calls(), 3 * u64::from(sources.len() == 1));
+            assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
         }
     }
-
-    // The monolithic TU exceeds the direct LexEndo16 grain on hardware GPUs.
-    let monolith = round3_monolithic();
-    assert!(monolith.total_bytes() > 128 * 1024);
-    assert!(monolith.total_bytes() > GrainTable::MEASURED_DISCRETE_STAGED.lex_endo16);
-    hal.reset_stats();
-    let _ = compile_corpus(&monolith, hal);
-    let lexer = *hal.stats().class(MonoidClass::LexEndo16);
-    let expected = match hal.vulkan_device().map(|probe| probe.device_kind) {
-        Some(DeviceKind::Cpu) => Route::CpuBelowGrain,
-        Some(_) => Route::Gpu,
-        None => Route::CpuNoDevice,
-    };
-    assert_eq!(lexer.calls(expected), 1, "{name}: {:?}", hal.stats());
 }
 
 #[test]
@@ -1276,7 +1309,7 @@ fn concurrent_typed_scans_share_one_engine_and_stay_exact() {
                 scope.spawn(move || {
                     for round in 0..ROUNDS {
                         let len = 1_000 + 7_919 * (t + 1) + 613 * round;
-                        check_scans(name, &hal, len, random_ir_lexer);
+                        check_scans(name, &hal, len, random_lexer_window);
                         check_scans(name, &hal, len / 2, random_product);
                         check_scans(name, &hal, len / 3, random_euler);
                     }
@@ -1350,9 +1383,7 @@ fn select_backend_follows_the_environment_and_device_rules() {
     // Results do not depend on which backend was selected.
     let items: Vec<LexEndo16> = {
         let src = round3_monolithic().tus.remove(0).1.into_bytes();
-        (0..src.len())
-            .map(|i| lex_endo_from_window(&src, i))
-            .collect()
+        src.into_iter().map(LexEndo16::from_source_byte).collect()
     };
     assert!(
         backend.exclusive_scan_with_total_static(&items)

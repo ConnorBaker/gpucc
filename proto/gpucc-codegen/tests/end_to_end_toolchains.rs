@@ -144,11 +144,35 @@ fn cross_module_5_tu_template_monomorphization_deduplication() {
 
     // 7 call sites across 5 TUs (`float` in saxpy, `int` in vecadd, tu2, tu3, tu5, `long` in tu4, tu5),
     // but ONLY 3 unique `(TemplateId, TypeArg)` instantiations: `i32`, `i64`, `f32`!
-    assert_eq!(pipeline_par.hir.monomorph_stats.total_call_sites, 7);
-    assert_eq!(pipeline_par.hir.monomorph_stats.unique_instantiations, 3);
+    let specializations = |mir: &gpucc_ir::mir::MirModule| {
+        let mut calls = Vec::new();
+        let mut defs = Vec::new();
+        for f in &mir.funcs {
+            if f.name.contains("scale_add") {
+                defs.push(f.name.clone());
+            }
+            for inst in &f.insts {
+                if inst.op == gpucc_ir::mir::MirOp::Call {
+                    let callee = &f.call_symbols[inst.src0 as usize];
+                    if callee.contains("scale_add") {
+                        calls.push(callee.clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(calls.len(), 7);
+        assert_eq!(defs.len(), 3);
+        let mut counts = defs
+            .iter()
+            .map(|d| calls.iter().filter(|c| *c == d).count())
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2, 4]);
+        (defs, calls)
+    };
     assert_eq!(
-        pipeline_par.hir.monomorph_stats.instantiated_names,
-        pipeline_seq.hir.monomorph_stats.instantiated_names
+        specializations(&pipeline_par.mir),
+        specializations(&pipeline_seq.mir)
     );
 
     let pipeline_par = pipeline_par.into_mir_pipeline();

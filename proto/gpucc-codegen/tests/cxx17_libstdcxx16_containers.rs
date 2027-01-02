@@ -423,7 +423,6 @@ fn default_temporary_lifetimes_and_prefix_lvalues() {
 
 #[test]
 fn rejected_substitutions_do_not_emit_declarations() {
-    use gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir;
     let src = r#"
         extern "C" int printf(const char*, ...);
         template<class T> struct Probe {
@@ -453,17 +452,25 @@ fn rejected_substitutions_do_not_emit_declarations() {
             return 0;
         }
     "#;
-    let hir = lower_cxx_sources_to_hir(&[("discard.cpp", src)], &SequentialBackend).unwrap();
-    for def in &hir.types.structs {
+    let mir = gpucc_fe::compile_pipeline(&[("discard.cpp", src)], &SequentialBackend)
+        .unwrap()
+        .mir;
+    // No rejected class, nested type, destructor, vtable, RTTI or reference
+    // to a discarded declaration may escape substitution into the output.
+    let names = mir
+        .globals
+        .iter()
+        .map(|g| &g.name)
+        .chain(mir.funcs.iter().map(|f| &f.name))
+        .chain(mir.externs.iter().map(|f| &f.name))
+        .chain(mir.funcs.iter().flat_map(|f| &f.call_symbols))
+        .chain(&mir.rodata_strings);
+    for name in names {
         assert!(
-            !def.name.contains("Probe") && !def.name.contains("Nested"),
-            "{}",
-            def.name
+            !name.contains("Probe") && !name.contains("Nested"),
+            "{name}"
         );
     }
-    assert!(hir.globals.iter().all(|g| !g.name.contains("Probe")));
-    assert!(hir.funcs.iter().all(|f| !f.name.contains("Probe")));
-    assert!(hir.extern_funcs.iter().all(|f| !f.name.contains("Probe")));
     differential(
         "discarded_candidate",
         "discarded_candidate",
@@ -508,16 +515,16 @@ fn out_of_line_conversion_operator_template() {
             return 0;
         }
     "#;
-    let hir =
-        gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir(&[("conv.cpp", src)], &SequentialBackend)
-            .unwrap();
+    let mir = gpucc_fe::compile_pipeline(&[("conv.cpp", src)], &SequentialBackend)
+        .unwrap()
+        .mir;
     assert!(
-        hir.funcs
+        mir.funcs
             .iter()
             .any(|f| f.name == "_ZNK3FooIiEcvS_IT_EIlEEv")
     );
     assert!(
-        hir.funcs
+        mir.funcs
             .iter()
             .any(|f| f.name == "_ZNK3MatIiLi1ELi1EEcvS_IT_Li1ELi1EEIlEEv")
     );

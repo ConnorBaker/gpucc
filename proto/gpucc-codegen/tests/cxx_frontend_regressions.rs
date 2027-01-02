@@ -292,7 +292,7 @@ fn east_declaration_extensions_and_cuda_attributes() {
         int get() { int register local = add(total); return local + external; }
     "#;
     use gpucc_ir::mir::GlobalSectionKind;
-    let hir = gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir(
+    let pipeline = gpucc_fe::compile_pipeline(
         &[("extensions.cpp", src)],
         &gpucc_algebra::SequentialBackend,
     )
@@ -303,7 +303,13 @@ fn east_declaration_extensions_and_cuda_attributes() {
         ("external", GlobalSectionKind::TlsExtern),
     ] {
         assert_eq!(
-            hir.globals.iter().find(|g| g.name == name).unwrap().section,
+            pipeline
+                .mir
+                .globals
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap()
+                .section,
             section
         );
     }
@@ -681,23 +687,39 @@ fn goto_observes_automatic_lifetimes() {
     differential("goto_lifetimes", "goto_lifetimes", src, Std::Cxx17);
     // The pure sandbox can't run the object. Verify that the backward edge
     // itself, rather than just normal block exit, has a Guard cleanup.
-    use gpucc_fe::hir::{HirOpKind, HirStmt};
-    let hir = gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir(
-        &[("goto.cpp", src)],
-        &gpucc_algebra::SequentialBackend,
-    )
-    .unwrap();
-    let main = hir.funcs.iter().find(|f| f.name == "main").unwrap();
-    let mut labels = main.stmts.iter().filter_map(|st| match st {
-        HirStmt::Label(id) => Some(*id),
-        _ => None,
-    });
-    let again = labels.next().unwrap();
-    assert!(main.block_items.windows(2).any(|pair| {
-        let HirStmt::Expr(op) = main.stmts[pair[0].0 as usize] else { return false; };
-        matches!(main.stmts[pair[1].0 as usize], HirStmt::Goto(id) if id == again)
-            && matches!(&main.ops[op.0 as usize].kind, HirOpKind::Call { callee, .. } if callee == "_ZN5GuardD1Ev")
-    }));
+    use gpucc_ir::mir::MirOp;
+    let mir = gpucc_fe::compile_pipeline(&[("goto.cpp", src)], &gpucc_algebra::SequentialBackend)
+        .unwrap()
+        .mir;
+    let main = mir.funcs.iter().find(|f| f.name == "main").unwrap();
+    let block = |b: usize| {
+        let bb = &main.blocks[b];
+        &main.insts[bb.start_inst as usize..(bb.start_inst + bb.inst_len) as usize]
+    };
+    let calls = |i: &gpucc_ir::mir::MirInst, name: &str| {
+        i.op == MirOp::Call && main.call_symbols[i.src0 as usize] == name
+    };
+    // EH splitting may put an unconditional branch-only block between the
+    // destructor call's normal continuation and the loop header.
+    assert!(
+        (0..main.blocks.len()).any(|b| {
+            let [.., call, br] = block(b) else {
+                return false;
+            };
+            if !calls(call, "_ZN5GuardD1Ev") || br.op != MirOp::Br {
+                return false;
+            }
+            let mut to = br.src0 as usize;
+            for _ in 0..main.blocks.len() {
+                match block(to) {
+                    [next] if next.op == MirOp::Br => to = next.src0 as usize,
+                    insts => return to < b && insts.iter().any(|i| calls(i, "_ZN5GuardC1EPi")),
+                }
+            }
+            false
+        }),
+        "missing Guard cleanup before the backedge: {main:?}"
+    );
     for bad in [
         "int f() { goto skip; int x = 5; skip: return x; }",
         "struct G { G() {} }; void f() { goto skip; G g; skip: ; }",
@@ -817,7 +839,7 @@ fn check_launch_parameters(
     let pipeline = gpucc_fe::compile_pipeline(&[("launch.cu", &src)], &SequentialBackend)
         .expect("compile device_launch_parameters.h and kernel");
     for name in LAUNCH_NAMES {
-        let mut globals = pipeline.hir.globals.iter().filter(|g| g.name == name);
+        let mut globals = pipeline.mir.globals.iter().filter(|g| g.name == name);
         let import = globals
             .next()
             .unwrap_or_else(|| panic!("missing import {name}"));

@@ -7,7 +7,6 @@ use crate::engine::link::{
 };
 use crate::spirv_emit::*;
 use crate::spirv_shader::{Id, Shader};
-use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -53,7 +52,6 @@ pub(crate) const JOINS: usize = 10;
 pub(crate) const VMA: usize = 11;
 
 const SCOPE_QUEUE_FAMILY: u32 = 5;
-const OP_XOR: u16 = 198;
 const OP_ATOMIC_LOAD: u16 = 227;
 const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_UMIN: u16 = 237;
@@ -61,28 +59,9 @@ const OP_ATOMIC_AND: u16 = 240;
 const OP_ATOMIC_OR: u16 = 241;
 
 pub fn emit_link_spirv(stage: LinkStage) -> Vec<u32> {
-    let mut b = SpirvBuilder::vulkan_atomics();
-    let iface = b.declare_compute_interface("LinkPush", "link", 12, 6);
-    let psb = b.setup_psb_u32_layout();
-    let p = b.begin_compute_main(&iface);
-    let (valid, i) = b.emit_2d_bounds_check(p.flat_wgid, p.lid, p.pc_u32[0]);
-    let s = Shader {
-        b: RefCell::new(b),
-        psb,
-        vars: RefCell::new(p.interface_vars),
-        ptr: p.pc_u64.try_into().unwrap(),
-        word_bias: [None; 12],
-        n: p.pc_u32[0],
-        base: p.pc_u32[1],
-        mode: p.pc_u32[2],
-        row: p.pc_u32[3],
-        group: p.flat_wgid,
-        lane: p.lid,
-        i,
-        valid,
-    };
+    let (s, main) = Shader::begin(SpirvBuilder::vulkan_atomics(), "LinkPush", "link");
     use LinkStage::*;
-    s.when(valid, || match stage {
+    s.when(s.valid, || match stage {
         Prepare => s.prepare_link(),
         HashSymbols => s.hash_symbol(),
         InternNames => s.intern_name(),
@@ -97,46 +76,10 @@ pub fn emit_link_spirv(stage: LinkStage) -> Vec<u32> {
             s.when(s.is(bad, 0), || s.apply_reloc());
         }
     });
-    s.op(OP_RETURN, &[]);
-    s.op(OP_FUNCTION_END, &[]);
-    s.b.into_inner().finish(p.fn_main, &s.vars.into_inner())
+    s.finish(main)
 }
 
 impl Shader {
-    fn wide(&self, x: Id) -> Id {
-        self.b.borrow_mut().to64(x)
-    }
-    fn low(&self, x: Id) -> Id {
-        self.b.borrow_mut().to32(x)
-    }
-    fn high(&self, x: Id) -> Id {
-        self.low(self.q(OP_SHIFT_RIGHT_LOGICAL, x, self.c(32)))
-    }
-    fn q(&self, op: u16, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().q(op, x, y)
-    }
-    fn k64(&self, x: u64) -> Id {
-        self.b.borrow_mut().k64(x)
-    }
-    fn add64(&self, x: Id, y: Id) -> Id {
-        self.q(OP_IADD, x, y)
-    }
-    fn sub64(&self, x: Id, y: Id) -> Id {
-        self.q(OP_ISUB, x, y)
-    }
-    fn sel64(&self, c: Id, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().sel64(c, x, y)
-    }
-    fn pair(&self, lo: Id, hi: Id) -> Id {
-        self.q(
-            OP_BITWISE_OR,
-            self.wide(lo),
-            self.q(OP_SHIFT_LEFT_LOGICAL, self.wide(hi), self.c(32)),
-        )
-    }
-    fn load64(&self, slot: usize, word: Id) -> Id {
-        self.pair(self.load(slot, word), self.load(slot, self.plus(word, 1)))
-    }
     fn band(&self, x: Id, y: Id) -> Id {
         self.b.borrow_mut().u(OP_BITWISE_AND, x, y)
     }

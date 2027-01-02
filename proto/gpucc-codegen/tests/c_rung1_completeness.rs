@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 
 use crate::common::compile_to_target;
 use gpucc_algebra::ParallelCpuBackend;
-use gpucc_fe::expr_ansv::{f128_bits_from_f64, f128_bits_from_int, f128_bits_from_literal};
+use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_tu};
 use gpucc_ir::TargetArch;
 
 const GENERIC_DRIVER: &str = "int unit_main(void);\nint main(void) { return unit_main(); }\n";
@@ -643,27 +643,52 @@ fn rung1_binary128_literal_conversion_is_correctly_rounded() {
         ("1e999999999", 0x7fff_0000_0000_0000_0000_0000_0000_0000),
         ("1e-999999999", 0),
     ];
+    // Exercise literal parsing AND CirConstEval via an AArch64 static
+    // initializer. Inspect all 16 target bytes, not a host float conversion.
+    let bits = |expr: &str| -> Result<u128, String> {
+        let src = format!("long double value = {expr};");
+        let parsed = gpucc_algebra::cpu_parse_tu(src.as_bytes());
+        let opts = FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu11);
+        let cir = parse_tu(parsed.as_view(src.as_bytes()), opts)?;
+        let mir = cir.lower(&gpucc_algebra::SequentialBackend)?.mir;
+        let data = &mir
+            .globals
+            .iter()
+            .find(|g| g.name == "value")
+            .unwrap()
+            .init_bytes;
+        Ok(u128::from_le_bytes(data.as_slice().try_into().unwrap()))
+    };
     for (lit, want) in cases {
-        let got = f128_bits_from_literal(lit).unwrap_or_else(|e| panic!("`{lit}`: {e}"));
+        let got = bits(&format!("{lit}L")).unwrap_or_else(|e| panic!("`{lit}`: {e}"));
         assert_eq!(got, *want, "`{lit}L`: got {got:#034x}, want {want:#034x}");
     }
-    assert!(f128_bits_from_literal("0x1.8").is_err(), "hex float without exponent");
-    assert!(f128_bits_from_literal("1.2.3").is_err());
+    assert!(bits("0x1.8L").is_err(), "hex float without exponent");
+    assert!(bits("1.2.3L").is_err());
 
-    // Exact widening of doubles and 64-bit integers.
-    assert_eq!(f128_bits_from_f64(0.1), 0x3ffb_9999_9999_9999_a000_0000_0000_0000);
-    assert_eq!(f128_bits_from_f64(-1e300), 0xc3e3_7e43_c880_0759_c000_0000_0000_0000);
-    assert_eq!(f128_bits_from_f64(-0.0), 1u128 << 127);
-    assert_eq!(f128_bits_from_f64(f64::INFINITY), 0x7fff_0000_0000_0000_0000_0000_0000_0000);
-    assert_eq!(
-        f128_bits_from_f64(f64::from_bits(1)),
-        0x3bcd_0000_0000_0000_0000_0000_0000_0000,
-        "smallest subnormal double is the normal binary128 2^-1074"
-    );
-    assert_eq!(f128_bits_from_int(-7, false), 0xc001_c000_0000_0000_0000_0000_0000_0000);
-    assert_eq!(f128_bits_from_int(-1, true), 0x403e_ffff_ffff_ffff_fffe_0000_0000_0000);
-    assert_eq!(f128_bits_from_int(i64::MIN, false), 0xc03e_0000_0000_0000_0000_0000_0000_0000);
-    assert_eq!(f128_bits_from_int(0, false), 0);
+    // Widen binary64 and signed/unsigned 64-bit integer expressions exactly.
+    for (expr, want) in [
+        ("0.1", 0x3ffb_9999_9999_9999_a000_0000_0000_0000),
+        ("-1e300", 0xc3e3_7e43_c880_0759_c000_0000_0000_0000),
+        ("-0.0", 1u128 << 127),
+        ("1e9999", 0x7fff_0000_0000_0000_0000_0000_0000_0000),
+        (
+            "4.9406564584124654e-324",
+            0x3bcd_0000_0000_0000_0000_0000_0000_0000,
+        ),
+        ("-7L", 0xc001_c000_0000_0000_0000_0000_0000_0000),
+        (
+            "0xffffffffffffffffUL",
+            0x403e_ffff_ffff_ffff_fffe_0000_0000_0000,
+        ),
+        (
+            "(-9223372036854775807L - 1L)",
+            0xc03e_0000_0000_0000_0000_0000_0000_0000,
+        ),
+        ("0L", 0),
+    ] {
+        assert_eq!(bits(expr).unwrap(), want, "widen {expr}");
+    }
 }
 
 // ================================================================================================

@@ -9,18 +9,19 @@ use gpucc_codegen::host_inline_asm::{
     apply_asm_symbol_renames, lower_tu_host_asm_module, prune_unreferenced_host_externs,
 };
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_asm_and_backend};
-use gpucc_fe::gnu_norm::{NormalizedIrSource, normalize_gnu_c_source};
-use gpucc_fe::{Language, NormalizeOptions, compile_pipeline_for_target, normalize_token_stream};
+use gpucc_driver::{DriverPersona, SourceInputKind, classify_input_path};
+use gpucc_fe::{Language, compile_pipeline_for_target};
 use gpucc_ir::TargetArch;
+use gpucc_preproc::norm::{NormalizedSourceBuffer, normalize_preprocessed_text, normalize_token_stream};
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
 
-fn preprocess(opts: NormalizeOptions) -> Preprocessor {
-    let target = match opts.target {
+fn preprocess(language: Language, arch: TargetArch) -> Preprocessor {
+    let target = match arch {
         TargetArch::AArch64 => PreprocTarget::AArch64Linux,
         TargetArch::X86_64 => PreprocTarget::X86_64Linux,
         TargetArch::Ptx => PreprocTarget::Nvptx64 { sm_arch: 90 },
     };
-    let lang = match opts.language {
+    let lang = match language {
         Language::C => LangMode::C11,
         Language::Cxx => LangMode::Cxx17,
         Language::Cuda => LangMode::CudaDevice { sm_arch: 90 },
@@ -28,10 +29,24 @@ fn preprocess(opts: NormalizeOptions) -> Preprocessor {
     Preprocessor::with_new_cache(PreprocConfig::new(target, lang).with_nostdlibinc())
 }
 
-fn emit(norm: &NormalizedIrSource, label: &str, target: TargetArch) -> Result<Vec<u8>, String> {
-    let mut pipe =
-        compile_pipeline_for_target(&[(label, &norm.source)], target, &SequentialBackend)?
-            .into_mir_pipeline();
+fn text(buf: &NormalizedSourceBuffer) -> &str {
+    std::str::from_utf8(buf.as_bytes()).unwrap()
+}
+
+fn assert_same_normalized(direct: &NormalizedSourceBuffer, rendered: &NormalizedSourceBuffer) {
+    // Source maps intentionally differ (original expansion vs re-lexed positions).
+    assert_eq!(text(direct), text(rendered));
+    assert_eq!(direct.asm_symbol_renames, rendered.asm_symbol_renames);
+    assert_eq!(
+        direct.cxx_asm_symbol_renames,
+        rendered.cxx_asm_symbol_renames
+    );
+    assert_eq!(direct.top_level_asms, rendered.top_level_asms);
+}
+
+fn emit(norm: &NormalizedSourceBuffer, label: &str, target: TargetArch) -> Result<Vec<u8>, String> {
+    let mut pipe = compile_pipeline_for_target(&[(label, text(norm))], target, &SequentialBackend)?
+        .into_mir_pipeline();
     let host = &mut pipe.split.host;
     let asm = lower_tu_host_asm_module(host, &norm.top_level_asms, target, label)?;
     apply_asm_symbol_renames(host, &norm.asm_symbol_renames, &norm.cxx_asm_symbol_renames)?;
@@ -46,22 +61,31 @@ fn emit(norm: &NormalizedIrSource, label: &str, target: TargetArch) -> Result<Ve
 }
 
 /// Keep the same logical TU name and asm seed on both sides so the whole ELF is comparable.
-fn compare_objects(source: &str, language: Language) -> NormalizedIrSource {
+fn compare_objects(source: &str, language: Language) -> NormalizedSourceBuffer {
     let mut result = None;
     for target in [TargetArch::AArch64, TargetArch::X86_64] {
-        let opts = NormalizeOptions { language, target };
-        let pp = preprocess(opts);
-        let label = opts.ir_filename(Path::new("test.i"));
-        let path = Path::new(&label);
+        let pp = preprocess(language, target);
+        let label = match language {
+            Language::C => "test.c",
+            Language::Cxx => "test.cpp",
+            Language::Cuda => "test.cu",
+        };
+        let path = Path::new(label);
         pp.cache().insert_virtual_file(path, source.as_bytes());
         let stream = pp.preprocess_tokens_file(path).unwrap();
-        let direct = normalize_token_stream(&stream, opts).unwrap();
+        let direct = normalize_token_stream(&stream, pp.config().lang, pp.config().target).unwrap();
         let rendered = pp.preprocess_file(path).unwrap();
-        let text = opts.normalize_text(&rendered.text, &label).unwrap();
-        assert_eq!(direct, text, "{label} {target:?}");
-        let elf = emit(&direct, &label, target).unwrap();
+        let rendered = normalize_preprocessed_text(
+            &rendered.text,
+            label,
+            pp.config().lang,
+            pp.config().target,
+        )
+        .unwrap();
+        assert_same_normalized(&direct, &rendered);
+        let elf = emit(&direct, label, target).unwrap();
         assert!(elf.starts_with(b"\x7fELF\x02"));
-        assert_eq!(elf, emit(&text, &label, target).unwrap());
+        assert_eq!(elf, emit(&rendered, label, target).unwrap());
         result = Some(direct);
     }
     result.unwrap()
@@ -91,8 +115,8 @@ int CAT(get_, value)(half x) {
         norm.top_level_asms,
         [".data\n.globl exported\nexported: .long 42", ".text"]
     );
-    assert!(norm.source.contains("get_value"));
-    assert!(!norm.source.contains("__extension__"));
+    assert!(text(&norm).contains("get_value"));
+    assert!(!text(&norm).contains("__extension__"));
 }
 
 #[test]
@@ -126,21 +150,23 @@ int test(int fd) {
 }
 "#;
     for (target, machine) in [(TargetArch::AArch64, 183), (TargetArch::X86_64, 62)] {
-        let opts = NormalizeOptions {
-            language: Language::C,
-            target,
-        };
-        let pp = preprocess(opts);
+        let pp = preprocess(Language::C, target);
         let stream = pp
             .preprocess_tokens_str(source, Path::new("socket.c"))
             .unwrap();
-        let direct = normalize_token_stream(&stream, opts).unwrap();
-        let text = normalize_gnu_c_source(&stream.render_text()).unwrap();
-        assert_eq!(direct, text);
-        assert_eq!(direct.source.matches("__transparent_union__").count(), 4);
-        assert_eq!(direct.source.matches("__aligned__(8)").count(), 2);
+        let direct = normalize_token_stream(&stream, pp.config().lang, pp.config().target).unwrap();
+        let rendered = normalize_preprocessed_text(
+            &stream.render_text(),
+            "socket.c",
+            pp.config().lang,
+            pp.config().target,
+        )
+        .unwrap();
+        assert_same_normalized(&direct, &rendered);
+        assert_eq!(text(&direct).matches("__transparent_union__").count(), 4);
+        assert_eq!(text(&direct).matches("__aligned__(8)").count(), 2);
         let elf =
-            common::compile_to_target(&[("socket.c", &direct.source)], target, &SequentialBackend)
+            common::compile_to_target(&[("socket.c", text(&direct))], target, &SequentialBackend)
                 .unwrap();
         assert!(elf.starts_with(b"\x7fELF\x02\x01"));
         assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 1); // ET_REL
@@ -189,23 +215,25 @@ int answer(void) { return 42; }
 "##,
         Language::C,
     );
-    assert_eq!(norm.source.matches("#pragma").count(), 1);
-    assert!(norm.source.contains("\"#pragma pack(1)\""));
+    assert_eq!(text(&norm).matches("#pragma").count(), 1);
+    assert!(text(&norm).contains("\"#pragma pack(1)\""));
     assert_eq!(
-        normalize_gnu_c_source("#pragma pack(pop)\nint x;")
+        text(
+            &normalize_preprocessed_text(
+                "#pragma pack(pop)\nint x;",
+                "pragma.c",
+                LangMode::C11,
+                PreprocTarget::host_linux()
+            )
             .unwrap()
-            .source,
+        ),
         "int x;\n"
     );
 }
 
 #[test]
 fn cuda_launch_and_macro_expansion() {
-    let opts = NormalizeOptions {
-        language: Language::Cuda,
-        target: TargetArch::Ptx,
-    };
-    let pp = preprocess(opts);
+    let pp = preprocess(Language::Cuda, TargetArch::Ptx);
     let source = r#"
 #define BLOCK 32
 __global__ void kernel(int *p) { p[threadIdx.x] = BLOCK; }
@@ -214,23 +242,39 @@ void launch(int *p) { kernel<<<1, BLOCK>>>(p); }
     let stream = pp
         .preprocess_tokens_str(source, Path::new("launch.cu"))
         .unwrap();
-    let direct = normalize_token_stream(&stream, opts).unwrap();
+    let direct = normalize_token_stream(&stream, pp.config().lang, pp.config().target).unwrap();
     assert!(
-        direct.source.contains("kernel<<<1, 32>>>(p)"),
+        text(&direct).contains("kernel<<<1, 32>>>(p)"),
         "{}",
-        direct.source
+        text(&direct)
     );
-    let text = opts
-        .normalize_text(&stream.render_text(), "launch.cui")
-        .unwrap();
-    assert_eq!(direct, text);
+    let rendered = normalize_preprocessed_text(
+        &stream.render_text(),
+        "launch.cui",
+        pp.config().lang,
+        pp.config().target,
+    )
+    .unwrap();
+    assert_same_normalized(&direct, &rendered);
     let ptx = emit(&direct, "launch.cu", TargetArch::Ptx).unwrap();
     assert!(String::from_utf8_lossy(&ptx).contains(".entry"));
-    assert_eq!(ptx, emit(&text, "launch.cu", TargetArch::Ptx).unwrap());
+    assert_eq!(ptx, emit(&rendered, "launch.cu", TargetArch::Ptx).unwrap());
     let obj = emit(&direct, "launch.cu", TargetArch::AArch64).unwrap();
     assert!(obj.starts_with(b"\x7fELF\x02"));
-    assert_eq!(obj, emit(&text, "launch.cu", TargetArch::AArch64).unwrap());
-    assert_eq!(opts.ir_filename(Path::new("launch.cui")), "launch.cu");
+    assert_eq!(
+        obj,
+        emit(&rendered, "launch.cu", TargetArch::AArch64).unwrap()
+    );
+    for (name, kind) in [
+        ("launch.cui", SourceInputKind::PreprocessedCuda),
+        ("launch.cu", SourceInputKind::Cuda),
+    ] {
+        assert_eq!(
+            classify_input_path(Path::new(name), None, DriverPersona::Nvcc),
+            Some(kind)
+        );
+        assert!(kind.is_cuda());
+    }
 }
 
 #[test]
@@ -266,9 +310,9 @@ int f(int x) {
         "({",
     ] {
         assert!(
-            norm.source.contains(expected),
+            text(&norm).contains(expected),
             "{expected}: {}",
-            norm.source
+            text(&norm)
         );
     }
 }
@@ -286,22 +330,18 @@ void launch(int *x, int grid) { k LAUNCH(grid, size_of<Box<Box<int>>>())(x); }
         Language::Cuda,
     );
     assert!(
-        norm.source
-            .contains("<<<grid,size_of<Box<Box<int>> >()>>>(x)"),
+        text(&norm).contains("<<<grid,size_of<Box<Box<int>> >()>>>(x)"),
         "{}",
-        norm.source
+        text(&norm)
     );
     let ptx = emit(&norm, "test.cu", TargetArch::Ptx).unwrap();
     assert!(String::from_utf8_lossy(&ptx).contains(".entry"));
     // Only preprocessed text needs to undo the preprocessor's spacing guards. An actual
     // space on a direct-stream token must not be treated as part of a launch delimiter.
-    let opts = NormalizeOptions {
-        language: Language::Cuda,
-        target: TargetArch::Ptx,
-    };
-    let stream = preprocess(opts)
+    let pp = preprocess(Language::Cuda, TargetArch::Ptx);
+    let stream = pp
         .preprocess_tokens_str("k<< <grid,block>> >(x);", Path::new("x.cu"))
         .unwrap();
-    let direct = normalize_token_stream(&stream, opts).unwrap();
-    assert_eq!(direct.source, "k<< <grid,block>> >(x);\n");
+    let direct = normalize_token_stream(&stream, pp.config().lang, pp.config().target).unwrap();
+    assert_eq!(text(&direct), "k<< <grid,block>> >(x);\n");
 }

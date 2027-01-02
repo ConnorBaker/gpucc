@@ -3,7 +3,7 @@
 mod common;
 use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_fe::lexer::{TokKind, lex_source};
+use gpucc_algebra::{cpu_parse_tu, token_kind};
 use gpucc_ir::TargetArch;
 
 #[test]
@@ -24,15 +24,12 @@ fn macro_expansion_preserves_pp_numbers_and_adjacent_characters() {
     let pp = Preprocessor::with_new_cache(cfg);
     let file = "expanded.cpp";
     let text = pp.preprocess_str(src, Path::new(file)).unwrap().text;
-    let t = lex_source(&text, &SequentialBackend);
-    let literals: Vec<_> = (0..t.len())
-        .filter(|&i| {
-            matches!(
-                t.kinds[i],
-                TokKind::IntLit | TokKind::FloatLit | TokKind::CharLit
-            )
-        })
-        .map(|i| t.text(&text, i))
+    let parsed = cpu_parse_tu(text.as_bytes());
+    let literals: Vec<_> = parsed
+        .tokens
+        .iter()
+        .filter(|t| matches!(t.kind, token_kind::NUMBER | token_kind::CHARACTER))
+        .map(|t| &text[t.offset as usize..(t.offset + t.len) as usize])
         .collect();
     assert_eq!(
         literals,

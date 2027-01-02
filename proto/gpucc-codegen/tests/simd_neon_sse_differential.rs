@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! End-to-End 128-Bit SIMD (`MirType::V128`) Differential Hardware & QEMU Verification:
-//! 1. Strict `size_of::<MirInst>() == 16` & `HirType::Vector` / `MirType::V128` 16-byte layout invariants,
+//! 1. Strict `size_of::<MirInst>() == 16` & `CirType::Vector` / `MirType::V128` 16-byte layout invariants,
 //!    plus PTX device-function rejection vs mixed host-SIMD + `__global__` `.cu` TUs.
 //! 2. OpenCV-style 3x3 Box & 3x3 Sobel sliding-window row filters, AXPY/FMA, masked blend,
 //!    all 10 vector lane types (`f32x4`, `f64x2`, `i8x16`, `u8x16`, `i16x8`, `u16x8`, `i32x4`,
@@ -23,8 +23,8 @@ use std::sync::OnceLock;
 
 use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
+use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_tu};
 use gpucc_fe::compile_pipeline_for_target;
-use gpucc_fe::hir::{HirType, HirTypeTable};
 use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{MirInst, MirType};
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
@@ -162,29 +162,37 @@ fn mir_inst_16_byte_invariant_vector_layouts_and_ptx_rejection() {
     );
     assert_eq!(MirType::V128.byte_size(), 16);
 
-    let mut tbl = HirTypeTable::new();
-    let cases = [
-        (HirTypeTable::I8, 16u8),
-        (HirTypeTable::U8, 16),
-        (HirTypeTable::I16, 8),
-        (HirTypeTable::U16, 8),
-        (HirTypeTable::I32, 4),
-        (HirTypeTable::U32, 4),
-        (HirTypeTable::I64, 2),
-        (HirTypeTable::U64, 2),
-        (HirTypeTable::F32, 4),
-        (HirTypeTable::F64, 2),
-    ];
-    for (elem, lanes) in cases {
-        let vty = tbl.intern_vector(elem, lanes);
-        assert_eq!(tbl.size_of(vty), 16);
-        assert_eq!(tbl.align_of(vty), 16);
-        assert_eq!(
-            *tbl.get(vty),
-            HirType::Vector { elem, lanes }
+    for (elem, lanes) in [
+        ("signed char", 16),
+        ("unsigned char", 16),
+        ("short", 8),
+        ("unsigned short", 8),
+        ("int", 4),
+        ("unsigned int", 4),
+        ("long", 2),
+        ("unsigned long", 2),
+        ("float", 4),
+        ("double", 2),
+    ] {
+        let src = format!(
+            "typedef {elem} V __attribute__((vector_size(16))); V pass(V v, {elem} x) {{return v;}}"
         );
-        assert!(matches!(tbl.get(vty), HirType::Vector { .. }));
-        assert_eq!(gpucc_fe::lower_mir::lower_type(vty, &tbl), MirType::V128);
+        let parsed = gpucc_algebra::cpu_parse_tu(src.as_bytes());
+        let mut cir = parse_tu(
+            parsed.as_view(src.as_bytes()),
+            FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu11),
+        )
+        .unwrap();
+        let mut params = cir.arena.vars.iter().filter(|v| v.is_param);
+        let ty = params.next().unwrap().ty;
+        let scalar = params.next().unwrap().ty;
+        assert!(cir.types.is_vector(ty));
+        assert_eq!(ty, cir.types.intern_vector(scalar, lanes));
+        assert_eq!(cir.types.size_of(ty), 16);
+        assert_eq!(cir.types.align_of(ty), 16);
+        let mir = cir.lower(&SequentialBackend).unwrap().mir;
+        assert_eq!(mir.funcs[0].param_tys[0], MirType::V128);
+        assert_eq!(mir.funcs[0].ret_ty, MirType::V128);
     }
 
     // Reject non-16-byte `vector_size(32)` with a clean diagnostic.

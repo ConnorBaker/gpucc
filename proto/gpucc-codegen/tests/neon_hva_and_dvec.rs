@@ -4,7 +4,8 @@ mod common;
 
 use gpucc_algebra::SequentialBackend;
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_options};
-use gpucc_fe::{Language, NormalizeOptions, compile_pipeline_for_target};
+use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_tu};
+use gpucc_fe::compile_pipeline_for_target;
 use gpucc_ir::mir::{AapcsSmallRet, MirType};
 use gpucc_ir::{MirPipeline, TargetArch};
 use gpucc_preproc::{BUILTIN_RESOURCE_DIR, LangMode, PreprocConfig, PreprocTarget, Preprocessor};
@@ -32,18 +33,13 @@ fn header(arch: TargetArch, src: &str) -> String {
     )
     .with_nostdinc(true)
     .add_isystem(BUILTIN_RESOURCE_DIR);
-    let tokens = Preprocessor::with_new_cache(cfg)
+    let pp = Preprocessor::with_new_cache(cfg);
+    let norm = pp
         .preprocess_tokens_str(src, Path::new("neon.c"))
+        .unwrap()
+        .into_normalized_buffer(pp.config().lang, pp.config().target)
         .unwrap();
-    gpucc_fe::normalize_token_stream(
-        &tokens,
-        NormalizeOptions {
-            language: Language::C,
-            target: arch,
-        },
-    )
-    .unwrap()
-    .source
+    std::str::from_utf8(norm.as_bytes()).unwrap().to_owned()
 }
 
 fn object(arch: TargetArch, p: &MirPipeline) -> Vec<u8> {
@@ -533,13 +529,26 @@ fn unsupported_aggregates_and_widths() {
             int size(void) {{return sizeof(Padded) + sizeof(Packed);}}
         "#
         );
-        let p =
-            compile_pipeline_for_target(&[("layout.c", &src)], arch, &SequentialBackend).unwrap();
-        let types = &p.hir.types;
+        let layout = format!("{src} Padded padded; Packed packed;");
+        let parsed = gpucc_algebra::cpu_parse_tu(layout.as_bytes());
+        let cir = parse_tu(
+            parsed.as_view(layout.as_bytes()),
+            FrontendLangOpts::c(arch, Standard::Gnu11),
+        )
+        .unwrap();
+        let mir = cir.lower(&SequentialBackend).unwrap().mir;
         for (name, size, align) in [("Padded", 32, 32), ("Packed", 16, 1)] {
-            let ty = types.typedefs[name];
-            assert_eq!((types.size_of(ty), types.align_of(ty)), (size, align));
-            assert!(types.check_by_value_abi(ty, "test").is_err());
+            let global = mir
+                .globals
+                .iter()
+                .find(|v| v.name == name.to_lowercase())
+                .unwrap();
+            assert_eq!((global.size, global.align), (size, align));
+            let boundary = format!("{src} {name} pass({name} value) {{ return value; }}");
+            assert!(
+                compile_pipeline_for_target(&[("pass.c", &boundary)], arch, &SequentialBackend)
+                    .is_err()
+            );
         }
         for bad in [
             "typedef struct { int a; uint8x16_t v; } T; T f(T x) {return x;}",
@@ -964,14 +973,18 @@ fn variadic_vector_aggregates() {
 fn abi_is_stable_when_plain_char_changes() {
     let src = format!("{VECTORS} uint8x16x2_t pass(uint8x16x2_t a) {{return a;}}");
     for arch in [ARM, X86] {
-        let mut p =
-            compile_pipeline_for_target(&[("pass.c", &src)], arch, &SequentialBackend).unwrap();
-        let tid = p.hir.types.typedefs["uint8x16x2_t"];
-        p.hir.types.char_is_unsigned = !p.hir.types.char_is_unsigned;
-        assert_eq!(p.hir.types.needs_sret(tid), arch == X86);
-        let again = gpucc_fe::lower_mir::lower_hir_to_mir(&p.hir, &SequentialBackend);
-        assert_eq!(p.mir.funcs[0].param_tys, again.funcs[0].param_tys);
-        assert_eq!(p.mir.funcs[0].ret_ty, again.funcs[0].ret_ty);
+        let parsed = gpucc_algebra::cpu_parse_tu(src.as_bytes());
+        let lower = |unsigned| {
+            let mut opts = FrontendLangOpts::c(arch, Standard::Gnu11);
+            opts.char_is_unsigned = unsigned;
+            let cir = parse_tu(parsed.as_view(src.as_bytes()), opts).unwrap();
+            assert_eq!(cir.types.layout_config().char_is_unsigned, unsigned);
+            let mut mir = cir.lower(&SequentialBackend).unwrap().mir;
+            let pass = mir.funcs.remove(0);
+            assert_eq!(pass.has_sret, arch == X86);
+            (pass.param_tys, pass.ret_ty)
+        };
+        assert_eq!(lower(true), lower(false));
     }
 }
 

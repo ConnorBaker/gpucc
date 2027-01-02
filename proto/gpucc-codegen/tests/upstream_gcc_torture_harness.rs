@@ -29,10 +29,10 @@ use std::time::{Duration, Instant};
 
 use gpucc_algebra::SequentialBackend;
 use gpucc_codegen::host_inline_asm::{
-    apply_asm_symbol_renames, lower_tu_host_asm_module, prune_unreferenced_host_externs,
+    lower_tu_host_asm_module, prune_unreferenced_host_externs,
 };
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_asm_and_backend};
-use gpucc_fe::{Language, NormalizeOptions, compile_pipeline_for_target, normalize_token_stream};
+use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_normalized_tu};
 use gpucc_ir::TargetArch;
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
 use object::read::elf::{ElfFile64, FileHeader, ProgramHeader, SectionHeader};
@@ -408,21 +408,27 @@ fn compile(pp: &Preprocessor, path: &Path) -> Result<Vec<u8>, (Stage, String)> {
     let tokens = stage(Stage::Preproc, || {
         pp.preprocess_tokens_file(path).map_err(|e| e.to_string())
     })?;
-    let opts = NormalizeOptions {
-        language: Language::C,
-        target: TARGET,
-    };
-    let label = opts.ir_filename(path);
-    let (mut pipe, norm) = stage(Stage::Frontend, || {
-        let norm = normalize_token_stream(&tokens, opts)?;
-        let pipe =
-            compile_pipeline_for_target(&[(&label, &norm.source)], TARGET, &SequentialBackend)?;
-        Ok((pipe.into_mir_pipeline(), norm))
+    let label = path.with_extension("c");
+    let label = label.file_name().unwrap_or_default().to_string_lossy();
+    let mut pipe = stage(Stage::Frontend, || {
+        let norm = tokens.into_normalized_buffer(pp.config().lang, pp.config().target)?;
+        let view = gpucc_algebra::cpu_parse_tu(norm.as_bytes());
+        let parsed = parse_normalized_tu(
+            view.as_view(norm.as_bytes()),
+            FrontendLangOpts::c(TARGET, Standard::Gnu11),
+            &SequentialBackend,
+            &norm,
+        )?;
+        parsed.lower(&SequentialBackend)
     })?;
     stage(Stage::Codegen, || {
         let host = &mut pipe.split.host;
-        let asm = lower_tu_host_asm_module(host, &norm.top_level_asms, TARGET, &label)?;
-        apply_asm_symbol_renames(host, &norm.asm_symbol_renames, &norm.cxx_asm_symbol_renames)?;
+        let asm = lower_tu_host_asm_module(
+            host,
+            &pipe.split.host_annotations.top_level_asms,
+            TARGET,
+            &label,
+        )?;
         prune_unreferenced_host_externs(host);
         emit_target_artifact_with_asm_and_backend(
             &pipe,
