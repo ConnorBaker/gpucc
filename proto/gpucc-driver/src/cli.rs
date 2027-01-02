@@ -1609,6 +1609,11 @@ impl CliParserState {
             }
             "-dc" | "--device-c" => set_device_compile(&mut self.cmd, true),
             "-dw" | "--device-w" => set_device_compile(&mut self.cmd, false),
+            // Device linking can target a fatbin or cubin but not PTX, regardless
+            // of the order of the phase flags.
+            "-dlink" | "--device-link" if self.cmd.nvcc_phase == NvccPhase::Ptx => {}
+            "-fatbin" | "--fatbin" | "-cubin" | "--cubin"
+                if self.cmd.nvcc_phase == NvccPhase::DeviceLink => {}
             "-dlink" | "--device-link" => self.cmd.nvcc_phase = NvccPhase::DeviceLink,
             "-fatbin" | "--fatbin" => self.cmd.nvcc_phase = NvccPhase::Fatbin,
             "-ptx" | "--ptx" => self.cmd.nvcc_phase = NvccPhase::Ptx,
@@ -1633,31 +1638,33 @@ impl CliParserState {
             "--daemon" => self.cmd.daemon_mode = true,
             "--daemon-stop" => self.cmd.daemon_stop = true,
             "--vk-accel" => self.cmd.hosted.use_vulkan_lex_prescan = true,
-            "-M" => {
+            "-M" | "--generate-dependencies" => {
                 self.cmd.depfile.enabled = true;
                 self.cmd.depfile.preprocess_only = true;
                 self.cmd.depfile.exclude_system = false;
                 self.cmd.preprocess_only = true;
             }
-            "-MM" => {
+            "-MM" | "--generate-nonsystem-dependencies" => {
                 self.cmd.depfile.enabled = true;
                 self.cmd.depfile.preprocess_only = true;
                 self.cmd.depfile.exclude_system = true;
                 self.cmd.preprocess_only = true;
             }
-            "-MD" => {
+            "-MD" | "--generate-dependencies-with-compile" => {
                 self.cmd.depfile.enabled = true;
                 self.cmd.depfile.preprocess_only = false;
                 self.cmd.depfile.exclude_system = false;
                 self.cmd.preprocess_only = self.explicit_dash_e;
             }
-            "-MMD" => {
+            "-MMD" | "--generate-nonsystem-dependencies-with-compile" => {
                 self.cmd.depfile.enabled = true;
                 self.cmd.depfile.preprocess_only = false;
                 self.cmd.depfile.exclude_system = true;
                 self.cmd.preprocess_only = self.explicit_dash_e;
             }
-            "-MP" => self.cmd.depfile.phony_targets = true,
+            "-MP" | "--generate-dependency-targets" => self.cmd.depfile.phony_targets = true,
+            // Accept -MG without an operand; missing-header handling isn't modeled here.
+            "-MG" => self.nvcc_forwardable_flags.push(arg.to_string()),
             // Host GCC/Clang query, standard-include, PIC/PIE, and linker mode flags
             "-dumpmachine" | "--dumpmachine" => {
                 self.cmd.hosted.query_dumpmachine = true;
@@ -1735,7 +1742,25 @@ impl CliParserState {
                 self.cmd.target = TargetArch::parse_triple_or_arch(&val)
                     .ok_or(CliError::UnsupportedTarget { target: val })?;
             }
-            "--param" | "-param" | "-isysroot" | "-imacros" | "-aux-info" => {
+            // Keep opaque host options paired with their operands. In particular,
+            // -Xclang/-Xassembler values are not driver options or input files.
+            "--param"
+            | "-param"
+            | "-isysroot"
+            | "-imacros"
+            | "-aux-info"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-dumpdir"
+            | "-dumpbase"
+            | "-dumpbase-ext"
+            | "-Xassembler"
+            | "-Xclang"
+            | "-resource-dir"
+            | "-include-pch"
+            | "-MJ"
+            | "-serialize-diagnostics" => {
                 let flag_s = arg.to_string();
                 let val = valued_flag_value(args, i, None)?;
                 self.nvcc_forwardable_flags.push(flag_s);
@@ -1880,12 +1905,16 @@ impl CliParserState {
                 *i += 1;
                 self.cmd.threads = Some(parse_thread_count("-t", &args[*i])?);
             }
-            _ if let Some(value) = arg.strip_prefix("--driver-mode=") => {
-                self.cmd.persona = DriverPersona::from_driver_mode(value).ok_or_else(|| {
-                    CliError::UnsupportedDriverMode {
-                        value: value.to_string(),
-                    }
-                })?;
+            // resolve_driver_modes already validated all overrides. Replaying
+            // them here would parse intervening options under the wrong persona.
+            _ if arg.starts_with("--driver-mode=") => {}
+            _ if let Some(inl) = match_valued_flag(arg, &["--dependency-output"]) => {
+                self.cmd.depfile.output_file =
+                    Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--dependency-target-name"]) => {
+                let target = valued_flag_value(args, i, inl)?;
+                self.cmd.depfile.targets.push(DepTarget::LiteralMt(target));
             }
             _ if let Some(inl) = match_valued_flag(arg, &["--output-file"]) => {
                 self.cmd.output = Some(PathBuf::from(valued_flag_value(args, i, inl)?));
@@ -1916,8 +1945,35 @@ impl CliParserState {
                     push_undef_directive(&mut self.cmd, &name);
                 }
             }
+            // Recognize nvcc's -o... options before the attached -o<file> fallback.
+            "-objtemp" | "--objdir-as-tempdir" | "-optix-ir" | "--optix-ir"
+                if self.cmd.persona.is_nvcc() => {}
+            // Don't eat a source or the next flag after a bare host -O/-Werror.
+            // Numeric arguments have the same ABI and forwarding policy as -O3/-m64.
+            "-O" | "--optimize" | "-m" | "--machine"
+                if self.cmd.persona.is_nvcc()
+                    && args.get(*i + 1).is_some_and(|v| is_all_digits(v)) =>
+            {
+                let prefix = if matches!(arg, "-O" | "--optimize") {
+                    "-O"
+                } else {
+                    "-m"
+                };
+                let joined = format!("{prefix}{}", valued_flag_value(args, i, None)?);
+                self.cmd.codegen_abi_flags.push(joined.clone());
+                self.nvcc_forwardable_flags.push(joined);
+            }
+            "-Werror" | "--Werror"
+                if self.cmd.persona.is_nvcc()
+                    && args
+                        .get(*i + 1)
+                        .is_some_and(|v| v.split(',').all(is_nvcc_warning_kind)) =>
+            {
+                *i += 1;
+            }
             _ if self.cmd.persona.is_nvcc()
-                && let Some(inl) = match_diag_flag(arg, &["suppress", "error", "warn"]) =>
+                && let Some(inl) = match_diag_flag(arg, &["suppress", "error", "warn"])
+                    .or_else(|| match_valued_flag(arg, NVCC_VALUE_OPTIONS)) =>
             {
                 let _ = valued_flag_value(args, i, inl)?;
             }
@@ -2016,6 +2072,25 @@ impl CliParserState {
         Ok(true)
     }
 
+    fn output_is_per_input(&self) -> bool {
+        let cmd = &self.cmd;
+        // Clang's -fsyntax-only overrides -c/-S, but not preprocessing.
+        if cmd.hosted.syntax_only
+            && matches!(cmd.persona, DriverPersona::Clang | DriverPersona::Clangxx)
+        {
+            return cmd.preprocess_only;
+        }
+        // GCC permits -M/-MM alone to share a dependency destination, as does
+        // the native driver. Clang and nvcc treat it as a per-input output.
+        let preprocess = match cmd.persona {
+            DriverPersona::Gcc | DriverPersona::Gxx | DriverPersona::GpuccNg => {
+                self.explicit_dash_e
+            }
+            _ => cmd.preprocess_only,
+        };
+        cmd.compile_only || cmd.assemble_only || preprocess || device_only(cmd)
+    }
+
     fn finish(mut self) -> Result<ParsedCommand, CliError> {
         self.flush_pending_xcompiler_tokens()?;
         self.flush_pending_xpreprocessor_tokens()?;
@@ -2036,18 +2111,11 @@ impl CliParserState {
             return Err(CliError::StdinRequiresPreprocessOrLanguage);
         }
 
-        // Ordinary links and nvcc -dlink don't set these non-link flags. Count stray
-        // operands too: unknown filenames (including diagnostic numbers) look like objects.
-        if self.cmd.output.is_some()
-            && (self.cmd.compile_only || self.cmd.assemble_only || self.cmd.preprocess_only)
-        {
-            let mut files = self.cmd.ordered_items.iter().filter(|item| {
-                matches!(
-                    item,
-                    OrderedDriverItem::Source { path, .. }
-                        | OrderedDriverItem::ExternalObject { path, .. }
-                        if path != Path::new("__cmake_determine_cuda")
-                )
+        // Count every driver operand, even a stray number or object, but not
+        // linker-only inputs injected into ordered_items by -Wl, or -Xlinker.
+        if self.cmd.output.is_some() && self.output_is_per_input() {
+            let mut files = self.cmd.inputs.iter().filter(|path| {
+                !self.cmd.persona.is_nvcc() || path.as_path() != Path::new("__cmake_determine_cuda")
             });
             if files.nth(1).is_some() {
                 return Err(CliError::CannotSpecifyOutputWithMultipleFiles);
@@ -2069,6 +2137,29 @@ impl CliParserState {
     }
 }
 
+// These nvcc options also take a separate operand. Even where the backend
+// doesn't model the option, its value must not become an input file.
+const NVCC_VALUE_OPTIONS: &[&str] = &[
+    "-odir",
+    "--output-directory",
+    "-opt-info",
+    "--optimization-info",
+    "-code",
+    "--gpu-code",
+    "-split-compile",
+    "--split-compile",
+    "-split-compile-extended",
+    "--split-compile-extended",
+    "-cudart",
+    "--cudart",
+    "-cudadevrt",
+    "--cudadevrt",
+    "-maxrregcount",
+    "--maxrregcount",
+    "-default-stream",
+    "--default-stream",
+];
+
 #[derive(Copy, Clone)]
 enum ToolOptions {
     Ptxas,
@@ -2086,6 +2177,14 @@ const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 5] = [
     (&["-Xnvlink", "--nvlink-options"], ToolOptions::Nvlink),
 ];
 
+fn device_only(cmd: &ParsedCommand) -> bool {
+    cmd.cuda_device_only
+        || matches!(
+            cmd.nvcc_phase,
+            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+        )
+}
+
 fn command_is_linking(cmd: &ParsedCommand) -> bool {
     let is_cmake_nvcc_dummy = cmd.persona.is_nvcc()
         && cmd.ordered_items.len() == 1
@@ -2101,11 +2200,7 @@ fn command_is_linking(cmd: &ParsedCommand) -> bool {
         && !cmd.preprocess_only
         && !cmd.depfile.preprocess_only
         && !cmd.hosted.syntax_only
-        && !cmd.cuda_device_only
-        && !matches!(
-            cmd.nvcc_phase,
-            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
-        )
+        && !device_only(cmd)
 }
 
 fn pending_linker_flag_awaits_value(last: Option<&String>) -> bool {
@@ -2182,6 +2277,20 @@ fn split_nvcc_list(value: &str) -> Vec<String> {
 
 fn is_all_digits(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_nvcc_warning_kind(value: &str) -> bool {
+    matches!(
+        value,
+        "all-warnings"
+            | "conversion"
+            | "cross-execution-space-call"
+            | "default-stream-launch"
+            | "deprecated-declarations"
+            | "ext-lambda-captures-this"
+            | "missing-launch-bounds"
+            | "reorder"
+    )
 }
 
 fn parse_thread_count(flag: &str, value: &str) -> Result<u32, CliError> {
@@ -2302,12 +2411,12 @@ fn is_rejected_foreign_compiler_flag(persona: DriverPersona, arg: &str) -> bool 
         .strip_prefix("-w")
         .and_then(|s| s.strip_prefix(['d', 'e', 'w', 'r']))
     {
-        return !codes.is_empty() && codes.bytes().all(|b| b.is_ascii_digit() || b == b',');
+        return codes.split(',').all(is_all_digits);
     }
 
     // Foreign options probed by Autoconf/CMake against host GCC/Clang drivers.
     const DIAG_ACTIONS: &[&str] = &[
-        "error", "disable", "warning", "remark", "once", "enable", "suppress",
+        "error", "disable", "warn", "warning", "remark", "once", "enable", "suppress",
     ];
     if match_diag_flag(arg, DIAG_ACTIONS).is_some()
         || matches!(
