@@ -1,4 +1,4 @@
-//! Exclusive Prefix-Sum Layout via the Power-of-Two Affine Alignment Monoid (`AlignAffine`),
+//! Exclusive Prefix-Sum Layout via the Power-of-Two Affine Alignment Monoid (`AffineAlign`),
 //! Dynamic ELF64 Synthesis (`.interp`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.rela.plt`,
 //! `.plt`, `.dynamic`, `.got`, `.got.plt`, `PT_PHDR`, `PT_INTERP`, `PT_DYNAMIC`, `PT_GNU_RELRO`),
 //! ELF Thread-Local Storage (`PT_TLS`: `.tdata` + `.tbss`), Post-`.bss` `.nv_fatbin` High-VMA Segment,
@@ -6,12 +6,13 @@
 
 use std::ops::Range;
 
-use rayon::prelude::*;
+use gpucc_algebra::AffineAlign;
+use gpucc_hal::HybridBackend;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::build_id::BuildIdStyle;
 use crate::dynlink::{
-    build_gnu_hash_section, iplt_entry_vma, plt_slot_vma, plt_total_size, BuiltGnuHash,
+    build_gnu_hash_with_backend, iplt_entry_vma, plt_slot_vma, plt_total_size, BuiltGnuHash,
     IPLT_ENTRY_SIZE,
 };
 use crate::elf::*;
@@ -41,144 +42,36 @@ const TLS_GET_ADDR_SYMBOL: &str = "__tls_get_addr";
 pub const RELA_IPLT_START_SYMBOL: &str = "__rela_iplt_start";
 pub const RELA_IPLT_END_SYMBOL: &str = "__rela_iplt_end";
 
-// ============================================================
-// Power-of-Two Affine Alignment Monoid (`AlignAffine`)
-// ============================================================
-/// Canonical representation of any composition of power-of-two aligned section placements:
-///
-/// $$F(x) = \text{align\_up}(x + \text{bias},\ \text{align}) + \text{tail}$$
-///
-/// where `align` is a power of two (`>= 1`) and `0 <= bias < align`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AlignAffine {
-    align: u64,
-    bias: u64,
-    tail: u64,
-}
-
-impl AlignAffine {
-    #[inline]
-    pub const fn new(align: u64, bias: u64, tail: u64) -> Self {
-        let a = normalize_pow2_align(align);
-        let b = bias & (a - 1);
-        let t = tail + (bias - b);
-        Self {
-            align: a,
-            bias: b,
-            tail: t,
+/// Trial VMAs for veneer / unwind convergence and NOBITS (including PT_TLS).
+/// ELF permits powers of two above 2^31: rebase at those rare boundaries
+/// instead of narrowing them to the shared monoid's u32 alignment field.
+fn section_vmas(
+    backend: &HybridBackend,
+    mut base: u64,
+    fields: impl Iterator<Item = (u64, u64)>,
+) -> (Vec<u64>, u64) {
+    let mut starts = Vec::with_capacity(fields.size_hint().0);
+    let mut items = Vec::new();
+    let mut fields = fields.peekable();
+    while fields.peek().is_some() {
+        while let Some((align, size)) = fields.next_if(|&(align, _)| align <= u32::MAX as u64) {
+            items.push(AffineAlign::field_u64(align as u32, size));
+        }
+        let (prefixes, total) = backend.exclusive_scan_with_total_static(&items);
+        starts.extend(
+            prefixes
+                .iter()
+                .zip(items.drain(..))
+                .map(|(prefix, item)| align_up(prefix.apply_u64(base), item.align as u64)),
+        );
+        base = total.apply_u64(base);
+        if let Some((align, size)) = fields.next() {
+            let vma = align_up(base, align);
+            starts.push(vma);
+            base = vma + size;
         }
     }
-
-    #[inline]
-    pub const fn identity() -> Self {
-        Self {
-            align: 1,
-            bias: 0,
-            tail: 0,
-        }
-    }
-
-    #[inline]
-    pub const fn from_section(align: u64, size: u64) -> Self {
-        Self::new(align, 0, size)
-    }
-
-    #[inline]
-    pub const fn align(self) -> u64 {
-        self.align
-    }
-
-    #[inline]
-    pub const fn bias(self) -> u64 {
-        self.bias
-    }
-
-    #[inline]
-    pub const fn tail(self) -> u64 {
-        self.tail
-    }
-
-    #[inline]
-    pub const fn apply(self, x: u64) -> u64 {
-        align_up(x + self.bias, self.align) + self.tail
-    }
-
-    #[inline]
-    pub const fn combine(self, next: Self) -> Self {
-        if self.align >= next.align {
-            Self {
-                align: self.align,
-                bias: self.bias,
-                tail: align_up(self.tail + next.bias, next.align) + next.tail,
-            }
-        } else {
-            let s = self.bias + align_up(self.tail + next.bias, self.align);
-            let b = s & (next.align - 1);
-            Self {
-                align: next.align,
-                bias: b,
-                tail: (s - b) + next.tail,
-            }
-        }
-    }
-}
-
-/// Parallel-ready Blelloch exclusive scan over `AlignAffine` elements.
-/// Returns `(exclusive_prefixes, total_reduction)`.
-pub fn exclusive_scan_align(items: &[AlignAffine]) -> (Vec<AlignAffine>, AlignAffine) {
-    let n = items.len();
-    if n == 0 {
-        return (Vec::new(), AlignAffine::identity());
-    }
-    if n == 1 {
-        return (vec![AlignAffine::identity()], items[0]);
-    }
-
-    const TILE: usize = 64;
-    let fold_tile = |chunk: &[AlignAffine]| -> AlignAffine {
-        chunk
-            .iter()
-            .copied()
-            .fold(AlignAffine::identity(), AlignAffine::combine)
-    };
-    let n_tiles = n.div_ceil(TILE);
-    let tile_totals: Vec<AlignAffine> = if n_tiles < 8 {
-        items.chunks(TILE).map(fold_tile).collect()
-    } else {
-        items.par_chunks(TILE).map(fold_tile).collect()
-    };
-
-    let mut tile_prefixes = vec![AlignAffine::identity(); n_tiles];
-    let mut grand_total = AlignAffine::identity();
-    for t in 0..n_tiles {
-        tile_prefixes[t] = grand_total;
-        grand_total = grand_total.combine(tile_totals[t]);
-    }
-
-    let mut prefixes = vec![AlignAffine::identity(); n];
-    if n_tiles < 8 {
-        for (t, chunk) in items.chunks(TILE).enumerate() {
-            let mut acc = tile_prefixes[t];
-            for (dst, &m) in prefixes[t * TILE..t * TILE + chunk.len()].iter_mut().zip(chunk) {
-                *dst = acc;
-                acc = acc.combine(m);
-            }
-        }
-    } else {
-        prefixes
-            .par_chunks_mut(TILE)
-            .zip(items.par_chunks(TILE))
-            .zip(tile_prefixes.par_iter())
-            .for_each(|((out_chunk, in_chunk), &init)| {
-                let mut acc = init;
-                for (dst, &m) in out_chunk.iter_mut().zip(in_chunk) {
-                    *dst = acc;
-                    acc = acc.combine(m);
-                }
-            });
-    }
-
-    (prefixes, grand_total)
+    (starts, base)
 }
 
 // ============================================================
@@ -468,7 +361,7 @@ pub fn decompose_got_addend(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum VeneerTarget {
-    Plt(u32),
+    Plt { plt_idx: u32, addend: i64 },
     GlobalSym { gsym_idx: u32, addend: i64 },
     LocalSym { sym_id: u32, addend: i64 },
 }
@@ -2040,6 +1933,26 @@ pub fn build_layout(
     icf: &IcfResult,
     opts: &LayoutOptions,
 ) -> Result<LinkLayout, LinkError> {
+    build_layout_with_backend(
+        store,
+        global_syms,
+        gc,
+        merged_strings,
+        icf,
+        opts,
+        crate::default_backend(),
+    )
+}
+
+pub(crate) fn build_layout_with_backend(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    icf: &IcfResult,
+    opts: &LayoutOptions,
+    backend: &HybridBackend,
+) -> Result<LinkLayout, LinkError> {
     let arch = store.arch.ok_or(LinkError::NoInputs)?;
     let output_kind = opts.output_kind;
     let is_dynamic = output_kind.is_dynamic();
@@ -3026,7 +2939,7 @@ pub fn build_layout(
     let use_post_bss_fatbin = is_dynamic || opts.fatbin_after_bss || total_fatbin_bytes >= 4096;
 
     // 3. Build complete `DynamicLinkPlan` (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.rela.plt`, `.dynamic`)
-    //    so all synthesized sections have exact fixed byte sizes BEFORE running `AlignAffine` prefix scan!
+    //    so all synthesized sections have exact fixed byte sizes BEFORE running `AffineAlign` prefix scan!
     let mut dyn_plan = DynamicLinkPlan::default();
     if is_dynamic {
         if output_kind.needs_interp() {
@@ -3167,7 +3080,8 @@ pub fn build_layout(
             export_descs.push(Err(alias_idx));
         }
 
-        let mut gnu_hash = build_gnu_hash_section(&export_candidates, symoffset);
+        let mut gnu_hash =
+            build_gnu_hash_with_backend(&export_candidates, symoffset, arch, backend)?;
         // The symbol each COPY relocation names: the largest `.dynsym` entry at that slot.
         let mut copy_reloc_sym: Vec<Option<(u64, u32)>> = vec![None; copy_slots.len()];
         // `.dynsym` position (0-based) -> `shared_syms` index of a COPY alias no object names.
@@ -4255,7 +4169,7 @@ pub fn build_layout(
         }
     }
 
-    // 5. Fixed-point iteration of the `AlignAffine` exclusive prefix-sum layout + AArch64
+    // 5. Fixed-point iteration of the `AffineAlign` exclusive prefix-sum layout + AArch64
     //    `CALL26`/`JUMP26` range-extension veneer synthesis. Inserting a veneer island moves every
     //    later chunk, which can push further branches out of range, so a round that adds veneers
     //    is ALWAYS followed by a fresh layout pass; the loop ends only on a round that adds none.
@@ -4321,6 +4235,7 @@ pub fn build_layout(
             }
 
             let trial = run_single_layout_pass(
+                backend,
                 arch,
                 output_kind,
                 base_addr,
@@ -4393,8 +4308,11 @@ pub fn build_layout(
                             continue;
                         };
                         if let Some(&plt_idx) = trial.dyn_plan.gsym_to_plt.get(&(g_idx as u32)) {
-                            let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
-                            (VeneerTarget::Plt(plt_idx), tv)
+                            // The branch to the veneer has A=0; the veneer
+                            // must retain the addend of the original call.
+                            let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx)
+                                .wrapping_add_signed(r_addend);
+                            (VeneerTarget::Plt { plt_idx, addend: r_addend }, tv)
                         } else {
                             // Skip unresolved locally-bound `WeakUndefined` (`0`): AAELF64 rewrites
                             // the branch to `NOP` instead of synthesizing a veneer to VMA 0.
@@ -4419,11 +4337,15 @@ pub fn build_layout(
                     };
 
                     let pc = caller_vma + r_offset;
-                    let diff = (target_vma as i128) - (pc as i128);
+                    let diff = target_vma.wrapping_sub(pc) as i64 as i128;
                     if diff < -veneer_limit || diff >= veneer_limit {
-                        // The pre-island ends at the section start, the post-island begins at its end:
-                        // use whichever is closer to this branch (ties go to the post-island).
-                        let is_pre = r_offset < caller_size.saturating_sub(r_offset);
+                        // A pre-island can be separated from a highly aligned
+                        // caller by nearly sh_addralign bytes. Prefer the post
+                        // island if it is in reach and that padding may not be.
+                        let post = caller_size.saturating_sub(r_offset);
+                        let is_pre = r_offset < post
+                            && (icf.effective_align[sec_id] < veneer_limit as u64
+                                || post.saturating_add(15) >= veneer_limit as u64);
                         let list = veneers_by_island.entry((sec_id as u32, is_pre)).or_default();
                         let stub_idx = if let Some(pos) = list.iter().position(|&t| t == vtarget) {
                             pos as u32
@@ -4586,6 +4508,7 @@ pub fn build_layout(
 
 #[allow(clippy::too_many_arguments)]
 fn run_single_layout_pass(
+    backend: &HybridBackend,
     arch: Arch,
     output_kind: OutputKind,
     base_addr: u64,
@@ -4809,11 +4732,11 @@ fn run_single_layout_pass(
         }
 
         let file_backed_count = seg_items.iter().take_while(|c| !c.is_nobits).count();
-        let affines: Vec<AlignAffine> = seg_items
-            .iter()
-            .map(|c| AlignAffine::from_section(c.align, c.size))
-            .collect();
-        let (prefixes, total_affine) = exclusive_scan_align(&affines);
+        let (vmas, mut seg_vma_end) = section_vmas(
+            backend,
+            scan_vma_start,
+            seg_items.iter().map(|c| (c.align, c.size)),
+        );
 
         let mut seg_file_end = if seg_file_start == 0 {
             headers_size
@@ -4821,9 +4744,7 @@ fn run_single_layout_pass(
             seg_file_start
         };
 
-        for (idx, chunk) in seg_items.iter().enumerate() {
-            let prev_end_vma = prefixes[idx].apply(scan_vma_start);
-            let chunk_vma = align_up(prev_end_vma, chunk.align);
+        for (chunk, chunk_vma) in seg_items.iter().zip(vmas) {
             let chunk_file_off = seg_file_start + (chunk_vma - seg_vma_start);
 
             if !chunk.is_nobits {
@@ -4883,11 +4804,6 @@ fn run_single_layout_pass(
             });
         }
 
-        let mut seg_vma_end = if seg_items.is_empty() {
-            scan_vma_start
-        } else {
-            total_affine.apply(scan_vma_start)
-        };
         if file_backed_count == 0 && seg_file_start != 0 {
             seg_file_end = seg_file_start;
         }
@@ -4935,7 +4851,7 @@ fn run_single_layout_pass(
         None
     };
 
-    // Lay out `.tdata` + contiguous `.tbss` (`PT_TLS`) via `exclusive_scan_align`!
+    // Lay out `.tdata` + contiguous `.tbss` (`PT_TLS`) via `AffineAlign`!
     let n_secs = store.secs.len();
     let mut sec_vma = vec![0u64; n_secs];
     let mut sec_out_shndx = vec![0u16; n_secs];
@@ -4955,23 +4871,16 @@ fn run_single_layout_pass(
 
         let mut tls_memsz = tdata_filesz;
         if !tbss_sec_ids.is_empty() {
-            let tbss_affines: Vec<AlignAffine> = tbss_sec_ids
-                .iter()
-                .map(|&sid| {
-                    AlignAffine::from_section(
-                        icf.effective_align[sid as usize].max(1),
-                        store.secs.sh_size[sid as usize],
-                    )
-                })
-                .collect();
-            let (tbss_prefixes, tbss_total) = exclusive_scan_align(&tbss_affines);
-            tls_memsz = tbss_total.apply(tdata_filesz);
-
-            let first_sid = tbss_sec_ids[0] as usize;
-            let first_off = align_up(
-                tbss_prefixes[0].apply(tdata_filesz),
-                icf.effective_align[first_sid].max(1),
+            let (tbss_offsets, total) = section_vmas(
+                backend,
+                tdata_filesz,
+                tbss_sec_ids.iter().map(|&sid| {
+                    let si = sid as usize;
+                    (icf.effective_align[si].max(1), store.secs.sh_size[si])
+                }),
             );
+            tls_memsz = total;
+            let first_off = tbss_offsets[0];
             let max_tbss_align = tbss_sec_ids
                 .iter()
                 .map(|&sid| icf.effective_align[sid as usize].max(1))
@@ -4993,10 +4902,8 @@ fn run_single_layout_pass(
             });
             let tbss_elf_shndx = (tbss_out_idx + 1) as u16;
 
-            for (i, &sid) in tbss_sec_ids.iter().enumerate() {
+            for (&sid, toff) in tbss_sec_ids.iter().zip(tbss_offsets) {
                 let si = sid as usize;
-                let al = icf.effective_align[si].max(1);
-                let toff = align_up(tbss_prefixes[i].apply(tdata_filesz), al);
                 sec_tls_offset[si] = toff;
                 sec_vma[si] = tls_vaddr + toff;
                 sec_out_shndx[si] = tbss_elf_shndx;

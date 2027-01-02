@@ -262,6 +262,77 @@ pub struct RelocContext<'a> {
     pub got_base: u64,
 }
 
+impl RelocContext<'_> {
+    /// PC-relative differences wrap at the ELF64 address width before
+    /// range checking, just as in the wave. Keep the linker's wider i128
+    /// checks for absolute values and unaligned instruction-site policy.
+    pub(crate) fn wave_supported(&self) -> bool {
+        let s = self.s as i128 + self.a as i128;
+        let p = self.p as i128;
+        let signed = |v| i64::try_from(v).is_ok();
+        match (self.arch, self.r_type) {
+            (Arch::X86_64, R_X86_64_64 | R_X86_64_PC64 | R_X86_64_PC32 | R_X86_64_PLT32)
+            | (Arch::AArch64, R_AARCH64_ABS64 | R_AARCH64_PREL64 | R_AARCH64_PREL32) => true,
+            (Arch::X86_64, R_X86_64_32 | R_X86_64_32S) | (Arch::AArch64, R_AARCH64_ABS32) => {
+                signed(s)
+            }
+            (Arch::X86_64, R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX) => self
+                .g
+                .is_some_and(|g| signed(g as i128 + self.a as i128 - p)),
+            (Arch::AArch64, _) if self.p & 3 != 0 => false,
+            (Arch::AArch64, R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_ADR_PREL_PG_HI21) => true,
+            (Arch::AArch64, R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC) => self
+                .g
+                .is_some_and(|g| signed((g as i128 & !4095) - (p & !4095))),
+            (
+                Arch::AArch64,
+                R_AARCH64_ADD_ABS_LO12_NC
+                | R_AARCH64_LDST8_ABS_LO12_NC
+                | R_AARCH64_LDST16_ABS_LO12_NC
+                | R_AARCH64_LDST32_ABS_LO12_NC
+                | R_AARCH64_LDST64_ABS_LO12_NC
+                | R_AARCH64_LDST128_ABS_LO12_NC,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn width(&self) -> u64 {
+        match (self.arch, self.r_type) {
+            (
+                Arch::X86_64,
+                R_X86_64_64 | R_X86_64_PC64 | R_X86_64_GOTOFF64 | R_X86_64_PLTOFF64
+                | R_X86_64_GOTPC64 | R_X86_64_GOT64 | R_X86_64_GOTPCREL64,
+            )
+            | (Arch::AArch64, R_AARCH64_ABS64 | R_AARCH64_PREL64) => 8,
+            _ => 4,
+        }
+    }
+}
+
+/// Ordered fixups and reconstruction of a rejected wave site must obey
+/// the same weak rules, without changing the public RelocContext API.
+pub(crate) fn apply_image_relocation(
+    sec_buf: &mut [u8],
+    mut ctx: RelocContext<'_>,
+    weak: bool,
+) -> Result<(), LinkError> {
+    if weak {
+        debug_assert_eq!(ctx.arch, Arch::AArch64);
+        ctx.s = match ctx.r_type {
+            R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+                let off = ctx.r_offset as usize;
+                check_slice(sec_buf, off, 4, &ctx)?;
+                write_u32_le(sec_buf, off, A64_NOP);
+                return Ok(());
+            }
+            R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_PREL_PG_HI21_NC => ctx.p & !4095,
+            _ => ctx.p,
+        };
+    }
+    apply_relocation(sec_buf, &ctx)
+}
+
 /// Patch a single relocation into `sec_buf` (which begins at `sec_vma`, so `r_offset` indexes directly).
 pub fn apply_relocation(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkError> {
     match ctx.arch {
@@ -375,7 +446,7 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
         }
         R_X86_64_PC32 | R_X86_64_PLT32 => {
             check_slice(sec_buf, off, 4, ctx)?;
-            let disp = check_i32_range(s + a - p, ctx)?;
+            let disp = check_i32_range((s + a - p) as i64 as i128, ctx)?;
             write_u32_le(sec_buf, off, disp as u32);
             Ok(())
         }
@@ -481,8 +552,8 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
         }
         R_AARCH64_PREL32 => {
             check_slice(sec_buf, off, 4, ctx)?;
-            let val = s + a - p;
-            if val < i32::MIN as i128 || val > u32::MAX as i128 {
+            let val = (s + a - p) as i64;
+            if i32::try_from(val).is_err() {
                 return Err(LinkError::RelocOverflow {
                     object: ctx.obj_name.to_string(),
                     section: ctx.sec_name.to_string(),
@@ -496,8 +567,8 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
         }
         R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
             check_slice(sec_buf, off, 4, ctx)?;
-            let diff = s + a - p;
-            if diff < -(1_i128 << 27) || diff >= (1_i128 << 27) || (diff & 0x3) != 0 {
+            let diff = (s + a - p) as i64;
+            if !(-(1_i64 << 27)..1_i64 << 27).contains(&diff) || (diff & 0x3) != 0 {
                 return Err(LinkError::RelocOverflow {
                     object: ctx.obj_name.to_string(),
                     section: ctx.sec_name.to_string(),
@@ -546,9 +617,9 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             check_slice(sec_buf, off, 4, ctx)?;
             let target_page = (s + a) & !0xfff_i128;
             let pc_page = p & !0xfff_i128;
-            let page_diff = target_page - pc_page;
+            let page_diff = (target_page - pc_page) as i64;
             if ctx.r_type == R_AARCH64_ADR_PREL_PG_HI21
-                && (page_diff < -(1_i128 << 32) || page_diff >= (1_i128 << 32))
+                && !(-(1_i64 << 32)..1_i64 << 32).contains(&page_diff)
             {
                 return Err(LinkError::RelocOverflow {
                     object: ctx.obj_name.to_string(),
@@ -558,7 +629,7 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
                     detail: format!("ADRP page offset out of +-4 GiB range: {page_diff:#x}"),
                 });
             }
-            encode_adr_imm21(sec_buf, off, (page_diff >> 12) as i64)
+            encode_adr_imm21(sec_buf, off, page_diff >> 12)
         }
         R_AARCH64_ADR_GOT_PAGE
         | R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21

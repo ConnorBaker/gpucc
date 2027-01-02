@@ -95,7 +95,7 @@ const SC_INPUT: u32 = 1;
 pub(crate) const SC_WORKGROUP: u32 = 4;
 pub(crate) const SC_PRIVATE: u32 = 6;
 const SC_PUSH_CONSTANT: u32 = 9;
-const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+pub(crate) const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -146,7 +146,7 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 pub(crate) const OP_UCONVERT: u16 = 113;
-const OP_CONVERT_U_TO_PTR: u16 = 120;
+pub(crate) const OP_CONVERT_U_TO_PTR: u16 = 120;
 pub(crate) const OP_IADD: u16 = 128;
 pub(crate) const OP_ISUB: u16 = 130;
 pub(crate) const OP_IMUL: u16 = 132;
@@ -321,6 +321,25 @@ impl SpirvBuilder {
             &mut b.types_consts_globals,
             OP_TYPE_FUNCTION,
             &[b.ty_fn_void, b.ty_void],
+        );
+        b
+    }
+
+    /// Vulkan memory model, using QueueFamily scope (all wave dispatches share
+    /// a queue). No optional device-scope capability or extension is needed.
+    pub(crate) fn vulkan_atomics() -> Self {
+        let mut b = Self::new();
+        const CAP_INT64_ATOMICS: u32 = 12;
+        const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+        const MEM_MODEL_VULKAN: u32 = 3;
+        for cap in [CAP_INT64_ATOMICS, CAP_VULKAN_MEMORY_MODEL] {
+            push_inst(&mut b.capabilities, OP_CAPABILITY, &[cap]);
+        }
+        b.memory_model.clear();
+        push_inst(
+            &mut b.memory_model,
+            OP_MEMORY_MODEL,
+            &[ADDR_PHYSICAL_STORAGE_BUFFER_64, MEM_MODEL_VULKAN],
         );
         b
     }

@@ -1,9 +1,10 @@
 //! Algebraic property tests for `SymResolution` (Bounded Join-Semilattice)
-//! and `AlignAffine` (Power-of-Two Affine Alignment Monoid).
+//! and `AffineAlign` (Power-of-Two Affine Alignment Monoid).
 
-use gpucc_ld::elf::{align_up, hash128_bytes};
+use gpucc_algebra::{AffineAlign, cpu_exclusive_scan};
+use gpucc_ld::elf::{align_up, hash128_bytes, normalize_pow2_align};
 use gpucc_ld::{
-    exclusive_scan_align, segmented_reduce_candidates, AlignAffine, DefInfo, SymCandidate,
+    segmented_reduce_candidates, DefInfo, SymCandidate,
     SymResolution,
 };
 
@@ -221,8 +222,8 @@ fn test_segmented_reduction_permutation_invariance() {
 }
 
 #[test]
-fn test_align_affine_monoid_laws_and_sequential_equivalence() {
-    let raw_sections: &[(u64, u64)] = &[
+fn test_affine_align_monoid_laws_and_sequential_equivalence() {
+    let raw_sections: &[(u32, u64)] = &[
         (1, 0),
         (1, 1),
         (1, 7),
@@ -239,84 +240,77 @@ fn test_align_affine_monoid_laws_and_sequential_equivalence() {
         (4096, 200),
     ];
 
-    let mut elems: Vec<AlignAffine> = vec![AlignAffine::identity()];
+    let mut elems: Vec<AffineAlign> = vec![AffineAlign::IDENTITY];
     for &(al, sz) in raw_sections {
-        elems.push(AlignAffine::from_section(al, sz));
+        elems.push(AffineAlign::field_u64(al, sz));
     }
     // Also include non-zero-bias composite elements!
     elems.push(
-        AlignAffine::from_section(4, 4).combine(AlignAffine::from_section(8, 0)),
+        AffineAlign::field_u64(4, 4).combine_const(AffineAlign::field_u64(8, 0)),
     );
     elems.push(
-        AlignAffine::from_section(2, 1).combine(AlignAffine::from_section(16, 5)),
+        AffineAlign::field_u64(2, 1).combine_const(AffineAlign::field_u64(16, 5)),
     );
     elems.push(
-        AlignAffine::from_section(8, 3).combine(AlignAffine::from_section(64, 11)),
+        AffineAlign::field_u64(8, 3).combine_const(AffineAlign::field_u64(64, 11)),
     );
 
     // 1. Identity & Associativity across all triples
-    let id = AlignAffine::identity();
+    let id = AffineAlign::IDENTITY;
     for &a in &elems {
-        assert_eq!(id.combine(a), a);
-        assert_eq!(a.combine(id), a);
+        assert_eq!(id.combine_const(a), a);
+        assert_eq!(a.combine_const(id), a);
         for &b in &elems {
-            let ab = a.combine(b);
+            let ab = a.combine_const(b);
             for &c in &elems {
                 assert_eq!(
-                    ab.combine(c),
-                    a.combine(b.combine(c)),
-                    "AlignAffine associativity failed for {a:?}, {b:?}, {c:?}"
+                    ab.combine_const(c),
+                    a.combine_const(b.combine_const(c)),
+                    "AffineAlign associativity failed for {a:?}, {b:?}, {c:?}"
                 );
             }
         }
     }
 
-    // 2. Exact equivalence between `exclusive_scan_align` and sequential `align_up` layout
-    let affines: Vec<AlignAffine> = raw_sections
+    // 2. Exact equivalence between `cpu_exclusive_scan` and sequential `align_up` layout
+    let affines: Vec<AffineAlign> = raw_sections
         .iter()
-        .map(|&(al, sz)| AlignAffine::from_section(al, sz))
+        .map(|&(al, sz)| AffineAlign::field_u64(al, sz))
         .collect();
-    let (prefixes, total) = exclusive_scan_align(&affines);
+    let (prefixes, total) = cpu_exclusive_scan(&affines);
 
     for base in [
         0u64, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 63, 0x400000, 0x400078, 0x400fff,
     ] {
         let mut seq_cursor = base;
         for (i, &(al, sz)) in raw_sections.iter().enumerate() {
-            let scan_prev_end = prefixes[i].apply(base);
+            let scan_prev_end = prefixes[i].apply_u64(base);
             assert_eq!(
                 scan_prev_end, seq_cursor,
                 "prefix {i} mismatch at base {base:#x}"
             );
-            let sec_start = align_up(scan_prev_end, al);
-            let seq_start = align_up(seq_cursor, al);
+            let sec_start = align_up(scan_prev_end, al.into());
+            let seq_start = align_up(seq_cursor, al.into());
             assert_eq!(sec_start, seq_start);
             seq_cursor = seq_start + sz;
         }
-        assert_eq!(total.apply(base), seq_cursor);
+        assert_eq!(total.apply_u64(base), seq_cursor);
     }
 }
 
 #[test]
-fn test_align_affine_new_normalizes_noncanonical_inputs() {
-    let id = AlignAffine::identity();
-    for raw_align in [0u64, 1, 2, 3, 4, 5, 6, 8, 12, 16, 32] {
-        for raw_bias in [0u64, 1, 3, 4, 7, 8, 15, 16, 33, 100] {
-            for raw_tail in [0u64, 1, 5, 19] {
-                let m = AlignAffine::new(raw_align, raw_bias, raw_tail);
-                assert!(m.align().is_power_of_two());
-                assert!(m.bias() < m.align());
-                // Left & right monoid identity MUST hold structurally for every constructible AlignAffine!
-                assert_eq!(id.combine(m), m);
-                assert_eq!(m.combine(id), m);
-
-                let norm_a = if raw_align <= 1 {
-                    1
-                } else {
-                    raw_align.next_power_of_two()
-                };
-                for x in [0u64, 1, 2, 3, 7, 16, 0x400003] {
-                    assert_eq!(m.apply(x), align_up(x + raw_bias, norm_a) + raw_tail);
+fn test_affine_align_uses_normalized_elf_alignment_and_full_width_sizes() {
+    for raw_align in [0u64, 1, 2, 3, 4, 5, 6, 8, 12, 16, 32, 1 << 31] {
+        let align = normalize_pow2_align(raw_align) as u32;
+        for bias in [0, 1, 3, 4, 7, 8, 15, 16, 33, 100] {
+            for size in [0, 1, 5, 19, 1u64 << 33] {
+                let m = AffineAlign::field_u64(1, bias)
+                    .combine_const(AffineAlign::field_u64(align, size));
+                assert!(m.is_valid());
+                assert_eq!(AffineAlign::IDENTITY.combine_const(m), m);
+                assert_eq!(m.combine_const(AffineAlign::IDENTITY), m);
+                for x in [0u64, 1, 2, 3, 7, 16, 0x400003, 1 << 35] {
+                    assert_eq!(m.apply_u64(x), align_up(x + bias, align.into()) + size);
                 }
             }
         }

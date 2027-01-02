@@ -822,6 +822,40 @@ pub fn push_exclude_libs(out: &mut Vec<String>, spec: &str) {
     }
 }
 
+fn object_versions(store: &ColumnarStore, global_syms: &GlobalSymTable) -> Vec<ObjectSymVersion> {
+    // Global symbols whose winning definition carries an explicit version (sorted by
+    // `(gsym_idx, sym_id)` so tie-breaking never depends on `FxHashMap` bucket order).
+    let mut raw_obj_vers: Vec<(u32, ObjectSymVersion)> = Vec::new();
+    for (&sym_id, ver) in &store.sym_versions {
+        let si = sym_id as usize;
+        if !store.objs.active[store.syms.obj_id[si] as usize] {
+            continue;
+        }
+        let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str()) else {
+            continue;
+        };
+        if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
+            global_syms.entries[g_idx].resolution
+            && def.obj_id == store.syms.obj_id[si]
+            && def.sec_id == store.syms.sec_id[si]
+            && def.value == store.syms.st_value[si]
+            && !matches!(def.st_other & 0x3, STV_HIDDEN | STV_INTERNAL)
+        {
+            raw_obj_vers.push((
+                sym_id,
+                ObjectSymVersion {
+                    gsym_idx: g_idx as u32,
+                    version: ver.version.clone(),
+                    is_default: ver.is_default,
+                },
+            ));
+        }
+    }
+    raw_obj_vers.sort_unstable_by_key(|(sym_id, v)| (v.gsym_idx, *sym_id));
+    raw_obj_vers.dedup_by_key(|(_, v)| v.gsym_idx);
+    raw_obj_vers.into_iter().map(|(_, v)| v).collect()
+}
+
 /// Apply `--exclude-libs`, `--version-script`, `--dynamic-list`, and `-Bsymbolic` /
 /// `-Bsymbolic-functions` to the resolved global symbols of a dynamic output.
 ///
@@ -843,6 +877,9 @@ pub fn apply_export_control(
 ) -> Result<SymExportPlan, LinkError> {
     let mut plan = SymExportPlan::default();
     if !output_kind.is_dynamic() {
+        // No .gnu.version in static executables, but .symtab still spells
+        // default-version definitions as name@@VER.
+        plan.object_versions = object_versions(store, global_syms);
         return Ok(plan);
     }
 
@@ -911,37 +948,7 @@ pub fn apply_export_control(
         }
     }
 
-    // Global symbols whose winning definition carries an explicit version (sorted by
-    // `(gsym_idx, sym_id)` so tie-breaking never depends on `FxHashMap` bucket order).
-    let mut raw_obj_vers: Vec<(u32, ObjectSymVersion)> = Vec::new();
-    for (&sym_id, ver) in &store.sym_versions {
-        let si = sym_id as usize;
-        if !store.objs.active[store.syms.obj_id[si] as usize] {
-            continue;
-        }
-        let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str()) else {
-            continue;
-        };
-        if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
-            global_syms.entries[g_idx].resolution
-            && def.obj_id == store.syms.obj_id[si]
-            && def.sec_id == store.syms.sec_id[si]
-            && def.value == store.syms.st_value[si]
-            && !matches!(def.st_other & 0x3, STV_HIDDEN | STV_INTERNAL)
-        {
-            raw_obj_vers.push((
-                sym_id,
-                ObjectSymVersion {
-                    gsym_idx: g_idx as u32,
-                    version: ver.version.clone(),
-                    is_default: ver.is_default,
-                },
-            ));
-        }
-    }
-    raw_obj_vers.sort_unstable_by_key(|(sym_id, v)| (v.gsym_idx, *sym_id));
-    raw_obj_vers.dedup_by_key(|(_, v)| v.gsym_idx);
-    plan.object_versions = raw_obj_vers.into_iter().map(|(_, v)| v).collect();
+    plan.object_versions = object_versions(store, global_syms);
 
     let any_excluded = excluded_by_archive.iter().any(|&b| b);
     let any_hidden_weak = hidden_weak_undef.iter().any(|&b| b);

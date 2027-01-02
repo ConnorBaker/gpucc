@@ -5,6 +5,7 @@
 //! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel hash-sharded
 //! reduction produces bit-identical symbol tables regardless of thread count or scheduling.
 
+use gpucc_hal::{HybridBackend, LinkInput, LinkRank, LinkSymbol, WaveBuffer};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -317,39 +318,26 @@ pub fn segmented_reduce_candidates(candidates: Vec<SymCandidate<'_>>) -> Vec<Res
     entries
 }
 
-/// The ordinary object contribution is monotone. Only definitions in COMDAT groups,
-/// weak references from discardable sections, and references awaiting a default
-/// version can disappear. Keep those rows by ID, not by a borrow across `.a` appends.
+/// The ordinary object contribution is monotone. Only definitions in COMDAT groups
+/// and weak references from discardable sections can disappear. Keep those
+/// rows by ID, not by a borrow across `.a` appends.
 struct Folded {
-    hash: u128,
     permanent: SymResolution,
     conditional: Vec<u32>,
 }
 
 impl Folded {
-    fn new(hash: u128) -> Self {
+    fn new() -> Self {
         Self {
-            hash,
             permanent: SymResolution::Bottom,
             conditional: Vec::new(),
         }
     }
 
-    fn resolution(
-        &self,
-        name: &str,
-        store: &ColumnarStore,
-        active: &ActiveInputs,
-    ) -> SymResolution {
+    fn resolution(&self, store: &ColumnarStore, active: &ActiveInputs) -> SymResolution {
         let mut result = self.permanent;
-        // A live foo@@VER already satisfies foo@VER references. Suppress only
-        // those references, never independent definitions of the qualified name.
-        let redirected = !self.conditional.is_empty() && active.live_default(store, name).is_some();
         for &id in &self.conditional {
             let si = id as usize;
-            if redirected && store.syms.st_shndx[si] == SHN_UNDEF {
-                continue;
-            }
             if active.visible(store, si) {
                 result = result.join(&object_candidate(store, si));
             }
@@ -461,7 +449,7 @@ struct ActiveInputs {
     // COMDAT winner can remove one or all of these references.
     sym_referenced: Vec<u32>,
     defaults: FxHashMap<String, Vec<u32>>,
-    qualified_refs: Vec<u32>,
+    qualified: Vec<u32>,
 }
 
 impl ActiveInputs {
@@ -512,12 +500,18 @@ impl ActiveInputs {
             .find(|&si| self.visible(store, si))
     }
 
+    // Only after the fixed point: foo@@V defines both foo and foo@V. A
+    // second definition of foo@V competes in that same lattice (including
+    // duplicate-strong detection); foo@OTHER retains its own namespace.
     fn bind_versions(&self, store: &mut ColumnarStore) {
-        for &id in &self.qualified_refs {
+        for &id in &self.qualified {
             let si = id as usize;
             if let Some(di) = self.live_default(store, &store.syms.name[si]) {
                 store.syms.name[si] = store.syms.name[di].clone();
                 store.syms.name_hash_128[si] = store.syms.name_hash_128[di];
+                if let Some(version) = store.sym_versions.get_mut(&id) {
+                    version.is_default = true;
+                }
             }
         }
     }
@@ -526,7 +520,7 @@ impl ActiveInputs {
         &mut self,
         store: &mut ColumnarStore,
         objects: &[usize],
-        shards: &mut SymbolShards,
+        shards: Option<&mut SymbolShards>,
     ) {
         self.comdats.displaced = false;
         self.new_demands.clear();
@@ -534,16 +528,21 @@ impl ActiveInputs {
             return;
         }
         self.activate(store, objects);
+        // Only archive stages need demand shards. With no versions the
+        // trailing objects go straight to the resident final reduction.
+        if shards.is_none() && store.sym_versions.is_empty() {
+            return;
+        }
         // Each worker partitions compact symbol IDs, not full `SymResolution` copies.
         let chunk = objects.len().div_ceil(rayon::current_num_threads() * 2);
         let mut parts: Vec<_> = objects
             .par_chunks(chunk)
-            .map(|objs| Partition::scan(store, objs))
+            .map(|objs| Partition::scan(store, objs, shards.is_some()))
             .collect();
 
         for part in &mut parts {
             self.new_demands.append(&mut part.strong_refs);
-            self.qualified_refs.append(&mut part.qualified_refs);
+            self.qualified.append(&mut part.qualified);
             for &id in &part.defaults {
                 if !self.visible(store, id as usize) {
                     continue;
@@ -554,6 +553,9 @@ impl ActiveInputs {
             }
         }
 
+        let Some(shards) = shards else {
+            return;
+        };
         let fold = |(bucket, symbols): (usize, &mut FxHashMap<String, Folded>)| {
             let count: usize = parts.iter().map(|part| part.rows[bucket].len()).sum();
             // A conservative initial reservation avoids repeated full-map growth
@@ -571,13 +573,12 @@ impl ActiveInputs {
                     Some(v) => v,
                     None => symbols
                         .entry(name.clone())
-                        .or_insert_with(|| Folded::new(store.syms.name_hash_128[si])),
+                        .or_insert_with(Folded::new),
                 };
                 if store.syms.sec_id[si].is_some_and(|s| self.comdats.grouped[s as usize])
                     || (store.syms.st_shndx[si] == SHN_UNDEF
-                        && (name.contains('@')
-                            || (store.syms.st_bind[si] == STB_WEAK
-                                && !self.comdats.winners.is_empty())))
+                        && store.syms.st_bind[si] == STB_WEAK
+                        && !self.comdats.winners.is_empty())
                 {
                     value.conditional.push(id);
                 } else {
@@ -603,16 +604,16 @@ impl ActiveInputs {
 struct Partition {
     rows: [Vec<u32>; SHARDS],
     defaults: Vec<u32>,
-    qualified_refs: Vec<u32>,
+    qualified: Vec<u32>,
     strong_refs: Vec<u32>,
 }
 
 impl Partition {
-    fn scan(store: &ColumnarStore, objects: &[usize]) -> Self {
+    fn scan(store: &ColumnarStore, objects: &[usize], archive_stage: bool) -> Self {
         let mut part = Self {
             rows: std::array::from_fn(|_| Vec::new()),
             defaults: Vec::new(),
-            qualified_refs: Vec::new(),
+            qualified: Vec::new(),
             strong_refs: Vec::new(),
         };
         for &obj in objects {
@@ -622,20 +623,23 @@ impl Partition {
                 if store.syms.st_bind[si] == STB_LOCAL || store.syms.name[si].is_empty() {
                     continue;
                 }
-                if store.syms.st_shndx[si] == SHN_UNDEF {
-                    if store.syms.st_bind[si] != STB_WEAK {
-                        part.strong_refs.push(id);
-                    }
-                    if split_versioned_name(&store.syms.name[si]).is_some() {
-                        part.qualified_refs.push(id);
-                    }
+                if archive_stage
+                    && store.syms.st_shndx[si] == SHN_UNDEF
+                    && store.syms.st_bind[si] != STB_WEAK
+                {
+                    part.strong_refs.push(id);
+                }
+                if split_versioned_name(&store.syms.name[si]).is_some() {
+                    part.qualified.push(id);
                 }
                 if !store.sym_versions.is_empty()
                     && store.sym_versions.get(&id).is_some_and(|v| v.is_default)
                 {
                     part.defaults.push(id);
                 }
-                part.rows[shard(store.syms.name_hash_128[si])].push(id);
+                if archive_stage {
+                    part.rows[shard(store.syms.name_hash_128[si])].push(id);
+                }
             }
         }
         part
@@ -655,9 +659,15 @@ fn demanded_member(
 ) -> Option<(u32, u32)> {
     let first = &store.lazy_archive_syms[offers[0]];
     let name = &first.name;
+    // Also covers -e, -u / EXTERN and -init / -fini: unlike input .symtab
+    // references these roots have no row ID in the shard. Recheck after
+    // every COMDAT displacement, never permanently erase the demand.
+    if active.live_default(store, name).is_some() {
+        return None;
+    }
     let resolution = shards[shard(first.name_hash_128)]
         .get(name)
-        .map_or(SymResolution::Bottom, |v| v.resolution(name, store, active));
+        .map_or(SymResolution::Bottom, |v| v.resolution(store, active));
     match resolution {
         SymResolution::Undefined { .. } => (),
         SymResolution::Bottom | SymResolution::WeakUndefined { .. } if init_fini.contains(name) => {
@@ -689,6 +699,150 @@ fn demanded_member(
     member
 }
 
+/// Hash and intern the caller's normalized namespace. A wave diagnostic here is
+/// *not* a final link decision: unresolved references can bind to DSOs, linker
+/// symbols or dead code, and duplicate definitions are subject to -z muldefs.
+pub(crate) fn symbol_wave<'a>(
+    backend: &HybridBackend,
+    arch: Arch,
+    rows: impl Iterator<Item = (&'a str, LinkSymbol)>,
+) -> Result<WaveBuffer<gpucc_hal::ResolvedSymbol>, LinkError> {
+    let mut strtab = Vec::new();
+    let mut symbols = Vec::with_capacity(rows.size_hint().0);
+    for (name, mut symbol) in rows {
+        symbol.name_offset = u32::try_from(strtab.len())
+            .map_err(|_| LinkError::Wave("symbol string table too large".into()))?;
+        symbol.name_len = u32::try_from(name.len())
+            .map_err(|_| LinkError::Wave("symbol name too long".into()))?;
+        strtab.extend_from_slice(name.as_bytes());
+        symbols.push(symbol);
+    }
+    let wave = backend
+        .gpu_link_elf64_wave(&LinkInput {
+            machine: arch.e_machine(),
+            strtab: &strtab,
+            symbols: &symbols,
+            ..Default::default()
+        })
+        .map_err(LinkError::Wave)?;
+    if let Some(d) = wave.status
+        && (d.row != gpucc_hal::LinkRow::Symbol
+            || !matches!(
+                d.error,
+                gpucc_hal::LinkError::DuplicateStrong | gpucc_hal::LinkError::UnresolvedSymbol
+            ))
+    {
+        return Err(LinkError::Wave(format!(
+            "unexpected symbol diagnostic: {d:?}"
+        )));
+    }
+    Ok(wave.symbols)
+}
+
+/// Independent of archive *offers*: only the live, extracted object rows and
+/// explicit roots participate. The two outputs of interest are the interned
+/// name (winner row) and its lattice payload. Keep the 128-bit ordering key
+/// from ingestion, never use it as a substitute for full name equality.
+fn resolve_active<'a>(
+    backend: &HybridBackend,
+    store: &'a ColumnarStore,
+    active: &ActiveInputs,
+    roots: impl Iterator<Item = &'a str>,
+    shared: &FxHashMap<String, SharedDefInfo>,
+) -> Result<Vec<ResolvedSymbol>, LinkError> {
+    use SymResolution::*;
+    let arch = store.arch.ok_or(LinkError::NoInputs)?;
+    let syms = &store.syms;
+    let mut rows = Vec::new();
+    for si in 0..syms.len() {
+        let name = syms.name[si].as_str();
+        if syms.st_bind[si] == STB_LOCAL
+            || name.is_empty()
+            || !store.objs.active[syms.obj_id[si] as usize]
+            || !active.visible(store, si)
+        {
+            continue;
+        }
+        rows.push((name, syms.name_hash_128[si], object_candidate(store, si)));
+    }
+    rows.extend(roots.map(|name| {
+        (
+            name,
+            hash128_bytes(name.as_bytes()),
+            Undefined { ref_obj: 0 },
+        )
+    }));
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved = symbol_wave(
+        backend,
+        arch,
+        rows.iter().map(|&(name, _, candidate)| {
+            let mut symbol = LinkSymbol::default();
+            (symbol.rank, symbol.obj_id) = match candidate {
+                WeakUndefined { ref_obj } => (LinkRank::WeakUndefined, ref_obj),
+                Undefined { ref_obj } => (LinkRank::Undefined, ref_obj),
+                WeakDef(d) => (LinkRank::WeakDef, d.obj_id),
+                StrongDef(d) => (LinkRank::StrongDef, d.obj_id),
+                CommonDef {
+                    max_size,
+                    max_align,
+                    min_obj,
+                } => {
+                    symbol.size = max_size;
+                    // Only max() is used. Encode the exponent so even an ELF64
+                    // NOBITS alignment greater than 2^31 fits in the u32 column.
+                    symbol.align = max_align.ilog2();
+                    (LinkRank::CommonDef, min_obj)
+                }
+                _ => unreachable!("not an object symbol"),
+            };
+            (name, symbol)
+        }),
+    )?;
+
+    // The wave uses (obj_id, row) as its total order. For two definitions
+    // in the *same* object ELF uses the full DefInfo order; identical strong
+    // descriptors are also idempotent. Reconcile just these exceptional keys.
+    let mut ties = FxHashMap::default();
+    for (i, r) in resolved.iter().enumerate() {
+        let w = r.winner as usize;
+        if (r.rank() == LinkRank::DuplicateError && matches!(rows[i].2, StrongDef(_)))
+            || (i != w
+                && r.rank() == LinkRank::WeakDef
+                && matches!(rows[i].2, WeakDef(d) if d.obj_id == r.obj_id))
+        {
+            let t = ties.entry(w).or_insert(rows[w].2);
+            *t = t.join(&rows[i].2);
+        }
+    }
+    let mut entries = Vec::new();
+    for (i, r) in resolved.iter().enumerate() {
+        if i != r.winner as usize {
+            continue;
+        }
+        let (name, name_hash_128, winner) = rows[i];
+        let resolution = match winner {
+            CommonDef { .. } => CommonDef {
+                max_size: r.size,
+                max_align: 1u64 << r.align,
+                min_obj: r.obj_id,
+            },
+            Undefined { .. } | WeakUndefined { .. } => {
+                shared.get(name).copied().map_or(winner, SharedDef)
+            }
+            _ => ties.remove(&i).unwrap_or(winner),
+        };
+        entries.push(ResolvedSymbol {
+            name: name.to_owned(),
+            name_hash_128,
+            resolution,
+        });
+    }
+    Ok(entries)
+}
+
 /// Run bulk-synchronous iterative `.a` archive extraction + semilattice global symbol resolution
 /// until fixed point, then check for duplicate strong definitions.
 pub fn resolve_symbols_to_fixed_point(
@@ -715,23 +869,41 @@ pub fn resolve_symbols_with_policy(
     demand_entry_symbol: bool,
     allow_multiple_definition: bool,
 ) -> Result<GlobalSymTable, LinkError> {
+    resolve_symbols_with_backend(
+        store,
+        entry_symbol,
+        demand_entry_symbol,
+        allow_multiple_definition,
+        crate::default_backend(),
+    )
+}
+
+pub(crate) fn resolve_symbols_with_backend(
+    store: &mut ColumnarStore,
+    entry_symbol: &str,
+    demand_entry_symbol: bool,
+    allow_multiple_definition: bool,
+    backend: &HybridBackend,
+) -> Result<GlobalSymTable, LinkError> {
     let mut shards: SymbolShards = std::array::from_fn(|_| FxHashMap::default());
     let mut active = ActiveInputs::default();
     store.secs.discarded.fill(false);
     let mut archive_rounds = 0;
     let mut extracted_archive_members = 0;
     // The entry point and -u / EXTERN roots demand extraction even without relocations.
-    for name in store
+    let roots = store
         .extern_syms
         .iter()
         .map(String::as_str)
         .chain(demand_entry_symbol.then_some(entry_symbol))
         .filter(|s| !s.is_empty())
-    {
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for name in &roots {
         let hash = hash128_bytes(name.as_bytes());
         let root = shards[shard(hash)]
             .entry(name.to_owned())
-            .or_insert_with(|| Folded::new(hash));
+            .or_insert_with(Folded::new);
         root.permanent = SymResolution::Undefined { ref_obj: 0 };
     }
     let init_fini: FxHashSet<_> = store
@@ -798,7 +970,7 @@ pub fn resolve_symbols_with_policy(
             store.objs.active[obj] = true;
             delta.push(obj);
         }
-        active.join_delta(store, &delta, &mut shards);
+        active.join_delta(store, &delta, Some(&mut shards));
         delta.clear();
         // Probe the archive index once on entry. Thereafter, retry selected names
         // (e.g. stale archive indices) and only names that can have become unresolved.
@@ -824,7 +996,7 @@ pub fn resolve_symbols_with_policy(
             demanded.dedup();
             let count = store.activate_archive_members_into(&demanded, &mut delta)?;
             extracted_archive_members += count;
-            active.join_delta(store, &delta, &mut shards);
+            active.join_delta(store, &delta, Some(&mut shards));
             delta.clear();
             if count == 0 {
                 stale = true;
@@ -859,37 +1031,21 @@ pub fn resolve_symbols_with_policy(
         || last_stage.is_none_or(|last| store.dso_stages.iter().any(|&ds| ds > last))
     {
         archive_rounds += 1;
-        active.join_delta(store, &delta, &mut shards);
+        active.join_delta(store, &delta, None);
     }
 
-    if store.arch.is_none() {
-        return Err(LinkError::NoInputs);
-    }
-    // At the final fixed point no live demand can still select an archive. Now
-    // overlay DSOs on the remaining references (including referenced weak ones).
-    let mut entries: Vec<_> = shards
-        .into_par_iter()
-        .flat_map_iter(|symbols| {
-            symbols.into_iter().filter_map(|(name, value)| {
-                let mut resolution = value.resolution(&name, store, &active);
-                if resolution == SymResolution::Bottom {
-                    return None;
-                }
-                if matches!(
-                    resolution,
-                    SymResolution::Undefined { .. } | SymResolution::WeakUndefined { .. }
-                ) && let Some(&def) = shared.get(&name)
-                {
-                    resolution = SymResolution::SharedDef(def);
-                }
-                Some(ResolvedSymbol {
-                    name,
-                    name_hash_128: value.hash,
-                    resolution,
-                })
-            })
-        })
-        .collect();
+    drop(shards);
+    active.bind_versions(store);
+    let mut entries = resolve_active(
+        backend,
+        store,
+        &active,
+        roots
+            .iter()
+            .map(String::as_str)
+            .filter(|name| active.live_default(store, name).is_none()),
+        &shared,
+    )?;
     sort_symbols(&mut entries);
     let discarded_comdat_groups = active.comdats.discarded_groups;
 
@@ -911,8 +1067,14 @@ pub fn resolve_symbols_with_policy(
         by_name.insert(sym.name.clone(), idx);
     }
 
-    // Relocation and export planning look up references by their bound name.
-    active.bind_versions(store);
+    // Named roots are still looked up by their original spelling during GC
+    // and layout. Alias their lookup, not the output symbol or .dynsym row.
+    for name in roots.iter().chain(&init_fini) {
+        if let Some(di) = active.live_default(store, name) {
+            let idx = by_name[&store.syms.name[di]];
+            by_name.insert(name.clone(), idx);
+        }
+    }
     Ok(GlobalSymTable {
         entries,
         by_name,

@@ -12,6 +12,7 @@
 //!     mapping for safe `Deref<Target = [T]>` / `DerefMut` CPU access. On UMA these are the shader
 //!     buffers; on discrete GPUs only the first and last copies touch host mappings.
 
+pub mod link;
 pub mod parse;
 mod transport;
 use transport::DispatchBuffer;
@@ -431,6 +432,32 @@ impl<T: BdaPod> DerefMut for UnifiedBuffer<T> {
     }
 }
 
+/// `Host` is only used by the deterministic CPU reference backend.
+pub enum WaveBuffer<T: BdaPod> {
+    Unified(UnifiedBuffer<T>),
+    Host(Vec<T>),
+}
+impl<T: BdaPod> WaveBuffer<T> {
+    pub fn unified(&self) -> Option<&UnifiedBuffer<T>> {
+        match self {
+            Self::Unified(x) => Some(x),
+            Self::Host(_) => None,
+        }
+    }
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Unified(x) => x.as_slice(),
+            Self::Host(x) => x,
+        }
+    }
+}
+impl<T: BdaPod> Deref for WaveBuffer<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct SpineLevelAddrs {
     sums_addr: vk::DeviceAddress,
@@ -502,6 +529,7 @@ pub struct VulkanComputeEngine {
     pub probe: PhysicalDeviceProbe,
     exec: Mutex<ExecutionContext>,
     pipelines: [MonoidPipelines; 7],
+    link_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
     parse_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
     pipeline_layout: OwnedPipelineLayout,
     /// Indexed by `FusedFrontendOptions::compute_hash_index as usize`.
@@ -597,8 +625,14 @@ impl VulkanComputeEngine {
             let mut vk13_enable = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
                 .maintenance4(true);
-            let mut vk12_enable =
-                vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+            // Device scope is also required for existing GLSL450 frontend
+            // atomics once the Vulkan memory model is enabled (06265).
+            let model = probe.vulkan_memory_model && probe.vulkan_memory_model_device_scope;
+            let mut vk12_enable = vk::PhysicalDeviceVulkan12Features::default()
+                .buffer_device_address(true)
+                .vulkan_memory_model(model)
+                .vulkan_memory_model_device_scope(model)
+                .shader_buffer_int64_atomics(probe.shader_buffer_int64_atomics);
             let mut feats2 = vk::PhysicalDeviceFeatures2::default()
                 .features(vk::PhysicalDeviceFeatures::default().shader_int64(true))
                 .push_next(&mut vk14_enable)
@@ -724,6 +758,7 @@ impl VulkanComputeEngine {
                     stats: TransportStats::default(),
                 }),
                 pipelines,
+                link_pipes: std::sync::OnceLock::new(),
                 parse_pipes: std::sync::OnceLock::new(),
                 pipeline_layout,
                 fused_tile,
@@ -837,6 +872,35 @@ impl VulkanComputeEngine {
         role: BufferMemoryRole,
     ) -> Result<BdaBuffer, String> {
         Self::alloc_bda_buffer_on_core(&self.core, byte_len, MIN_ARENA_SLAB_BYTES, role)
+    }
+
+    /// A private zero-length lease: do not walk the output on the host to
+    /// initialize data which the GPU unconditionally produces. The logical
+    /// length is committed only after a successful fence wait and range checks.
+    fn wave_output<T: BdaPod>(&self, len: usize) -> Result<UnifiedBuffer<T>, String> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or("wave allocation overflow")?;
+        // SAFETY: len=0 exposes no uninitialized storage. The allocation never
+        // escapes this module before the live prefix is completely written.
+        let inner = unsafe {
+            Self::allocate_bda(
+                &self.core,
+                bytes,
+                256,
+                BufferMemoryRole::HostReadback,
+                false,
+            )?
+        };
+        if !(inner.mapped as usize).is_multiple_of(align_of::<T>()) {
+            return Err("unaligned wave allocation".into());
+        }
+        Ok(UnifiedBuffer {
+            inner,
+            len: 0,
+            cap: len,
+            _marker: PhantomData,
+        })
     }
 
     /// Allocate an invariant-initialized (`T::SAFE_INIT`), cache-coherent `UnifiedBuffer<T>` of `len` elements.
@@ -1150,6 +1214,41 @@ impl VulkanComputeEngine {
                     | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
         }
+    }
+
+    /// Record a BDA wave dispatch followed by a compute-to-compute barrier.
+    ///
+    /// # Safety
+    /// The caller must be recording the locked command buffer; the pipeline
+    /// must use the shared push layout and all accessed BDAs must be live and
+    /// sized for the indicated work until the submission fence signals.
+    unsafe fn record_wave_dispatch(
+        &self,
+        cb: vk::CommandBuffer,
+        pipeline: &OwnedPipeline,
+        mut pc: crate::spirv_shader::Push,
+        threads: u32,
+    ) -> Result<(), String> {
+        let (x, y) = compute_dispatch_grid_2d(
+            threads.div_ceil(WORKGROUP_SIZE),
+            self.probe.max_compute_work_group_count,
+        )?;
+        pc.stride_x = x;
+        unsafe {
+            self.core
+                .device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline.handle);
+            self.core.device.cmd_push_constants(
+                cb,
+                self.fused_pipeline_layout.handle,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                as_bytes(&pc),
+            );
+            self.core.device.cmd_dispatch(cb, x, y, 1);
+            self.emit_compute_barrier(cb);
+        }
+        Ok(())
     }
 
     unsafe fn emit_dispatch_fused_tile_2d(
