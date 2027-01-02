@@ -540,6 +540,11 @@ fn discover_engine(config: &WaveEngineConfig) -> Result<VulkanComputeEngine, Str
     if *preference == WaveDevicePreference::ForceCpu {
         return Err("WaveDevicePreference::ForceCpu".to_string());
     }
+    // The wave API is also used without HAL's select_backend(). Never load
+    // an ICD in a pure sandbox, even when staging was requested explicitly.
+    if std::env::var_os("GPUCC_PURE_SANDBOX").is_some() {
+        return Err("GPUCC_PURE_SANDBOX is set".into());
+    }
     let policy = config.transport.or_env()?;
     let instance = VulkanInstance::new()?;
     let probes = instance.probe_devices()?;

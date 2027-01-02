@@ -70,6 +70,19 @@ fn process_policy_explicit_overrides_and_warm_dispatch() {
     let auto = select_backend();
     if env.forbids_vulkan().is_some() {
         assert_eq!(auto.memory_transport(), None);
+        if env.pure_sandbox {
+            let staged = HybridBackend::new(HalConfig {
+                transport: Policy::ForceStagedDeviceLocal,
+                ..HalConfig::default()
+            });
+            assert_eq!(staged.memory_transport(), None);
+            assert!(
+                staged
+                    .cpu_reason()
+                    .unwrap()
+                    .contains(SelectionEnv::PURE_SANDBOX_VAR)
+            );
+        }
         return;
     }
     assert_eq!(env.transport, Policy::from_env().unwrap());

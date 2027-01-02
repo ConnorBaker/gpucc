@@ -2,7 +2,7 @@
 //! matter: numerical parity alone can't distinguish a PCIe BDA scan from VRAM.
 use gpucc_vk::device::VulkanInstance;
 use gpucc_vk::monoid::{cpu_exclusive_scan, cpu_inclusive_scan, cpu_lex_cpp20_source_states};
-use gpucc_vk::wave_batch::cpu_code_only_dyck_summaries;
+use gpucc_vk::wave_batch::{AdaptiveWaveEngine, WaveEngineConfig, cpu_code_only_dyck_summaries};
 use gpucc_vk::{
     BicyclicDyck as Dyck, BufferMemoryRole::*, FusedFrontendOptions, MemoryTransport::*,
     MemoryTransportPolicy as Policy, Monoid, PolyHashEndo64, TransportStats, VulkanComputeEngine,
@@ -50,6 +50,41 @@ fn environment_aliases_and_invalid_policy() {
         assert!(
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
             "{value:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn pure_sandbox_precedes_transport_and_driver_discovery() {
+    // Gate B also runs on live hardware. A forced policy or bad environment
+    // must not trigger driver discovery, even via the direct wave API.
+    if std::env::var_os("GPUCC_PURE_SANDBOX").is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pure_sandbox_precedes_transport_and_driver_discovery",
+            ])
+            .env("GPUCC_PURE_SANDBOX", "1")
+            .env(Policy::ENV_VAR, "invalid")
+            .env("VULKAN_LIB", "/nonexistent/gpucc-libvulkan.so")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+    for transport in [Policy::Auto, Policy::ForceStagedDeviceLocal] {
+        let wave = AdaptiveWaveEngine::new(WaveEngineConfig {
+            transport,
+            ..WaveEngineConfig::default()
+        });
+        assert_eq!(wave.memory_transport(), None);
+        assert!(
+            wave.vulkan_unavailable_reason()
+                .unwrap()
+                .contains("GPUCC_PURE_SANDBOX")
         );
     }
 }
