@@ -70,6 +70,8 @@ impl Isolated {
                 variables: FxHashMap::default(),
                 originals: &mut originals,
                 byte_origins: &mut byte_origins,
+                follow_imports: false,
+                canonical: &[],
             },
         );
         for &symbol in &originals[1..] {

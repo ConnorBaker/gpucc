@@ -341,6 +341,20 @@ fn run(
                 next = f.blocks[target as usize].start_inst as usize;
                 continue;
             }
+            Op::CallArgStruct => {
+                assert_eq!(aux as usize, staged.len());
+                let addr = a() as usize;
+                assert_eq!(inst.call_arg_struct_layout(), (12, 4));
+                // For the scalar launch configuration fixture check the full
+                // payload, including y/z defaults and the zero-padded tail.
+                let dim = if aux == 0 { 17u32 } else { 64u32 };
+                assert_eq!(
+                    &mem[addr..addr + 16],
+                    &[dim, 1, 1, 0].map(u32::to_le_bytes).concat()
+                );
+                staged.push(a());
+                continue;
+            }
             Op::CallArg => {
                 assert_eq!(aux as usize, staged.len());
                 staged.push(a());
@@ -2275,4 +2289,756 @@ fn zero_product_keeps_atomic_read_through_nanopasses_and_mir_dce() {
     let f = &out.mir.funcs[0];
     assert_eq!(f.insts.iter().filter(|i| i.op == Op::AtomicLoad).count(), 1);
     assert!(!has(f, Op::Mul));
+}
+
+#[test]
+fn native_goto_multiple_exited_scopes_retain_common_prefix() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (param, _) = p.var("p", ptr, true);
+    let [outer, first, second, third] = ["outer", "first", "second", "third"]
+        .map(|s| p.func(s, T::VOID, &[param], None, ExecSpace::Host));
+    let [(a, result), (b, _), (c, _), (d, _)] =
+        ["a", "b", "c", "d"].map(|s| p.var(s, T::I32, false));
+    let val = p.i(42);
+    let [da, db, dc, dd] = [a, b, c, d].map(|v| p.decl(v, val));
+    let label = p.a.intern_str("done");
+    let jump = p.s(S::Goto { target: label });
+    let skip = p.s(S::Return(Some(val)));
+    let inner = p.scope(
+        &[dc, dd, jump, skip],
+        &[
+            CleanupAction::AttrCleanup {
+                var: c,
+                cleanup_fn: second,
+            },
+            CleanupAction::RaiiDtor {
+                var: d,
+                dtor: third,
+            },
+        ],
+    );
+    let middle = p.scope(
+        &[db, inner],
+        &[CleanupAction::RaiiDtor {
+            var: b,
+            dtor: first,
+        }],
+    );
+    let ret = p.s(S::Return(Some(result)));
+    let labeled = p.s(S::Label { label, body: ret });
+    let target = p.scope(&[labeled], &[]);
+    let body = p.scope(
+        &[da, middle, target],
+        &[CleanupAction::AttrCleanup {
+            var: a,
+            cleanup_fn: outer,
+        }],
+    );
+    p.host("f", T::I32, &[], body);
+    let out = p.lower(TargetArch::AArch64);
+    let mut calls = vec![];
+    assert_eq!(execute(&out.split.host.funcs[0], &[], &mut calls), 42);
+    assert_eq!(calls, ["third", "second", "first", "outer"]);
+}
+
+#[test]
+fn native_goto_cannot_enter_sibling_cleanup_or_skip_init() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (param, _) = p.var("p", ptr, true);
+    let dtor = p.func("destroy", T::VOID, &[param], None, ExecSpace::Host);
+    let (var, _) = p.var("x", T::I32, false);
+    let val = p.i(10);
+    let decl = p.decl(var, val);
+    let label = p.a.intern_str("sibling");
+    let jump = p.s(S::Goto { target: label });
+    let ret = p.s(S::Return(None));
+    let land = p.s(S::Label { label, body: ret });
+    let actions = [CleanupAction::RaiiDtor { var, dtor }];
+    let from = p.scope(&[decl, jump], &actions);
+    let to = p.scope(&[decl, land], &actions);
+    let body = p.scope(&[from, to], &[]);
+    let bad = p.host("bad", T::VOID, &[], body);
+    let legal = p.s(S::Label { label, body: decl });
+    let to = p.scope(&[legal, ret], &actions);
+    let body = p.scope(&[jump, to], &[]);
+    let good = p.host("legal", T::VOID, &[], body);
+    let repeated = p.scope(&[land, land], &[]);
+    let duplicate = p.host("duplicate", T::VOID, &[], repeated);
+    p.check();
+    let lower = |d| lower_cir_to_mir(&p.t, &p.a, &[d], TargetArch::X86_64, &SequentialBackend);
+    assert!(lower(bad).unwrap_err().contains("enters a cleanup scope"));
+    assert!(lower(duplicate).unwrap_err().contains("duplicate label"));
+    let mut calls = vec![];
+    execute(&lower(good).unwrap().mir.funcs[0], &[], &mut calls);
+    assert_eq!(calls, ["destroy"]);
+}
+
+#[test]
+fn inline_asm_has_contiguous_staged_operands_and_writeback() {
+    let mut p = Program::default();
+    let (x, lhs) = p.var("x", T::I32, true);
+    let (y, rhs) = p.var("y", T::I32, true);
+    let template = p.a.intern_str("add %w0, %w0, %w1");
+    let rw = p.a.intern_str("+r");
+    let out = p.a.intern_str("=r");
+    let input = p.a.intern_str("r");
+    let clobbers = ["memory", "cc"].map(|s| p.a.intern_str(s));
+    let clobbers = p.a.push_str_slice(&clobbers);
+    let outputs = p.a.push_asm_operands(&[AsmOperand {
+        constraint: rw,
+        expr: lhs,
+    }]);
+    let inputs = p.a.push_asm_operands(&[AsmOperand {
+        constraint: input,
+        expr: rhs,
+    }]);
+    let single = p.s(S::InlineAsm {
+        template,
+        is_volatile: true,
+        outputs,
+        inputs,
+        clobbers,
+    });
+    let outputs = p.a.push_asm_operands(&[
+        AsmOperand {
+            constraint: rw,
+            expr: lhs,
+        },
+        AsmOperand {
+            constraint: out,
+            expr: rhs,
+        },
+    ]);
+    let pair = p.s(S::InlineAsm {
+        template,
+        is_volatile: false,
+        outputs,
+        inputs,
+        clobbers,
+    });
+    let template = p.a.intern_str("nop");
+    let nop = p.s(S::InlineAsm {
+        template,
+        is_volatile: true,
+        outputs: Default::default(),
+        inputs: Default::default(),
+        clobbers: Default::default(),
+    });
+    let ret = p.s(S::Return(Some(lhs)));
+    let body = p.scope(&[single, pair, nop, ret], &[]);
+    p.host("inline", T::I32, &[x, y], body);
+    let out = p.lower(TargetArch::AArch64);
+    let f = &out.split.host.funcs[0];
+    assert_eq!(f.inline_asms.len(), 3);
+    assert_eq!(f.inline_asms[0].template, "add %w0, %w0, %w1");
+    assert!(f.inline_asms[0].is_volatile);
+    assert_eq!(f.inline_asms[1].output_constraints, ["+r", "=r"]);
+    assert_eq!(f.inline_asms[1].input_constraints, ["r"]);
+    assert_eq!(f.inline_asms[1].clobbers, ["memory", "cc"]);
+    assert_eq!(f.inline_asms[1].output_is_readwrite, [true, false]);
+    assert!(f.inline_asms[1].output_via_ptrs);
+    for (id, expected) in [
+        vec![Mt::I32, Mt::I32],
+        vec![Mt::Ptr, Mt::Ptr, Mt::I32],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("{}{id}", gpucc_ir::cuda_abi::PTX_INLINE_ASM_PREFIX);
+        let call = f
+            .insts
+            .iter()
+            .position(|i| i.op == Op::Call && f.call_symbols[i.src0 as usize] == name)
+            .unwrap();
+        let inst = f.insts[call];
+        assert_eq!(inst.aux as usize, expected.len());
+        assert_eq!(inst.ty, if id == 0 { Mt::I32 } else { Mt::Void });
+        for (n, arg) in f.insts[call - expected.len()..call].iter().enumerate() {
+            assert_eq!(
+                (arg.op, arg.ty, arg.aux),
+                (Op::CallArg, expected[n], n as u16)
+            );
+        }
+        if id == 0 {
+            assert!(
+                f.insts[call + 1..]
+                    .iter()
+                    .any(|i| i.op == Op::Store && i.src1 == inst.dst)
+            );
+        }
+    }
+}
+
+#[test]
+fn elf_annotations_follow_definitions_imports_calls_and_data_relocations() {
+    use gpucc_ir::mir::SymbolAlias;
+    let mut p = Program::default();
+    let init = p.i(15);
+    let data = p.global("data", T::I32, Linkage::External, Some(init), false, false);
+    let ptr = p.t.intern_ptr(T::I32);
+    let g = p.e(E::GlobalRef(data));
+    let addr = p.unary(UnaryOp::AddrOf, g);
+    let address = p.global("address", ptr, Linkage::Internal, Some(addr), false, false);
+    let import = p.func("redirect", T::VOID, &[], None, ExecSpace::Host);
+    let callee = p.e(E::GlobalRef(import));
+    let call = p.call(callee, &[]);
+    let body = p.s(S::Expr(call));
+    let entry = p.host("entry", T::VOID, &[], body);
+    p.check();
+    let mut attrs = CirSymbols::default();
+    attrs.asm_symbol_renames.extend([
+        (import, "__isoc23_redirect".into()),
+        (entry, "start".into()),
+        (data, "real_data".into()),
+    ]);
+    attrs
+        .sections
+        .extend([(data, ".special".into()), (entry, ".hot".into())]);
+    attrs
+        .linkages
+        .extend([(entry, SymLinkage::Weak), (import, SymLinkage::Weak)]);
+    attrs.visibilities.insert(entry, SymVisibility::Protected);
+    attrs.ctors.push((entry, Some(201)));
+    attrs.dtors.push((entry, None));
+    attrs.top_level_asms.push(".globl other".into());
+    attrs.symbol_aliases.push(SymbolAlias {
+        alias_name: "alias".into(),
+        target_name: "entry".into(),
+        linkage: Some(SymLinkage::Weak),
+        visibility: SymVisibility::Hidden,
+        is_symver: false,
+    });
+    let pipe = lower_cir_with_symbols(
+        &p.t,
+        &p.a,
+        &[entry, address, import, data],
+        TargetArch::AArch64,
+        &SequentialBackend,
+        &attrs,
+    )
+    .unwrap();
+    let host = &pipe.split.host;
+    assert_eq!(host.funcs[0].name, "start");
+    assert_eq!(host.funcs[0].linkage, SymLinkage::Weak);
+    assert_eq!(host.funcs[0].call_symbols, ["__isoc23_redirect"]);
+    assert_eq!(host.globals[0].relocs[0].symbol, "real_data");
+    assert_eq!(host.sym_visibilities["start"], SymVisibility::Protected);
+    assert!(host.weak_externs.contains("__isoc23_redirect"));
+    assert_eq!(host.symbol_aliases[0].target_name, "start");
+    assert_eq!(host.ctors[0].func_name, "start");
+    assert_eq!(host.ctors[0].priority, Some(201));
+    assert_eq!(host.dtors[0].priority, None);
+    assert_eq!(
+        pipe.split.host_annotations.sections["real_data"],
+        ".special"
+    );
+    assert_eq!(pipe.split.host_annotations.sections["start"], ".hot");
+    assert_eq!(pipe.split.host_annotations.top_level_asms, [".globl other"]);
+}
+
+/// Verify the aggregate staging instructions actually consumed by the two
+/// emitters. One source argument occupies one MIR slot but two ABI GPRs.
+fn check_dim3_args(f: &MirFunc, name: &str, first: usize, count: u16) {
+    let index = f
+        .insts
+        .iter()
+        .position(|i| i.op == Op::Call && f.call_symbols[i.src0 as usize] == name)
+        .unwrap();
+    assert_eq!(f.insts[index].aux, count);
+    let args = &f.insts[index - count as usize..index];
+    for (n, i) in args.iter().enumerate() {
+        assert_eq!(i.aux as usize, n);
+        if (first..first + 2).contains(&n) {
+            assert_eq!(i.op, Op::CallArgStruct);
+            let (size, align, desc) = i.call_arg_struct_abi();
+            assert_eq!((size, align), (12, 4));
+            assert_eq!(desc.aapcs, AapcsSmallRet::Gprs(2));
+            assert!(!desc.sysv_memory && !desc.sysv_eb0_sse && !desc.sysv_eb1_sse);
+            assert_eq!(size.div_ceil(8), 2);
+        } else {
+            assert_eq!(i.op, Op::CallArg);
+        }
+    }
+    assert_eq!(args[count as usize - 2].ty, Mt::U64);
+    assert_eq!(args[count as usize - 1].ty, Mt::Ptr);
+    assert!(!has(f, Op::Shl));
+}
+fn mir_calls(f: &MirFunc) -> Vec<&str> {
+    f.insts
+        .iter()
+        .filter(|i| i.op == Op::Call)
+        .map(|i| f.call_symbols[i.src0 as usize].as_str())
+        .collect()
+}
+
+#[test]
+fn cuda_push_pop_dim3_target_abi_stub_and_registration() {
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        let mut p = Program::for_target(target);
+        let scale = p.i(18);
+        let c = p.global("coeff", T::I32, Linkage::External, Some(scale), true, false);
+        if let CirDecl::GlobalVar { addr_space, .. } = p.a.decl_mut(c) {
+            *addr_space = AddrSpace::Constant;
+        }
+        let ptr = p.t.intern_ptr(T::I32);
+        let (out, dest) = p.var("out", ptr, true);
+        let (n, x) = p.var("n", T::I32, true);
+        let lhs = p.unary(UnaryOp::Deref, dest);
+        let factor = p.e(E::GlobalRef(c));
+        let rhs = p.bin(BinOp::Mul, x, factor);
+        let store = p.assign(lhs, AssignOp::Assign, rhs);
+        let kernel = p.func(
+            "scale",
+            T::VOID,
+            &[out, n],
+            Some(store),
+            ExecSpace::GlobalKernel,
+        );
+        let (_, dim) =
+            p.t.register_record(RecordSpec::c_struct(
+                Some("dim3"),
+                ["x", "y", "z"].map(|s| M::field(s, T::U32)).into(),
+            ))
+            .unwrap();
+        let (g, grid) = p.var("grid", dim, true);
+        let (param, ptr_arg) = p.var("buffer", ptr, true);
+        let block = p.i(128);
+        let shared = p.i(64);
+        let stream = p.e(E::NullPtrLit);
+        let side = p.func("side_effect", T::I32, &[], None, ExecSpace::Host);
+        let callee = p.e(E::GlobalRef(side));
+        let value = p.call(callee, &[]);
+        let args = p.a.push_expr_slice(&[ptr_arg, value]);
+        let config = p.a.push_expr_slice(&[grid, block, shared, stream]);
+        let callee = p.e(E::GlobalRef(kernel));
+        let launch = p.e(E::CudaLaunch {
+            callee,
+            config,
+            args,
+        });
+        let body = p.s(S::Expr(launch));
+        p.host("submit", T::VOID, &[g, param], body);
+        TypeChecker::new(&mut p.t, true)
+            .check_module(&mut p.a)
+            .unwrap();
+        let mut attrs = CirSymbols::default();
+        attrs.launch_bounds.insert(kernel, (128, Some(2)));
+        attrs.visibilities.insert(kernel, SymVisibility::Hidden);
+        for rdc in [false, true] {
+            let cfg = CudaOutlineConfig {
+                module_id: deterministic_cuda_module_id("test.cu"),
+                rdc,
+                embedded_fatbin_bytes: Some(vec![0x50, 0xed, 0x55, 0xba, 1]),
+                global_embedded_wrapper: rdc,
+                ..Default::default()
+            };
+            let pipe = gpucc_ir::lower_cir_cuda_with_symbols(
+                &p.t,
+                &p.a,
+                target,
+                &ParallelCpuBackend::with_threads_and_grain(2, 1),
+                &cfg,
+                &attrs,
+            )
+            .unwrap();
+            let host = &pipe.split.host;
+            let device = &pipe.split.device;
+            assert!(
+                host.has_cuda_launches && pipe.mir.has_cuda_launches && !device.has_cuda_launches
+            );
+            assert_eq!(device.funcs.len(), 1);
+            assert_eq!(
+                device.funcs[0].exec_space,
+                gpucc_ir::mir::ExecSpace::GlobalKernel
+            );
+            assert_eq!(device.funcs[0].name, "scale");
+            assert_eq!(device.funcs[0].launch_bounds, Some((128, Some(2))));
+            assert!(has(&device.funcs[0], Op::ConstVarAddr));
+            assert_eq!(
+                device.const_vars[0].init_bytes.as_deref(),
+                Some(18i32.to_le_bytes().as_slice())
+            );
+            assert!(
+                device.globals.is_empty()
+                    && device.init_array_funcs.is_empty()
+                    && device.embedded_fatbin.is_none()
+            );
+            assert!(host.const_vars.is_empty());
+            let shadow = host.globals.iter().find(|g| g.name == "coeff").unwrap();
+            assert_eq!(
+                shadow.linkage,
+                if rdc {
+                    SymLinkage::Global
+                } else {
+                    SymLinkage::Local
+                }
+            );
+            assert_eq!(shadow.section, Section::Data);
+            assert_eq!(shadow.init_bytes, 18i32.to_le_bytes());
+            assert_eq!(host.sym_visibilities["scale"], SymVisibility::Hidden);
+            let find = |name: &str| host.funcs.iter().find(|f| f.name == name).unwrap();
+            let submit = find("submit");
+            let stub = find("scale");
+            assert_eq!(
+                mir_calls(submit),
+                ["__cudaPushCallConfiguration", "side_effect", "scale"]
+            );
+            assert_eq!(
+                mir_calls(stub),
+                ["__cudaPopCallConfiguration", "cudaLaunchKernel"]
+            );
+            assert_eq!(stub.param_tys, [Mt::Ptr, Mt::I32]);
+            check_dim3_args(submit, "__cudaPushCallConfiguration", 0, 4);
+            check_dim3_args(stub, "cudaLaunchKernel", 1, 6);
+            let push = host
+                .externs
+                .iter()
+                .find(|e| e.name == "__cudaPushCallConfiguration")
+                .unwrap();
+            assert_eq!(
+                push.param_struct_layouts,
+                [Some((12, 4)), Some((12, 4)), None, None]
+            );
+            assert!(
+                stub.insts.iter().any(
+                    |i| i.op == Op::SymbolAddr && stub.call_symbols[i.src0 as usize] == "scale"
+                )
+            );
+            let pop = stub.insts.iter().position(|i| i.op == Op::Call).unwrap();
+            assert_eq!(
+                stub.insts[..pop]
+                    .iter()
+                    .filter(|i| i.op == Op::Param)
+                    .count(),
+                2
+            );
+            assert!(
+                stub.stack_slots
+                    .iter()
+                    .any(|s| s.size == 16 && s.align == 8)
+            );
+            assert!(has(submit, Op::BrCond) && has(stub, Op::BrCond));
+            assert!(
+                host.rodata_strings.contains(&"scale".into())
+                    && host.rodata_strings.contains(&"coeff".into())
+            );
+            let image = host.embedded_fatbin.as_ref().unwrap();
+            assert_eq!(image.wrapper_symbol, "__gpucc_fatbin_wrapper");
+            assert_eq!(image.rdc, rdc);
+            assert_eq!(image.module_id, rdc.then(|| cfg.module_id.clone()));
+            assert_eq!(image.global_wrapper, rdc);
+            assert_eq!(
+                Some(&image.fatbin_bytes),
+                cfg.embedded_fatbin_bytes.as_ref()
+            );
+            if rdc {
+                assert!(host.init_array_funcs.is_empty());
+                let cb = find(&format!("__gpucc_register_rdc{}", cfg.module_id));
+                assert_eq!(cb.linkage, SymLinkage::Global);
+                assert_eq!(cb.param_tys, [Mt::Ptr]);
+                assert_eq!(
+                    mir_calls(cb),
+                    ["__cudaRegisterFunction", "__cudaRegisterVar"]
+                );
+            } else {
+                let ctor = format!("__cuda_module_ctor{}", cfg.module_id);
+                assert_eq!(host.init_array_funcs, [ctor.clone()]);
+                assert_eq!(find(&ctor).linkage, SymLinkage::Local);
+                assert_eq!(
+                    mir_calls(find(&ctor)),
+                    [
+                        "__cudaRegisterFatBinary",
+                        "__cudaRegisterFunction",
+                        "__cudaRegisterVar",
+                        "__cudaRegisterFatBinaryEnd",
+                        "atexit"
+                    ]
+                );
+                let dtor = find(&format!("__cuda_module_dtor{}", cfg.module_id));
+                assert_eq!(dtor.linkage, SymLinkage::Local);
+                assert_eq!(mir_calls(dtor), ["__cudaUnregisterFatBinary"]);
+            }
+            let mut copy = host.clone();
+            gpucc_ir::cuda_abi::synthesize_cuda_host_runtime(
+                device,
+                &mut copy,
+                &Default::default(),
+            );
+            assert_eq!(copy.funcs.len(), host.funcs.len());
+            assert_eq!(copy.init_array_funcs, host.init_array_funcs);
+        }
+    }
+}
+
+#[test]
+fn cuda_static_no_arguments_and_no_spurious_registration() {
+    let mut p = Program::default();
+    let ret = p.s(S::Return(None));
+    p.host("only_host", T::VOID, &[], ret);
+    let lower = |p: &Program| {
+        gpucc_ir::lower_cir_cuda_module_to_mir(
+            &p.t,
+            &p.a,
+            TargetArch::AArch64,
+            &SequentialBackend,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let empty = lower(&p);
+    assert!(empty.split.host.init_array_funcs.is_empty());
+    let id = p.func("static_k", T::VOID, &[], Some(ret), ExecSpace::GlobalKernel);
+    if let CirDecl::Function { linkage, .. } = p.a.decl_mut(id) {
+        *linkage = Linkage::Internal;
+    }
+    p.check();
+    let pipe = lower(&p);
+    let dev_sym = &pipe.split.device.device_symbols()[0];
+    assert!(dev_sym.starts_with("__gpucc_static_"));
+    let host = &pipe.split.host;
+    assert!(host.rodata_strings.contains(dev_sym));
+    assert!(!host.has_cuda_launches);
+    let stub = host.funcs.iter().find(|f| f.name == "static_k").unwrap();
+    let call = stub.insts.iter().rposition(|i| i.op == Op::Call).unwrap();
+    let argv = stub.insts[call - 3];
+    assert_eq!(argv.op, Op::CallArg);
+    assert!(
+        stub.insts
+            .iter()
+            .any(|i| i.dst == argv.src0 && i.op == Op::ConstInt && i.const_int_val() == 0)
+    );
+}
+
+#[test]
+fn ptx_builtins_select_by_pointee_and_value_type() {
+    use gpucc_ir::cuda_abi::*;
+    let mut p = Program::for_target(TargetArch::Ptx);
+    let types = [T::I32, T::U32, T::F32];
+    let [(s, si), (u, ui), (f, fp)] = types.map(|ty| {
+        let ptr = p.t.intern_ptr(ty);
+        p.var("arg", ptr, true)
+    });
+    let one = p.i(1);
+    let mask = p.a.uint_lit(u32::MAX.into(), T::U32, SP);
+    let float = p.a.f32_lit(1.5, SP);
+    let mut body = vec![];
+    let mut expected = vec![];
+    let mut builtin = |name: &str, values: &[ExprId], symbol: &'static str| {
+        let args = p.a.push_expr_slice(values);
+        let e = p.e(E::Builtin(BuiltinId::cuda(name).unwrap(), args));
+        body.push(p.s(S::Expr(e)));
+        expected.push(symbol);
+    };
+    builtin("__syncthreads", &[], PTX_INTRIN_SYNCTHREADS);
+    builtin("__threadfence", &[], PTX_INTRIN_THREADFENCE);
+    builtin("__threadfence_block", &[], PTX_INTRIN_THREADFENCE_BLOCK);
+    builtin("__syncwarp", &[mask], PTX_INTRIN_SYNCWARP);
+    builtin("__shfl_sync", &[mask, one, one], PTX_INTRIN_SHFL_IDX_B32);
+    builtin(
+        "__shfl_down_sync",
+        &[mask, float, one],
+        PTX_INTRIN_SHFL_DOWN_F32,
+    );
+    builtin(
+        "__shfl_xor_sync",
+        &[mask, one, one, one],
+        PTX_INTRIN_SHFL_XOR_B32,
+    );
+    builtin(
+        "__shfl_up_sync",
+        &[mask, float, one],
+        "__gpucc_inline_asm_0",
+    );
+    builtin("__shfl_down", &[one, one], "__gpucc_inline_asm_1");
+    builtin("atomicAdd", &[si, one], PTX_INTRIN_ATOMIC_ADD_S32);
+    builtin("atomicAdd", &[ui, one], PTX_INTRIN_ATOMIC_ADD_U32);
+    builtin("atomicAdd", &[fp, float], PTX_INTRIN_ATOMIC_ADD_F32);
+    builtin("atomicMax", &[si, one], PTX_INTRIN_ATOMIC_MAX_S32);
+    builtin("atomicMin", &[ui, one], PTX_INTRIN_ATOMIC_MIN_U32);
+    builtin("atomicExch", &[fp, float], PTX_INTRIN_ATOMIC_EXCH_F32);
+    builtin("atomicCAS", &[ui, one, one], PTX_INTRIN_ATOMIC_CAS_B32);
+    builtin("fmaf", &[float, float, float], PTX_INTRIN_FMAF);
+    builtin("sqrtf", &[float], PTX_INTRIN_SQRTF);
+    builtin("rsqrtf", &[float], PTX_INTRIN_RSQRTF);
+    builtin("fabsf", &[float], PTX_INTRIN_FABSF);
+    let mut sum = p.e(E::Builtin(BuiltinId::CudaWarpSize, ArgSlice::EMPTY));
+    for reg in ["threadIdx", "blockIdx", "blockDim", "gridDim"] {
+        for axis in ["x", "y", "z"] {
+            let bid = BuiltinId::cuda(&format!("{reg}.{axis}")).unwrap();
+            let e = p.e(E::Builtin(bid, ArgSlice::EMPTY));
+            sum = p.bin(BinOp::Add, sum, e);
+        }
+    }
+    let lhs = p.unary(UnaryOp::Deref, ui);
+    body.push(p.assign(lhs, AssignOp::Assign, sum));
+    let body = p.scope(&body, &[]);
+    p.func(
+        "kernel",
+        T::VOID,
+        &[s, u, f],
+        Some(body),
+        ExecSpace::GlobalKernel,
+    );
+    let pipe = p.lower(TargetArch::Ptx);
+    let kernel = &pipe.split.device.funcs[0];
+    let mask_pos = expected
+        .iter()
+        .position(|s| *s == "__gpucc_inline_asm_1")
+        .unwrap();
+    expected.insert(mask_pos + 1, PTX_INTRIN_SHFL_DOWN_B32);
+    assert_eq!(mir_calls(kernel), expected);
+    let regs = kernel
+        .insts
+        .iter()
+        .filter(|i| i.op == Op::GpuReadReg)
+        .map(|i| i.aux)
+        .collect::<Vec<_>>();
+    assert_eq!(regs, (0..12).collect::<Vec<_>>());
+    assert!(
+        kernel
+            .insts
+            .iter()
+            .any(|i| i.op == Op::ConstInt && i.const_int_val() == 32)
+    );
+    let args = p.a.push_expr_slice(&[fp, float]);
+    let bad = p.e(E::Builtin(BuiltinId::CudaAtomicMax, args));
+    assert!(
+        TypeChecker::new(&mut p.t, true)
+            .synth(&mut p.a, bad)
+            .is_err()
+    );
+}
+
+#[test]
+fn cuda_adjusted_kernel_operands_and_constant_storage() {
+    let mut p = Program::default();
+    let reference = p.t.intern_ref(T::I32, false);
+    let array = p.t.intern_array(T::U32, Some(10));
+    let [(r, _), (a, _)] = [reference, array].map(|ty| p.var("arg", ty, true));
+    let ret = p.s(S::Return(None));
+    p.func(
+        "adjusted",
+        T::VOID,
+        &[r, a],
+        Some(ret),
+        ExecSpace::GlobalKernel,
+    );
+    let constant = p.global("zero", T::U32, Linkage::External, None, false, false);
+    if let CirDecl::GlobalVar { addr_space, .. } = p.a.decl_mut(constant) {
+        *addr_space = AddrSpace::Constant;
+    }
+    p.check();
+    let pipe = lower_cir_module_to_mir(&p.t, &p.a, TargetArch::X86_64, &SequentialBackend).unwrap();
+    assert!(pipe.split.device.const_vars[0].is_extern);
+    let host = &pipe.split.host;
+    let stub = host.funcs.iter().find(|f| f.name == "adjusted").unwrap();
+    let pop = stub.insts.iter().position(|i| i.op == Op::Call).unwrap();
+    // Two incoming pointer spills, plus two copies of pointer values (not
+    // the referent, nor 40 bytes copied from the adjusted array).
+    assert_eq!(
+        stub.insts[..pop]
+            .iter()
+            .filter(|i| i.op == Op::Store && i.ty == Mt::Ptr)
+            .count(),
+        4
+    );
+    assert!(!stub.stack_slots.iter().any(|s| s.size == 40));
+    assert!(
+        !host
+            .funcs
+            .iter()
+            .any(|f| mir_calls(f).contains(&"__cudaRegisterVar"))
+    );
+    let mut symbols = CirSymbols::default();
+    symbols.extern_globals.insert(constant, false);
+    let cfg = CudaOutlineConfig {
+        export_constant_shadows: true,
+        ..Default::default()
+    };
+    let pipe = gpucc_ir::lower_cir_cuda_with_symbols(
+        &p.t,
+        &p.a,
+        TargetArch::X86_64,
+        &SequentialBackend,
+        &cfg,
+        &symbols,
+    )
+    .unwrap();
+    assert!(!pipe.split.device.const_vars[0].is_extern);
+    let shadow = pipe
+        .split
+        .host
+        .globals
+        .iter()
+        .find(|g| g.name == "zero")
+        .unwrap();
+    assert_eq!(
+        (shadow.section, shadow.linkage),
+        (Section::Bss, SymLinkage::Global)
+    );
+    assert!(
+        pipe.split
+            .host
+            .funcs
+            .iter()
+            .any(|f| mir_calls(f).contains(&"__cudaRegisterVar"))
+    );
+    if let CirDecl::GlobalVar { addr_space, .. } = p.a.decl_mut(constant) {
+        *addr_space = AddrSpace::Global;
+    }
+    assert!(
+        gpucc_ir::lower_cir_cuda_with_symbols(
+            &p.t,
+            &p.a,
+            TargetArch::X86_64,
+            &SequentialBackend,
+            &cfg,
+            &symbols
+        )
+        .unwrap_err()
+        .contains("unsupported PTX global storage")
+    );
+}
+
+#[test]
+fn failed_push_skips_kernel_and_argument_evaluation() {
+    let mut p = Program::default();
+    let (x, _) = p.var("x", T::I32, true);
+    let ret = p.s(S::Return(None));
+    let kernel = p.func("k", T::VOID, &[x], Some(ret), ExecSpace::GlobalKernel);
+    let side = p.func("effect", T::I32, &[], None, ExecSpace::Host);
+    let callee = p.e(E::GlobalRef(side));
+    let arg = p.call(callee, &[]);
+    let grid = p.i(17);
+    let block = p.i(64);
+    let config = p.a.push_expr_slice(&[grid, block]);
+    let args = p.a.push_expr_slice(&[arg]);
+    let callee = p.e(E::GlobalRef(kernel));
+    let launch = p.e(E::CudaLaunch {
+        callee,
+        config,
+        args,
+    });
+    let body = p.s(S::Expr(launch));
+    p.host("submit", T::VOID, &[], body);
+    p.check();
+    let pipe = lower_cir_module_to_mir(&p.t, &p.a, TargetArch::X86_64, &SequentialBackend).unwrap();
+    let host = &pipe.split.host;
+    let submit = host.funcs.iter().find(|f| f.name == "submit").unwrap();
+    // The interpreter returns 1 for an undefined external; a definition
+    // returning 0 below exercises the successful-push path on the same CFG.
+    let mut calls = vec![];
+    execute(submit, &[], &mut calls);
+    assert_eq!(calls, ["__cudaPushCallConfiguration"]);
+    let mut stub = Program::default();
+    let zero = stub.i(0);
+    let body = stub.s(S::Return(Some(zero)));
+    stub.host("__cudaPushCallConfiguration", T::I32, &[], body);
+    let stub = stub.lower(TargetArch::X86_64);
+    calls.clear();
+    run(&stub.mir.funcs, submit, &[], &mut calls, &mut |_, _, _| {});
+    assert_eq!(calls, ["__cudaPushCallConfiguration", "effect", "k"]);
 }

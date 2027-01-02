@@ -316,6 +316,15 @@ impl AssignOp {
     }
 }
 
+/// Vector component of a CUDA special register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CudaAxis {
+    X,
+    Y,
+    Z,
+}
+
 /// Target-independent GCC / Clang / CUDA builtin identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinId {
@@ -357,7 +366,28 @@ pub enum BuiltinId {
     AtomicCompareExchange,
     CudaSyncThreads,
     CudaSyncWarp,
+    CudaThreadFence,
+    CudaThreadFenceBlock,
+    /// Synchronized shuffles take (mask, value, lane/delta [, width]).
     CudaWarpShfl,
+    CudaWarpShflDown,
+    CudaWarpShflUp,
+    CudaWarpShflXor,
+    CudaLegacyShfl,
+    CudaLegacyShflDown,
+    CudaLegacyShflUp,
+    CudaLegacyShflXor,
+    CudaAtomicAdd,
+    CudaAtomicMax,
+    CudaAtomicMin,
+    CudaAtomicExch,
+    CudaAtomicCas,
+    Rsqrtf,
+    CudaThreadIdx(CudaAxis),
+    CudaBlockIdx(CudaAxis),
+    CudaBlockDim(CudaAxis),
+    CudaGridDim(CudaAxis),
+    CudaWarpSize,
     Custom(StrId),
 }
 
@@ -383,6 +413,12 @@ impl BuiltinId {
                 | Self::Fabsf
                 | Self::Sqrt
                 | Self::Sqrtf
+                | Self::Rsqrtf
+                | Self::CudaThreadIdx(_)
+                | Self::CudaBlockIdx(_)
+                | Self::CudaBlockDim(_)
+                | Self::CudaGridDim(_)
+                | Self::CudaWarpSize
                 | Self::Fma
                 | Self::Fmaf
                 | Self::Inf
@@ -455,6 +491,13 @@ pub enum CirExprKind {
     },
     Call {
         callee: ExprId,
+        args: ArgSlice,
+    },
+    /// Single-source kernel call. Execution configuration is grid, block,
+    /// optional dynamic shared-memory bytes and optional stream, in that order.
+    CudaLaunch {
+        callee: ExprId,
+        config: ExprSlice,
         args: ArgSlice,
     },
     MemberAccess {
@@ -571,6 +614,24 @@ pub struct CatchClause {
     pub body: StmtId,
 }
 
+/// An output lvalue or input expression and its GNU constraint string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AsmOperand {
+    pub constraint: StrId,
+    pub expr: ExprId,
+}
+
+/// The operand runs are indexed out of line so InlineAsm does not grow
+/// every statement in the module. Zero denotes the empty run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AsmOperandSlice(u32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StrSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
 /// Unboxed `Copy` structured control-flow & cleanup statement payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CirStmtKind {
@@ -584,6 +645,20 @@ pub enum CirStmtKind {
         init: Option<ExprId>,
     },
     Expr(ExprId),
+    Label {
+        label: StrId,
+        body: StmtId,
+    },
+    Goto {
+        target: StrId,
+    },
+    InlineAsm {
+        template: StrId,
+        is_volatile: bool,
+        outputs: AsmOperandSlice,
+        inputs: AsmOperandSlice,
+        clobbers: StrSlice,
+    },
     If {
         cond: ExprId,
         then_branch: StmtId,
@@ -702,6 +777,9 @@ pub struct CirArena {
     pub expr_lists: Vec<ExprId>,
     pub stmt_lists: Vec<StmtId>,
     pub cleanups: Vec<CleanupAction>,
+    asm_operands: Vec<AsmOperand>,
+    asm_ends: Vec<u32>,
+    pub str_lists: Vec<StrId>,
     pub switch_cases: Vec<SwitchCase>,
     pub catch_clauses: Vec<CatchClause>,
     pub init_elems: Vec<InitElem>,
@@ -967,6 +1045,40 @@ impl CirArena {
     pub fn get_stmt_slice(&self, slice: StmtSlice) -> &[StmtId] {
         let s = slice.start as usize;
         &self.stmt_lists[s..s + slice.len as usize]
+    }
+
+    pub fn push_asm_operands(&mut self, items: &[AsmOperand]) -> AsmOperandSlice {
+        if items.is_empty() {
+            return AsmOperandSlice::default();
+        }
+        self.asm_operands.extend_from_slice(items);
+        self.asm_ends.push(self.asm_operands.len() as u32);
+        AsmOperandSlice(self.asm_ends.len() as u32)
+    }
+
+    pub fn get_asm_operands(&self, slice: AsmOperandSlice) -> &[AsmOperand] {
+        let Some(i) = (slice.0 as usize).checked_sub(1) else {
+            return &[];
+        };
+        let start = if i == 0 { 0 } else { self.asm_ends[i - 1] };
+        &self.asm_operands[start as usize..self.asm_ends[i] as usize]
+    }
+
+    pub fn push_str_slice(&mut self, items: &[StrId]) -> StrSlice {
+        if items.is_empty() {
+            return StrSlice::default();
+        }
+        let start = self.str_lists.len() as u32;
+        self.str_lists.extend_from_slice(items);
+        StrSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    pub fn get_str_slice(&self, slice: StrSlice) -> &[StrId] {
+        let start = slice.start as usize;
+        &self.str_lists[start..start + slice.len as usize]
     }
 
     pub fn push_cleanup_slice(&mut self, items: &[CleanupAction]) -> CleanupSlice {

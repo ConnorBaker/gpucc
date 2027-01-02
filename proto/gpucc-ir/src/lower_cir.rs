@@ -13,30 +13,51 @@ use crate::{MirPipeline, TargetArch};
 use gpucc_algebra::ComputeBackend;
 use gpucc_cir::{
     Aapcs64Abi, AbiArgPlan, AbiRegClass, AbiReturnPlan, AddrSpace, AssignOp, BinOp, BitfieldLayout,
-    BuiltinId, BytesId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind as E, CirStmtKind as S,
-    CirType, CirTypeId as Ty, CirTypeTable as Types, CleanupAction, CleanupSlice, DeclId,
+    BuiltinId, BytesId, CastKind, CirArena, CirDecl, CirExprKind as E, CirStmtKind as S, CirType,
+    CirTypeId as Ty, CirTypeTable as Types, CleanupAction, CleanupSlice, DeclId,
     EightbyteClass as Eb, ExecSpace as Space, ExprId, FuncSig, InitDesignator, InitElemSlice,
     Linkage, NanopassPipeline, NvptxAbi, OwnedConstFoldPass, OwnedDesugarBitfieldPass,
     OwnedDesugarCompoundOpPass, OwnedDesugarTransparentUnionPass, RecordId,
     RecordMemberIndex as Member, Span, StmtId, StmtSlice, StrId, SysvAmd64Abi, TargetAbi, UnaryOp,
-    ValueCat, VarId,
+    VarId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod asm;
+mod cuda;
 mod data;
+pub use cuda::{lower_cir_cuda_module_to_mir, lower_cir_cuda_with_symbols};
 use data::Literals;
 
 type Result<T> = std::result::Result<T, String>;
 type Reg = u32;
 type Block = usize;
 
-/// Lower every declaration in arena order.
+/// Lower every declaration in arena order. Single-source host compilations
+/// with kernels use default CUDA settings; use [`lower_cir_cuda_module_to_mir`]
+/// to choose a module ID, registration mode or fatbin.
 pub fn lower_cir_module_to_mir<B: ComputeBackend>(
     types: &Types,
     arena: &CirArena,
     target: TargetArch,
     backend: &B,
 ) -> Result<MirPipeline> {
+    if target != TargetArch::Ptx
+        && arena.decls.iter().any(|d| {
+            matches!(
+                d,
+                CirDecl::Function {
+                    exec_space: Space::GlobalKernel,
+                    ..
+                } | CirDecl::GlobalVar {
+                    addr_space: AddrSpace::Constant,
+                    ..
+                }
+            )
+        })
+    {
+        return lower_cir_cuda_module_to_mir(types, arena, target, backend, &Default::default());
+    }
     let decls: Vec<_> = (0..arena.decls.len() as u32).map(DeclId).collect();
     lower_cir_to_mir(types, arena, &decls, target, backend)
 }
@@ -56,10 +77,21 @@ pub fn lower_cir_to_mir<B: ComputeBackend>(
 
 /// Optional symbol information not encoded by `CirDecl` itself. In particular,
 /// an uninitialized, externally linked definition need not be a common symbol.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CirSymbols {
     pub visibilities: FxHashMap<DeclId, SymVisibility>,
     pub extern_globals: FxHashMap<DeclId, bool>,
+    /// Declaration asm labels. Applies to all uses (including relocations)
+    /// and to every redeclaration of the source symbol.
+    pub asm_symbol_renames: FxHashMap<DeclId, String>,
+    pub sections: FxHashMap<DeclId, String>,
+    pub linkages: FxHashMap<DeclId, SymLinkage>,
+    /// `None` priority means the unnumbered .init_array / .fini_array.
+    pub ctors: Vec<(DeclId, Option<u16>)>,
+    pub dtors: Vec<(DeclId, Option<u16>)>,
+    pub symbol_aliases: Vec<SymbolAlias>,
+    pub top_level_asms: Vec<String>,
+    pub launch_bounds: FxHashMap<DeclId, (u32, Option<u32>)>,
 }
 
 /// Like [`lower_cir_to_mir`] with per-declaration ELF annotations.
@@ -78,7 +110,24 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     // Evaluate static data in the original typed arena. Desugaring
     // bitfields into memory and local algebraic simplification may otherwise
     // obscure subobjects or discard a diagnostic (e.g. (1 / 0) * 0).
-    let source = Context { types, arena, target };
+    let mut renames = FxHashMap::default();
+    for (&id, to) in &symbols.asm_symbol_renames {
+        let from = decl_name(arena, id)?;
+        if to.is_empty()
+            || to.contains('\0')
+            || renames
+                .insert(from, to.as_str())
+                .is_some_and(|old| old != to)
+        {
+            return Err(format!("invalid or conflicting asm label for {from}"));
+        }
+    }
+    let source = Context {
+        types,
+        arena,
+        target,
+        renames: &renames,
+    };
     let (arena, roots) = NanopassPipeline::new()
         .add_pass(OwnedDesugarTransparentUnionPass)
         .add_pass(OwnedDesugarCompoundOpPass)
@@ -90,8 +139,39 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
         types,
         arena: &arena,
         target,
+        renames: &renames,
+    };
+    let mut annotations = MirHostAnnotations {
+        top_level_asms: symbols.top_level_asms.clone(),
+        ..Default::default()
     };
     let mut mir = MirModule::default();
+    for (entries, output) in [
+        (&symbols.ctors, &mut mir.ctors),
+        (&symbols.dtors, &mut mir.dtors),
+    ] {
+        for &(id, priority) in entries {
+            if !seen.contains(&id) {
+                continue;
+            }
+            if !matches!(source.arena.decl(id), CirDecl::Function { .. }) {
+                return Err("constructor or destructor attribute requires a function".into());
+            }
+            output.push(InitFiniEntry {
+                func_name: source.name(id).into(),
+                priority,
+            });
+        }
+    }
+    mir.symbol_aliases = symbols.symbol_aliases.clone();
+    for alias in &mut mir.symbol_aliases {
+        for name in [&mut alias.alias_name, &mut alias.target_name] {
+            if let Some(&new) = renames.get(name.as_str()) {
+                *name = new.into();
+            }
+        }
+    }
+    let mut bindings = FxHashMap::default();
     let mut literals = Literals::default();
     let mut device_variants = MirModule::default();
     let mut kernels = FxHashSet::default();
@@ -100,14 +180,16 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     // ELF annotations retain the caller's IDs, not the relocated root IDs.
     for (&original, &id) in selected.iter().zip(&roots) {
         let decl = arena.decl(id);
-        let (name, rank) = match decl {
-            CirDecl::Function { name, body, .. } => (*name, if body.is_some() { 2 } else { 0 }),
-            CirDecl::GlobalVar {
-                name,
-                init,
-                linkage,
-                ..
-            } => {
+        let name = cx.name(id);
+        let rank = match decl {
+            CirDecl::Function { body, .. } => {
+                if body.is_some() {
+                    2
+                } else {
+                    0
+                }
+            }
+            CirDecl::GlobalVar { init, linkage, .. } => {
                 let ext = symbols
                     .extern_globals
                     .get(&original)
@@ -116,25 +198,36 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
                 if ext && init.is_some() {
                     return Err("extern-only object has an initializer".into());
                 }
-                (
-                    *name,
-                    if ext {
-                        0
-                    } else if init.is_some() {
-                        2
-                    } else {
-                        1
-                    },
-                )
+                if ext {
+                    0
+                } else if init.is_some() {
+                    2
+                } else {
+                    1
+                }
             }
         };
         if let Some(&visibility) = symbols.visibilities.get(&original) {
-            mir.sym_visibilities
-                .insert(arena.get_str(name).into(), visibility);
+            mir.sym_visibilities.insert(name.into(), visibility);
+        }
+        if let Some(&linkage) = symbols.linkages.get(&original) {
+            bindings.insert(name, linkage);
+        }
+        if let Some(section) = symbols.sections.get(&original)
+            && (section.is_empty()
+                || section.contains('\0')
+                || annotations
+                    .sections
+                    .insert(name.into(), section.clone())
+                    .is_some_and(|prior| prior != *section))
+        {
+            return Err(format!(
+                "invalid or conflicting section attribute for {name}"
+            ));
         }
         let (prev, strength) = chosen.entry(name).or_insert((id, rank));
         if *strength == 2 && rank == 2 && *prev != id {
-            return Err(format!("multiple definitions of {}", arena.get_str(name)));
+            return Err(format!("multiple definitions of {name}"));
         }
         if rank > *strength {
             (*prev, *strength) = (id, rank);
@@ -142,24 +235,22 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     }
     for (&original, id) in selected.iter().zip(roots) {
         let decl = arena.decl(id);
-        let (name, linkage) = match *decl {
-            CirDecl::Function { name, linkage, .. } | CirDecl::GlobalVar { name, linkage, .. } => {
-                (name, linkage)
-            }
+        let name = cx.name(id);
+        let linkage = match *decl {
+            CirDecl::Function { linkage, .. } | CirDecl::GlobalVar { linkage, .. } => linkage,
         };
-        let Some(&(chosen_id, strength)) = chosen.get(&name) else {
+        let Some(&(chosen_id, strength)) = chosen.get(name) else {
             continue;
         };
         if id != chosen_id {
             continue;
         }
-        chosen.remove(&name);
-        let name = arena.get_str(name);
-        let linkage = match linkage {
+        chosen.remove(name);
+        let linkage = bindings.get(name).copied().unwrap_or(match linkage {
             Linkage::Internal => SymLinkage::Local,
             Linkage::WeakODR | Linkage::LinkOnceODR => SymLinkage::Weak,
             Linkage::External | Linkage::Common => SymLinkage::Global,
-        };
+        });
         if strength == 0 && linkage == SymLinkage::Weak {
             mir.weak_externs.insert(name.into());
         }
@@ -181,6 +272,10 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
                     cx.target = TargetArch::Ptx;
                 }
                 cx.lower_function(id, linkage, &mut literals, &mut mir, backend)?;
+                if strength == 2 && *exec_space == Space::GlobalKernel {
+                    mir.funcs.last_mut().unwrap().launch_bounds =
+                        symbols.launch_bounds.get(&original).copied();
+                }
                 if *exec_space == Space::HostDevice && target != TargetArch::Ptx {
                     // Both the signature and the calls inside the body can
                     // differ (e.g. host sret vs a by-value .param result).
@@ -198,6 +293,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
             })
     });
     let mut split = split_host_device(&mir);
+    split.host_annotations = annotations;
     // split_host_device preserves declaration order in both lists.
     for (f, variant) in split
         .device
@@ -220,31 +316,34 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     Ok(MirPipeline { mir, split })
 }
 
-// The current CIR dialect has no native label/goto statement. Keep these
-// markers as impure, typed statements across normalization. A label denotes
-// the position immediately before the following statement in its scope.
-const LABEL: &str = "__gpucc_cir.label:";
-const GOTO: &str = "__gpucc_cir.goto:";
-
-fn marker(arena: &mut CirArena, prefix: &str, label: &str, span: Span) -> StmtId {
-    let id = arena.intern_str(&format!("{prefix}{label}"));
-    let e = arena.push_expr(CirExpr {
-        kind: E::Builtin(BuiltinId::Custom(id), Default::default()),
-        ty: Types::VOID,
-        value_cat: ValueCat::PRValue,
-        span,
-    });
-    arena.push_stmt(S::Expr(e), span)
-}
-
-/// Define a function-local label at this statement position.
+/// Define a function-local label immediately before the next statement.
 pub fn cir_label(arena: &mut CirArena, label: &str, span: Span) -> StmtId {
-    marker(arena, LABEL, label, span)
+    let label = arena.intern_str(label);
+    let body = arena.push_stmt(
+        S::Scope {
+            body: StmtSlice::EMPTY,
+            cleanups: CleanupSlice::EMPTY,
+        },
+        span,
+    );
+    arena.push_stmt(S::Label { label, body }, span)
 }
 
 /// Branch to a function-local label, running all exited scope cleanups.
 pub fn cir_goto(arena: &mut CirArena, label: &str, span: Span) -> StmtId {
-    marker(arena, GOTO, label, span)
+    let target = arena.intern_str(label);
+    arena.push_stmt(S::Goto { target }, span)
+}
+
+fn decl_name(arena: &CirArena, id: DeclId) -> Result<&str> {
+    let decl = arena
+        .decls
+        .get(id.0 as usize)
+        .ok_or_else(|| format!("unknown declaration {id:?}"))?;
+    let name = match *decl {
+        CirDecl::Function { name, .. } | CirDecl::GlobalVar { name, .. } => name,
+    };
+    Ok(arena.get_str(name))
 }
 
 #[derive(Clone, Copy)]
@@ -252,6 +351,7 @@ struct Context<'a> {
     types: &'a Types,
     arena: &'a CirArena,
     target: TargetArch,
+    renames: &'a FxHashMap<&'a str, &'a str>,
 }
 
 fn unsigned(ty: MirType) -> bool {
@@ -453,7 +553,8 @@ impl<'a> Context<'a> {
     fn name(self, id: DeclId) -> &'a str {
         match *self.arena.decl(id) {
             CirDecl::Function { name, .. } | CirDecl::GlobalVar { name, .. } => {
-                self.arena.get_str(name)
+                let raw = self.arena.get_str(name);
+                self.renames.get(raw).copied().unwrap_or(raw)
             }
         }
     }
@@ -803,11 +904,20 @@ impl Place {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Storage {
     Stack(u32, u32), // slot, actual alignment
     Shared(u32),
     Indirect(Reg),
+}
+
+/// The ordinal identifies the lexical *occurrence*, not the slice or its
+/// contents. Two sibling scopes can share cleanup descriptors in the DAG.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActiveCleanup {
+    scope: usize,
+    storage: Storage,
+    callee: DeclId,
 }
 
 #[derive(Clone, Copy)]
@@ -832,11 +942,13 @@ struct Builder<'a, 'm> {
     shared: FxHashMap<StrId, u32>,
     blocks: Vec<Vec<MirInst>>,
     current: Block,
-    scopes: Vec<CleanupSlice>,
+    scopes: Vec<(usize, CleanupSlice)>,
+    next_scope: usize,
+    locals: Vec<(VarId, Option<Storage>)>,
     breaks: Vec<Exit>,
     continues: Vec<Exit>,
-    labels: FxHashMap<&'a str, (Block, Vec<CleanupAction>)>,
-    gotos: Vec<(&'a str, Block, Vec<CleanupAction>)>,
+    labels: FxHashMap<StrId, (Block, Vec<ActiveCleanup>)>,
+    gotos: Vec<(StrId, Block, Vec<ActiveCleanup>)>,
 }
 
 impl<'a, 'm> Builder<'a, 'm> {
@@ -880,6 +992,8 @@ impl<'a, 'm> Builder<'a, 'm> {
             blocks: vec![Vec::new()],
             current: 0,
             scopes: Vec::new(),
+            next_scope: 0,
+            locals: Vec::new(),
             breaks: Vec::new(),
             continues: Vec::new(),
             labels: FxHashMap::default(),
@@ -949,10 +1063,11 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
         // Postpone goto edges until the target's lexical cleanup stack is
         // known (including forward jumps). No jumps into live destructors.
-        for (label, source, active) in std::mem::take(&mut self.gotos) {
+        for (id, source, active) in std::mem::take(&mut self.gotos) {
+            let label = self.a.get_str(id);
             let (dest, target) = self
                 .labels
-                .get(label)
+                .get(&id)
                 .ok_or_else(|| format!("undefined label {label}"))?;
             if !active.starts_with(target) {
                 return Err(format!("goto {label} enters a cleanup scope"));
@@ -960,7 +1075,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             let (dest, n) = (*dest, target.len());
             self.current = source;
             self.blocks[source].pop();
-            self.cleanup(&active[n..])?;
+            self.cleanup(&active[n..]);
             self.br(dest);
         }
         self.flatten()
@@ -1206,7 +1321,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         } else {
             self.stack(size, align, false)?
         };
-        self.vars.insert(var, storage);
+        self.locals.push((var, self.vars.insert(var, storage)));
         if let Some(id) = init {
             self.initializing.push(var);
             let addr = self.addr(storage);
@@ -1322,35 +1437,42 @@ impl<'a, 'm> Builder<'a, 'm> {
         Ok(dest)
     }
 
-    fn active(&self, depth: usize) -> Vec<CleanupAction> {
+    // Compare only live cleanups. Entering a plain C block, or jumping to
+    // before its first initialization, is legal. A backward edge to before
+    // an initialization must end that lifetime even in the *same* block.
+    fn active(&self, depth: usize) -> Vec<ActiveCleanup> {
         self.scopes[depth..]
             .iter()
-            .flat_map(|&scope| self.a.get_cleanup_slice(scope))
-            .copied()
-            .filter(|action| match action {
-                CleanupAction::RaiiDtor { var, .. } | CleanupAction::AttrCleanup { var, .. } => {
-                    self.vars.contains_key(var) && !self.initializing.contains(var)
-                }
-                CleanupAction::UnwindLandingPad { .. } => false,
+            .flat_map(|&(scope, slice)| {
+                self.a
+                    .get_cleanup_slice(slice)
+                    .iter()
+                    .filter_map(move |&action| {
+                        let (var, callee) = match action {
+                            CleanupAction::RaiiDtor { var, dtor } => (var, dtor),
+                            CleanupAction::AttrCleanup { var, cleanup_fn } => (var, cleanup_fn),
+                            CleanupAction::UnwindLandingPad { .. } => return None,
+                        };
+                        let storage = *self.vars.get(&var)?;
+                        (!self.initializing.contains(&var)).then_some(ActiveCleanup {
+                            scope,
+                            storage,
+                            callee,
+                        })
+                    })
             })
             .collect()
     }
-    fn cleanup(&mut self, actions: &[CleanupAction]) -> Result<()> {
-        for &action in actions.iter().rev() {
-            let (var, fn_id) = match action {
-                CleanupAction::RaiiDtor { var, dtor } => (var, dtor),
-                CleanupAction::AttrCleanup { var, cleanup_fn } => (var, cleanup_fn),
-                CleanupAction::UnwindLandingPad { .. } => continue,
-            };
-            let arg = self.local(var)?;
-            let sym = self.symbol(self.cx.name(fn_id));
+    fn cleanup(&mut self, actions: &[ActiveCleanup]) {
+        for action in actions.iter().rev() {
+            let arg = self.addr(action.storage);
+            let sym = self.symbol(self.cx.name(action.callee));
             self.effect(MirOp::CallArg, MirType::Ptr, arg, 0, 0);
             self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
         }
-        Ok(())
     }
     fn exit(&mut self, target: Exit) -> Result<()> {
-        self.cleanup(&self.active(target.depth))?;
+        self.cleanup(&self.active(target.depth));
         self.br(target.block);
         Ok(())
     }
@@ -1392,7 +1514,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             self.zero(t)
         };
         let rv = self.offset(rv, self.ret_offset.into());
-        self.cleanup(&self.active(0))?;
+        self.cleanup(&self.active(0));
         let pack = self.f.ret_struct_desc.map_or(0, |d| d.encode_u16().into());
         self.effect(MirOp::Ret, t, rv, pack, 0);
         Ok(())
@@ -1410,7 +1532,9 @@ impl<'a, 'm> Builder<'a, 'm> {
         result: Option<ExprId>,
     ) -> Result<Reg> {
         let depth = self.scopes.len();
-        self.scopes.push(cleanups);
+        let mark = self.locals.len();
+        self.scopes.push((self.next_scope, cleanups));
+        self.next_scope += 1;
         self.stmts(body)?;
         let mut value = NO_VREG;
         if !self.terminated() {
@@ -1420,9 +1544,16 @@ impl<'a, 'm> Builder<'a, 'm> {
                     value = self.snapshot(value, self.a.expr(e).ty)?;
                 }
             }
-            self.cleanup(&self.active(depth))?;
+            self.cleanup(&self.active(depth));
         }
         self.scopes.pop();
+        for (var, old) in self.locals.drain(mark..).rev() {
+            if let Some(storage) = old {
+                self.vars.insert(var, storage);
+            } else {
+                self.vars.remove(&var);
+            }
+        }
         Ok(value)
     }
     fn stmt(&mut self, id: StmtId) -> Result<()> {
@@ -1434,26 +1565,35 @@ impl<'a, 'm> Builder<'a, 'm> {
                 self.scope(body, cleanups, None)?;
             }
             S::VarDecl { var, init } => self.declare(var, init)?,
-            S::Expr(e) => {
-                if let E::Builtin(BuiltinId::Custom(name), args) = self.a.expr(e).kind
-                    && args.is_empty()
-                {
-                    let name = self.a.get_str(name);
-                    if let Some(label) = name.strip_prefix(LABEL) {
-                        let b = self.block();
-                        if self.labels.insert(label, (b, self.active(0))).is_some() {
-                            return Err(format!("duplicate label {label}"));
-                        }
-                        self.br(b);
-                        self.current = b;
-                        return Ok(());
-                    }
-                    if let Some(label) = name.strip_prefix(GOTO) {
-                        self.gotos.push((label, self.current, self.active(0)));
-                        self.br(self.current); // patched by function()
-                        return Ok(());
-                    }
+            S::Label { label, body } => {
+                let block = self.block();
+                if self.labels.insert(label, (block, self.active(0))).is_some() {
+                    return Err(format!("duplicate label {}", self.a.get_str(label)));
                 }
+                self.br(block);
+                self.current = block;
+                self.stmt(body)?;
+            }
+            S::Goto { target } => {
+                self.gotos.push((target, self.current, self.active(0)));
+                self.br(self.current); // patched by function()
+            }
+            S::InlineAsm {
+                template,
+                is_volatile,
+                outputs,
+                inputs,
+                clobbers,
+            } => {
+                self.inline_asm(
+                    template,
+                    is_volatile,
+                    self.a.get_asm_operands(outputs),
+                    self.a.get_asm_operands(inputs),
+                    self.a.get_str_slice(clobbers),
+                )?;
+            }
+            S::Expr(e) => {
                 self.expr(e)?;
             }
             S::Return(v) => self.return_value(v)?,
@@ -2082,6 +2222,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                     result
                 }
             }
+            E::CudaLaunch { .. } => return Err("CUDA launch requires host outlining".into()),
             E::Builtin(b, args) => self.builtin(b, self.a.get_expr_slice(args), t)?,
             E::VaArg { .. } => return Err("CIR va_arg requires target varargs lowering".into()),
             E::SizeOfExpr(_)
@@ -2511,9 +2652,13 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
     }
     fn builtin(&mut self, b: BuiltinId, args: &[ExprId], ty: MirType) -> Result<Reg> {
-        use crate::cuda_abi::*;
         use BitIntrinsicKind as Bit;
         use BuiltinId::*;
+        if self.cx.target == TargetArch::Ptx
+            && let Some(result) = self.device_builtin(b, args, ty)?
+        {
+            return Ok(result);
+        }
         if let Expect = b
             && let Some(&first) = args.first()
         {
@@ -2538,8 +2683,6 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
         let name = match b {
             Custom(id) => self.a.get_str(id),
-            CudaSyncThreads => PTX_INTRIN_SYNCTHREADS,
-            CudaSyncWarp => PTX_INTRIN_SYNCWARP,
             Memcpy => "memcpy",
             Memmove => "memmove",
             Memset => "memset",

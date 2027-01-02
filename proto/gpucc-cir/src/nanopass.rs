@@ -29,10 +29,10 @@ use crate::bidir::{
 };
 use crate::const_eval::{CirConstEval, CirConstVal as ConstVal};
 use crate::dialect::{
-    AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl,
-    CirExpr, CirExprKind, CirStmtKind, CirVar, CleanupAction, CleanupSlice, DeclId, ExprId,
-    ExprSlice, InitElem, InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice,
-    UnaryOp, ValueCat, VarId,
+    AsmOperand, AsmOperandSlice, AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause,
+    CatchSlice, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind, CirVar, CleanupAction,
+    CleanupSlice, DeclId, ExprId, ExprSlice, InitElem, InitElemSlice, Span, StmtId, StmtSlice,
+    SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
 };
 use crate::types::{CirType, CirTypeId, CirTypeTable, FloatFormat};
 
@@ -152,6 +152,23 @@ fn fold_expr_slice<F: CirFolder + ?Sized>(
         }
     }
     slice
+}
+
+fn fold_asm_operands<F: CirFolder + ?Sized>(
+    folder: &mut F,
+    arena: &mut CirArena,
+    slice: AsmOperandSlice,
+) -> AsmOperandSlice {
+    let mut rebuilt = None;
+    for i in 0..arena.get_asm_operands(slice).len() {
+        let old = arena.get_asm_operands(slice)[i].expr;
+        let mapped = folder.fold_expr(arena, old);
+        if old != mapped {
+            let operands = rebuilt.get_or_insert_with(|| arena.get_asm_operands(slice).to_vec());
+            operands[i].expr = mapped;
+        }
+    }
+    rebuilt.map_or(slice, |ops| arena.push_asm_operands(&ops))
 }
 
 fn fold_stmt_slice<F: CirFolder + ?Sized>(
@@ -357,6 +374,15 @@ pub fn walk_fold_expr<F: CirFolder + ?Sized>(
             lhs: folder.fold_expr(arena, lhs),
             rhs: folder.fold_expr(arena, rhs),
         },
+        CirExprKind::CudaLaunch {
+            callee,
+            config,
+            args,
+        } => CirExprKind::CudaLaunch {
+            callee: folder.fold_expr(arena, callee),
+            config: fold_expr_slice(folder, arena, config),
+            args: fold_expr_slice(folder, arena, args),
+        },
         CirExprKind::Call { callee, args } => CirExprKind::Call {
             callee: folder.fold_expr(arena, callee),
             args: fold_expr_slice(folder, arena, args),
@@ -465,7 +491,24 @@ pub fn walk_fold_stmt<F: CirFolder + ?Sized>(
 ) -> StmtId {
     let stmt = arena.stmt(id);
     let new_kind = match stmt.kind {
-        CirStmtKind::Break | CirStmtKind::Continue => return id,
+        CirStmtKind::Break | CirStmtKind::Continue | CirStmtKind::Goto { .. } => return id,
+        CirStmtKind::Label { label, body } => CirStmtKind::Label {
+            label,
+            body: folder.fold_stmt(arena, body),
+        },
+        CirStmtKind::InlineAsm {
+            template,
+            is_volatile,
+            outputs,
+            inputs,
+            clobbers,
+        } => CirStmtKind::InlineAsm {
+            template,
+            is_volatile,
+            clobbers,
+            outputs: fold_asm_operands(folder, arena, outputs),
+            inputs: fold_asm_operands(folder, arena, inputs),
+        },
         CirStmtKind::Scope { body, cleanups } => CirStmtKind::Scope {
             body: fold_stmt_slice(folder, arena, body),
             cleanups: fold_cleanup_slice(folder, arena, cleanups),
@@ -573,6 +616,46 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
     dst
 }
 
+/// Copy a CUDA partition with dense, independent IDs. A reference to any
+/// redeclaration resolves to the selected definition, even for recursive
+/// calls. Host roots are closed; device roots import dual-space helpers.
+pub(crate) fn extract_partition(
+    src: &CirArena,
+    roots: Vec<(DeclId, CirDecl)>,
+    canonical: &[DeclId],
+    follow_imports: bool,
+) -> Result<(CirArena, Vec<DeclId>), String> {
+    let mut dst = CirArena::new();
+    dst.next_tmp_id = src.next_tmp_id;
+    let mut originals: Vec<_> = roots.iter().map(|(id, _)| *id).collect();
+    let symbols: FxHashMap<_, _> = originals
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, DeclId(i as u32)))
+        .collect();
+    let decls: Vec<_> = roots.into_iter().map(|(_, d)| d).collect();
+    copy_declarations(
+        src,
+        &mut dst,
+        &decls,
+        Relocate::Extract {
+            symbols,
+            variables: FxHashMap::default(),
+            originals: &mut originals,
+            byte_origins: &mut Vec::new(),
+            follow_imports,
+            canonical,
+        },
+    );
+    if dst.decls.len() != originals.len() {
+        return Err(format!(
+            "host reference to device-only declaration {:?}",
+            originals[dst.decls.len()]
+        ));
+    }
+    Ok((dst, originals))
+}
+
 /// Share the exhaustive graph copier between compaction, extraction and
 /// merge. Stmt/expr IDs are always local; symbol and variable IDs depend
 /// on the boundary being crossed.
@@ -583,6 +666,8 @@ enum Relocate<'a> {
         symbols: FxHashMap<DeclId, DeclId>,
         originals: &'a mut Vec<DeclId>,
         byte_origins: &'a mut Vec<BytesId>,
+        follow_imports: bool,
+        canonical: &'a [DeclId],
     },
     Merge {
         var_offset: u32,
@@ -626,12 +711,18 @@ fn copy_declarations(
             match &mut self.relocation {
                 Relocate::Identity => id,
                 Relocate::Extract {
-                    symbols, originals, ..
-                } => *symbols.entry(id).or_insert_with(|| {
-                    let local = DeclId(originals.len() as u32);
-                    originals.push(id);
-                    local
-                }),
+                    symbols,
+                    originals,
+                    canonical,
+                    ..
+                } => {
+                    let id = canonical.get(id.0 as usize).copied().unwrap_or(id);
+                    *symbols.entry(id).or_insert_with(|| {
+                        let local = DeclId(originals.len() as u32);
+                        originals.push(id);
+                        local
+                    })
+                }
                 Relocate::Merge {
                     originals,
                     symbols,
@@ -680,7 +771,20 @@ fn copy_declarations(
                 return mapped;
             }
             let e = self.src.expr(id);
+            let partition = matches!(&self.relocation, Relocate::Extract { canonical, .. } if !canonical.is_empty());
             let kind = match e.kind {
+                // `sizeof(host_global)` in a kernel is not a device import.
+                // Typechecking has already recorded the unevaluated type.
+                CirExprKind::SizeOfExpr(inner)
+                    if partition && self.src.expr(inner).ty.is_known() =>
+                {
+                    CirExprKind::SizeOfType(self.src.expr(inner).ty)
+                }
+                CirExprKind::AlignOfExpr(inner)
+                    if partition && self.src.expr(inner).ty.is_known() =>
+                {
+                    CirExprKind::AlignOfType(self.src.expr(inner).ty)
+                }
                 CirExprKind::IntLit(v) => CirExprKind::IntLit(v),
                 CirExprKind::FloatLit(v) => CirExprKind::FloatLit(v),
                 CirExprKind::BoolLit(v) => CirExprKind::BoolLit(v),
@@ -719,6 +823,15 @@ fn copy_declarations(
                     op,
                     lhs: self.copy_expr(lhs),
                     rhs: self.copy_expr(rhs),
+                },
+                CirExprKind::CudaLaunch {
+                    callee,
+                    config,
+                    args,
+                } => CirExprKind::CudaLaunch {
+                    callee: self.copy_expr(callee),
+                    config: self.copy_expr_slice(config),
+                    args: self.copy_expr_slice(args),
                 },
                 CirExprKind::Call { callee, args } => {
                     let new_callee = self.copy_expr(callee);
@@ -867,12 +980,53 @@ fn copy_declarations(
             self.dst.push_stmt_slice(&copied)
         }
 
+        fn copy_asm_operands(&mut self, slice: AsmOperandSlice) -> AsmOperandSlice {
+            let ops: Vec<_> = self
+                .src
+                .get_asm_operands(slice)
+                .iter()
+                .map(|op| AsmOperand {
+                    constraint: self.dst.intern_str(self.src.get_str(op.constraint)),
+                    expr: self.copy_expr(op.expr),
+                })
+                .collect();
+            self.dst.push_asm_operands(&ops)
+        }
+
         fn copy_stmt(&mut self, id: StmtId) -> StmtId {
             if let Some(&mapped) = self.stmt_cache.get(&id) {
                 return mapped;
             }
             let s = self.src.stmt(id);
             let kind = match s.kind {
+                CirStmtKind::Label { label, body } => CirStmtKind::Label {
+                    label: self.dst.intern_str(self.src.get_str(label)),
+                    body: self.copy_stmt(body),
+                },
+                CirStmtKind::Goto { target } => CirStmtKind::Goto {
+                    target: self.dst.intern_str(self.src.get_str(target)),
+                },
+                CirStmtKind::InlineAsm {
+                    template,
+                    is_volatile,
+                    outputs,
+                    inputs,
+                    clobbers,
+                } => {
+                    let names: Vec<_> = self
+                        .src
+                        .get_str_slice(clobbers)
+                        .iter()
+                        .map(|&s| self.dst.intern_str(self.src.get_str(s)))
+                        .collect();
+                    CirStmtKind::InlineAsm {
+                        template: self.dst.intern_str(self.src.get_str(template)),
+                        is_volatile,
+                        outputs: self.copy_asm_operands(outputs),
+                        inputs: self.copy_asm_operands(inputs),
+                        clobbers: self.dst.push_str_slice(&names),
+                    }
+                }
                 CirStmtKind::Break => CirStmtKind::Break,
                 CirStmtKind::Continue => CirStmtKind::Continue,
                 CirStmtKind::Scope { body, cleanups } => {
@@ -991,7 +1145,25 @@ fn copy_declarations(
         byte_cache: FxHashMap::default(),
     };
 
-    for d in decls {
+    let mut index = 0;
+    loop {
+        // The extraction map is also a FIFO of newly discovered symbols.
+        // CUDA device roots follow this queue transitively; an isolated
+        // nanopass instead imports signatures only.
+        let d = if let Some(d) = decls.get(index) {
+            d
+        } else if let Relocate::Extract {
+            originals,
+            follow_imports: true,
+            ..
+        } = &comp.relocation
+            && let Some(&next) = originals.get(index)
+        {
+            src.decl(next)
+        } else {
+            break;
+        };
+        index += 1;
         let mut decl = copy_header(src, comp.dst, d);
         match (&mut decl, d) {
             (
@@ -1103,7 +1275,10 @@ pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId)
         CirExprKind::Unary { op, operand } => {
             op.is_inc_dec() || expr_has_side_effects(arena, types, operand)
         }
-        CirExprKind::Assign { .. } | CirExprKind::Call { .. } | CirExprKind::VaArg { .. } => true,
+        CirExprKind::Assign { .. }
+        | CirExprKind::Call { .. }
+        | CirExprKind::CudaLaunch { .. }
+        | CirExprKind::VaArg { .. } => true,
         CirExprKind::MemberAccess { base, .. } | CirExprKind::BitfieldAccess { base, .. } => {
             expr_has_side_effects(arena, types, base)
         }
@@ -1208,7 +1383,11 @@ pub fn stmt_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: StmtId)
                         .any(|&s| stmt_has_side_effects(arena, types, s))
                 })
         }
-        CirStmtKind::Return(_)
+        // Even an empty label is a potential entry point from another subtree.
+        CirStmtKind::Label { .. }
+        | CirStmtKind::Goto { .. }
+        | CirStmtKind::InlineAsm { .. }
+        | CirStmtKind::Return(_)
         | CirStmtKind::Break
         | CirStmtKind::Continue
         | CirStmtKind::TryCatch { .. }

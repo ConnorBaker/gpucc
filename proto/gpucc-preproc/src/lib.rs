@@ -25,6 +25,8 @@
 //!    [`LangMode`] (`C11`, `C23`, `Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`) predefined LP64 &
 //!    CUDA macros, with the CUDA toolkit version and GNU / strict-ISO dialect set through
 //!    [`PredefOptions`].
+//! 6. [`norm`]: Direct GNU token normalization into padded [`NormalizedSourceBuffer`]s and
+//!    byte-offset source maps for GPU parse waves.
 
 #![forbid(unsafe_code)]
 
@@ -33,7 +35,13 @@ pub mod cond_dyck;
 pub mod expr_eval;
 pub mod include_cache;
 pub mod macro_expand;
+pub mod norm;
 pub mod predefs;
+
+pub use norm::{
+    ByteSourceMap, NormalizedSourceBuffer, normalize_preprocessed_text, normalize_token_stream,
+    normalize_tokens,
+};
 
 pub use builtin_headers::{
     BUILTIN_HEADER_NAMES, BUILTIN_RESOURCE_DIR, lookup_builtin_header, lookup_builtin_virtual_path,
@@ -49,6 +57,7 @@ pub use expr_eval::{
     has_gnu_attribute_value, is_known_builtin, is_known_gnu_attribute, parse_char_literal,
     parse_int_literal,
 };
+pub use gpucc_driver::{ContentDigest128, ContentHashedVfs};
 pub use include_cache::{
     BatchTuJob, BatchTuSource, CachedHeaderUnit, CliMacroOp, HeaderCache, HeaderCacheStats,
     IncludedHeader, MAX_INCLUDE_DEPTH, PreprocConfig, PreprocOutput, PreprocTokenStream,
@@ -62,10 +71,9 @@ pub use macro_expand::{
     lex_tokens_from_str, make_c_string_literal, parse_cli_define, render_tokens_to_text,
     slice_logical_items, stringify_tokens, tokens_would_fuse,
 };
-pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use predefs::{
     DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, UtcCivilTimestamp,
     build_predefined_macros, build_predefined_macros_with, normalize_cuda_arch_value,
     resolve_source_date_epoch,
 };
-pub use gpucc_driver::{ContentDigest128, ContentHashedVfs};
+pub use rustc_hash::{FxHashMap, FxHashSet};

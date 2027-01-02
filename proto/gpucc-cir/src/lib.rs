@@ -11,6 +11,7 @@
 //! - [`dialect`]: Zero-`Box` flat unboxed arena [`CirArena`] (`ExprId(u32)`, `StmtId(u32)`,
 //!   `DeclId(u32)`) preserving explicit casts, structured control flow, and unified RAII /
 //!   `__attribute__((cleanup))` / EH landing-pad scopes.
+//! - [`cuda_outline`]: Typed single-source host/device partitioning and cudart synthesis.
 //! - [`const_eval`]: Direct checked constant evaluation and relocatable initializer bytes.
 //! - [`nanopass`]: Zero-copy subtree-sharing [`CirFolder`] & [`CirMapper`] catamorphism / rewrite
 //!   combinators, plus [`ConstFoldPass`], [`DesugarCompoundOpPass`], [`DesugarBitfieldPass`],
@@ -25,6 +26,7 @@
 pub mod abi;
 pub mod bidir;
 pub mod const_eval;
+pub mod cuda_outline;
 pub mod dialect;
 pub mod nanopass;
 pub mod types;
@@ -37,12 +39,15 @@ pub use bidir::{EvalMode, TypeChecker, TypeError};
 pub use const_eval::{
     CirConstError, CirConstEval, CirConstReloc, CirConstVal, CirRelocTarget, CirStaticInit,
 };
+pub use cuda_outline::{
+    CudaOutline, CudaOutlineConfig, deterministic_cuda_module_id, outline_cuda_module,
+};
 pub use dialect::{
-    ArgSlice, AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena,
-    CirDecl, CirExpr, CirExprKind, CirModule, CirStmt, CirStmtKind, CirVar, CleanupAction,
-    CleanupSlice, DeclId, ExecSpace, ExprId, ExprSlice, InitDesignator, InitElem, InitElemSlice,
-    Linkage, ShuffleMaskSlice, Span, StmtId, StmtSlice, StrId, SwitchCase, SwitchCaseSlice,
-    UnaryOp, ValueCat, VarId,
+    ArgSlice, AsmOperand, AsmOperandSlice, AssignOp, BinOp, BuiltinId, BytesId, CastKind,
+    CatchClause, CatchSlice, CirArena, CirDecl, CirExpr, CirExprKind, CirModule, CirStmt,
+    CirStmtKind, CirVar, CleanupAction, CleanupSlice, CudaAxis, DeclId, ExecSpace, ExprId,
+    ExprSlice, InitDesignator, InitElem, InitElemSlice, Linkage, ShuffleMaskSlice, Span, StmtId,
+    StmtSlice, StrId, StrSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
 };
 pub use nanopass::{
     CirFolder, CirMapper, ConstFoldPass, DesugarBitfieldPass, DesugarCompoundOpPass,
