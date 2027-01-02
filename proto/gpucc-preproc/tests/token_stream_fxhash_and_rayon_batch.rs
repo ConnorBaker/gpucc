@@ -955,6 +955,118 @@ fn cold_lex_splices_at_scan_boundaries_and_utf8_byte_columns() {
     );
 }
 
+// Check the contiguous token and both splice forms after every byte of `head`.
+// Keep the quoted body in `tail`: splices *inside* a raw string are not removed.
+fn check_token_splices(head: &str, tail: &str, kind: fn(String) -> PpTokenKind) {
+    let expected = PpToken::new_at(kind(format!("{head}{tail}")), true, false, 1, 3);
+    let check = |src: &str, line, col| {
+        let semi = PpToken::new_at(PpTokenKind::Punct(";".into()), false, false, line, col);
+        assert_eq!(
+            gpucc_preproc::lex_tokens_from_str(src, "edges.hpp").unwrap(),
+            [expected.clone(), semi],
+            "{src:?}"
+        );
+    };
+    check(
+        &format!(" \t{head}{tail};"),
+        1,
+        3 + (head.len() + tail.len()) as u32,
+    );
+    for split in 1..=head.len() {
+        let (left, right) = head.split_at(split);
+        for splice in ["\\\n", "\\\r\n"] {
+            check(
+                &format!(" \t{left}{splice}{right}{tail};"),
+                2,
+                1 + (right.len() + tail.len()) as u32,
+            );
+        }
+    }
+}
+
+#[test]
+fn cold_lex_literal_prefixes_take_priority_over_identifiers() {
+    use PpTokenKind::{CharLit, StringLit};
+
+    // C++20 includes all these prefixes (raw strings are C++ only, u8 character
+    // literals start with C++17 / C23). The snippet lexer has no dialect argument.
+    for prefix in ["L", "u", "U", "u8"] {
+        check_token_splices(prefix, "\"hi\"", StringLit);
+        check_token_splices(prefix, "'a'", CharLit);
+    }
+    for prefix in ["R", "LR", "uR", "UR", "u8R"] {
+        check_token_splices(prefix, "\"d(abc)d\"", StringLit);
+    }
+}
+
+#[test]
+fn cold_lex_pp_number_signs_and_separator_boundaries() {
+    use PpTokenKind::{PpNumber, Punct};
+
+    // C11 6.4.8: e/E/p/P + sign does not depend on the eventual literal radix.
+    for number in [
+        "1e+5",
+        "1e-5",
+        "1E+5",
+        "0x1p+3",
+        "0x1p-3",
+        "0x1P-3",
+        "0x1e+2",
+        "1'000'000",
+        "1'000e-3",
+        "123456",
+        ".25e-2",
+    ] {
+        check_token_splices(number, "", PpNumber);
+    }
+    assert_eq!(
+        gpucc_preproc::lex_tokens_from_str("1+2", "sum.c").unwrap(),
+        [
+            PpToken::new_at(PpNumber("1".into()), false, false, 1, 1),
+            PpToken::new_at(Punct("+".into()), false, false, 1, 2),
+            PpToken::new_at(PpNumber("2".into()), false, false, 1, 3),
+        ]
+    );
+    // The malformed quote(s) cannot extend the pp-number. Do not require a
+    // particular recovery token kind for an invalid character literal.
+    for src in ["1'", "1''2"] {
+        let tokens = gpucc_preproc::lex_tokens_from_str(src, "invalid.cpp").unwrap();
+        assert_eq!(tokens[0].kind, PpNumber("1".into()), "{src:?}");
+        assert_eq!(tokens[1].col, 2);
+        assert_eq!(
+            tokens[1..]
+                .iter()
+                .map(PpToken::spelling)
+                .collect::<String>(),
+            &src[1..]
+        );
+    }
+}
+
+#[test]
+fn cold_lex_comment_continuations_and_physical_byte_columns() {
+    use PpTokenKind::Ident;
+
+    let src = concat!(
+        " \t  a// comment \\\n",
+        " next_line_still_in_comment\n",
+        " \tb/* multi\n",
+        "line */c \t  d// comment \\\r\n",
+        " next_line_still_in_comment\r\n",
+        "\t  e// comment",
+    );
+    assert_eq!(
+        gpucc_preproc::lex_tokens_from_str(src, "trivia.c").unwrap(),
+        [
+            PpToken::new_at(Ident("a".into()), true, false, 1, 5),
+            PpToken::new_at(Ident("b".into()), true, true, 3, 3),
+            PpToken::new_at(Ident("c".into()), true, false, 4, 8),
+            PpToken::new_at(Ident("d".into()), true, false, 4, 13),
+            PpToken::new_at(Ident("e".into()), true, true, 6, 4),
+        ]
+    );
+}
+
 #[test]
 fn cached_cxx17_template_header_token_equivalence_and_throughput() {
     use std::fmt::Write;
@@ -1099,6 +1211,22 @@ fn assert_iso_expansion(src: &str, expected: &str) {
         let stream = pp.preprocess_tokens_str(src, Path::new("/test.c")).unwrap();
         assert_eq!(stream.render_text(), expected, "{lang:?}");
     }
+}
+
+#[test]
+fn only_standalone_identifiers_expand_at_phase_three_boundaries() {
+    // Macro expansion distinguishes a single pp-token from adjacent tokens
+    // that might otherwise have identical spellings under `-E -P`.
+    let src = concat!(
+        "#define u8 expanded\n#define L expanded\n",
+        "#define X 42 // comment \\\r\n#error ignored\r\n",
+        "u8\\\n\"hi\" L\\\r\n'a' u8 \"hi\" L/**/'a'\n",
+        "1e+X 1e-X 0x1p+X 0x1p-X 0x1e+X 1+X\n",
+    );
+    assert_iso_expansion(
+        src,
+        "u8\"hi\" L'a' expanded \"hi\" expanded 'a'\n1e+X 1e-X 0x1p+X 0x1p-X 0x1e+X 1+42\n",
+    );
 }
 
 #[test]
