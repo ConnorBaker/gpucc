@@ -697,14 +697,35 @@ int main(void) {{
         ],
     );
 
-    // Passing a struct wrapping a 128-bit SIMD vector (`HVA` / SysV `(SSE, SSEUP)`) or extracting
-    // an over-aligned aggregate via `va_arg` must be rejected cleanly rather than miscompiled.
+    // A one-Q wrapper uses one SIMD register on both ABIs (SSE + SSEUP on SysV).
+    let wrap = "typedef float v4sf __attribute__((vector_size(16))); struct WrapVec { v4sf v; };";
+    differential_vs_gcc_o2(
+        "trap1_wrap_vec",
+        &format!(r#"{wrap}
+            float f(struct WrapVec w) {{ return w.v[0]; }}
+            struct WrapVec add(struct WrapVec a, struct WrapVec b) {{ a.v = a.v + b.v; return a; }}
+        "#),
+        &format!(r#"{wrap}
+            int printf(const char *, ...);
+            float f(struct WrapVec);
+            struct WrapVec add(struct WrapVec, struct WrapVec);
+            int main(void) {{
+                struct WrapVec a = {{ {{1, 2, 3, 4}} }}, b = {{ {{-5, 6, -7, 8}} }};
+                struct WrapVec s = add(a, b);
+                printf("wrap %.1f %.1f %.1f %.1f\n", f(s), s.v[1], s.v[2], s.v[3]);
+                return 0;
+            }}
+        "#),
+        &["wrap -4.0 8.0 -4.0 12.0"],
+    );
+
+    // Non-homogeneous vector records and over-aligned non-HVA va_arg remain unsupported.
     for arch in [TargetArch::AArch64, TargetArch::X86_64] {
         must_reject(
-            "struct wrapping 128-bit SIMD vector by value",
+            "mixed scalar and SIMD vector struct by value",
             "typedef float v4sf __attribute__((vector_size(16)));\n\
-             struct WrapVec { v4sf v; };\n\
-             float f(struct WrapVec w) { return w.v[0]; }\n",
+             struct MixedVec { int tag; v4sf v; };\n\
+             float f(struct MixedVec w) { return w.v[0]; }\n",
             arch,
         );
         must_reject(

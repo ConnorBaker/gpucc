@@ -4323,18 +4323,8 @@ pub(crate) fn infer_const_sizeof_expr_type(
             }
         }
         ExprNodeKind::Binary(bop) => {
-            if matches!(
-                bop,
-                BinExprOp::Lt | BinExprOp::Le | BinExprOp::Gt | BinExprOp::Ge
-            ) {
-                for child in [tree.left[node as usize], tree.right[node as usize]] {
-                    let ty = infer_const_sizeof_expr_type(
-                        src, tokens, dyck, tree, child, types, sym_ty,
-                    )?;
-                    if types.complex_elem(ty).is_some() {
-                        return Err(format!("invalid operator `{bop:?}` on _Complex operands"));
-                    }
-                }
+            if matches!(bop, BinExprOp::LogAnd | BinExprOp::LogOr) {
+                return Ok(HirTypeTable::I32);
             }
             if matches!(
                 bop,
@@ -4344,9 +4334,24 @@ pub(crate) fn infer_const_sizeof_expr_type(
                     | BinExprOp::Le
                     | BinExprOp::Gt
                     | BinExprOp::Ge
-                    | BinExprOp::LogAnd
-                    | BinExprOp::LogOr
             ) {
+                for child in [tree.left[node as usize], tree.right[node as usize]] {
+                    let ty = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, child, types, sym_ty,
+                    )?;
+                    if types.complex_elem(ty).is_some()
+                        && !matches!(bop, BinExprOp::Eq | BinExprOp::Ne)
+                    {
+                        return Err(format!("invalid operator `{bop:?}` on _Complex operands"));
+                    }
+                    if let HirType::Vector { lanes, .. } = *types.get(ty)
+                        && !types.is_long_double(ty)
+                        && let Some(kind) = crate::simd::simd_lane_kind(ty, types)
+                    {
+                        let elem = crate::simd::elem_type_id(kind.mask_lane_kind());
+                        return Ok(types.intern_vector(elem, lanes));
+                    }
+                }
                 return Ok(HirTypeTable::I32);
             }
             let lt_raw = infer_const_sizeof_expr_type(
@@ -4412,6 +4417,24 @@ pub(crate) fn infer_const_sizeof_expr_type(
         ExprNodeKind::Call => {
             let callee = tree.left[node as usize];
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
+                if let Some(suffix) = fname.strip_prefix("__gpucc_v128_") {
+                    if let Some(kind) = suffix
+                        .strip_prefix("splat_")
+                        .or_else(|| suffix.strip_prefix("loadu_"))
+                    {
+                        return crate::simd::builtin_vector_type(kind, types);
+                    }
+                    if matches!(suffix, "get_lane" | "set_lane" | "ext_bytes")
+                        && let Some(&arg) = tree.collect_call_args(node).first()
+                    {
+                        let ty = infer_const_sizeof_expr_type(
+                            src, tokens, dyck, tree, arg, types, sym_ty,
+                        )?;
+                        if let HirType::Vector { elem, .. } = *types.get(ty) {
+                            return Ok(if suffix == "get_lane" { elem } else { ty });
+                        }
+                    }
+                }
                 if fname == "__builtin_tgmath"
                     && let Some((name, arg)) = complex_tgmath(tree, &tree.collect_call_args(node))
                 {
@@ -6523,9 +6546,9 @@ fn const_long_pair(
     use crate::expr_ansv::{
         ImaginaryLit, LongDoubleLitVal, f128_bits_from_f64, f128_bits_from_int,
     };
-    let sign = 1u128 << if types.char_is_unsigned { 127 } else { 79 };
+    let sign = 1u128 << if types.is_aapcs64() { 127 } else { 79 };
     let wide = |v: LongDoubleLitVal| {
-        if types.char_is_unsigned {
+        if types.is_aapcs64() {
             v.binary128
         } else {
             v.x87.bits()
@@ -6534,7 +6557,7 @@ fn const_long_pair(
     // Binary128 and x87 have the same exponent bias. Every double or 64-bit
     // integer fits exactly, so rebiasing and rounding are unnecessary.
     let bits = |v: u128| {
-        if types.char_is_unsigned {
+        if types.is_aapcs64() {
             return v;
         }
         let exp = v >> 112;
@@ -6893,12 +6916,22 @@ fn pack_const_initializer(
             Ok(())
         }
         HirType::Vector { elem, lanes } => {
+            // An aggregate's `{0}` can reach a vector by brace elision.
+            if end == start + 1 && tokens.text(src, start) == "0" {
+                buf[byte_off..byte_off + types.size_of(ty) as usize].fill(0);
+                return Ok(());
+            }
             if tokens.kinds[start] != TokKind::LBrace {
                 return Err("vector global initializer must be `{...}`".to_string());
             }
             let items = split_brace_init_items(tokens, dyck, start);
+            if items.len() > lanes as usize {
+                return Err(format!(
+                    "too many elements in {lanes}-lane vector initializer"
+                ));
+            }
             let elem_sz = types.size_of(elem) as usize;
-            for (idx, &(is, ie)) in items.iter().take(lanes as usize).enumerate() {
+            for (idx, &(is, ie)) in items.iter().enumerate() {
                 pack_const_initializer(
                     src,
                     tokens,

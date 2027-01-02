@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! 128-Bit SIMD Vector IR (`V128`), GNU `vector_size(16)` Attribute Parser,
+//! 64- and 128-bit SIMD vectors, GNU `vector_size` attribute parser,
 //! Vector Operator Typechecking, and Polymorphic NEON / SSE2 / SSE4.1 Builtin Lowering.
 //!
 //! Preserves the strict `size_of::<MirInst>() == 16` columnar invariant by packing
@@ -49,17 +49,19 @@ pub fn validate_alignment_value(val: i128) -> Result<Option<u32>, String> {
 }
 
 fn from_elem_and_lanes(elem: TypeId, lanes: u8, types: &HirTypeTable) -> Option<SimdLaneKind> {
+    // The SIMD opcode describes the physical Q register, not the logical
+    // vector width. D vectors use half as many lanes of exactly the same kind.
     match (types.get(elem), lanes) {
-        (HirType::I8, 16) => Some(SimdLaneKind::I8x16),
-        (HirType::U8 | HirType::Bool, 16) => Some(SimdLaneKind::U8x16),
-        (HirType::I16, 8) => Some(SimdLaneKind::I16x8),
-        (HirType::U16, 8) => Some(SimdLaneKind::U16x8),
-        (HirType::I32, 4) => Some(SimdLaneKind::I32x4),
-        (HirType::U32, 4) => Some(SimdLaneKind::U32x4),
-        (HirType::I64, 2) => Some(SimdLaneKind::I64x2),
-        (HirType::U64, 2) => Some(SimdLaneKind::U64x2),
-        (HirType::F32, 4) => Some(SimdLaneKind::F32x4),
-        (HirType::F64, 2) => Some(SimdLaneKind::F64x2),
+        (HirType::I8, 8 | 16) => Some(SimdLaneKind::I8x16),
+        (HirType::U8 | HirType::Bool, 8 | 16) => Some(SimdLaneKind::U8x16),
+        (HirType::I16, 4 | 8) => Some(SimdLaneKind::I16x8),
+        (HirType::U16, 4 | 8) => Some(SimdLaneKind::U16x8),
+        (HirType::I32, 2 | 4) => Some(SimdLaneKind::I32x4),
+        (HirType::U32, 2 | 4) => Some(SimdLaneKind::U32x4),
+        (HirType::I64, 1 | 2) => Some(SimdLaneKind::I64x2),
+        (HirType::U64, 1 | 2) => Some(SimdLaneKind::U64x2),
+        (HirType::F32, 2 | 4) => Some(SimdLaneKind::F32x4),
+        (HirType::F64, 1 | 2) => Some(SimdLaneKind::F64x2),
         _ => None,
     }
 }
@@ -126,6 +128,13 @@ pub enum HirSimdOp {
         rhs: HirOpId,
         kind: SimdLaneKind,
     },
+    /// Expanding into a HIR div/mul/sub tree would evaluate each operand
+    /// twice. Keep both values until MIR lowering, including for D vectors.
+    Remainder {
+        lhs: HirOpId,
+        rhs: HirOpId,
+        kind: SimdLaneKind,
+    },
     Shuffle32 {
         lhs: HirOpId,
         rhs: HirOpId,
@@ -146,7 +155,7 @@ pub enum HirSimdOp {
 }
 
 // ============================================================================
-// GNU `__attribute__((vector_size(16)))` & `__extension__` Token Handling
+// GNU `__attribute__((vector_size(N)))` & `__extension__` Token Handling
 // ============================================================================
 
 /// If `tokens[idx]` begins `__attribute__((...))` or `__attribute((...))`, return the token index
@@ -598,9 +607,9 @@ pub fn extract_vector_size_from_attr(
             let arg_lp = k + 1;
             let arg_rp = dyck.match_idx[arg_lp] as usize;
             let bytes = eval_const_int_tokens(src, tokens, dyck, arg_lp + 1, arg_rp, types)?;
-            if bytes != 16 {
+            if !matches!(bytes, 8 | 16) {
                 return Err(format!(
-                    "unsupported `vector_size({bytes})` (only 128-bit `vector_size(16)` is supported)"
+                    "unsupported `vector_size({bytes})` (expected 8 or 16 bytes)"
                 ));
             }
             vec_bytes = Some(bytes as u32);
@@ -615,7 +624,7 @@ pub fn extract_vector_size_from_attr(
 /// Scan `tokens[start..end]` for GNU `__attribute__((...))`, C23 `[[...]]`, C11 `_Alignas(...)`,
 /// and `__extension__`.
 /// Fast path (`O(N)`, zero allocations): returns `Ok((None, None))` when none appear.
-/// When present, evaluates any `vector_size(16)` attribute and returns a stripped
+/// When present, evaluates any `vector_size(N)` attribute and returns a stripped
 /// `(TokTable, DyckTree)` over the remaining tokens.
 pub fn scan_and_strip_gnu_attributes(
     src: &str,
@@ -689,9 +698,9 @@ pub fn apply_vector_size_to_type(
     vec_bytes: u32,
     types: &mut HirTypeTable,
 ) -> Result<TypeId, String> {
-    if vec_bytes != 16 {
+    if !matches!(vec_bytes, 8 | 16) {
         return Err(format!(
-            "unsupported `vector_size({vec_bytes})` (expected 16 bytes)"
+            "unsupported `vector_size({vec_bytes})` (expected 8 or 16 bytes)"
         ));
     }
     // Support `typedef float arr_of_vec[4] __attribute__((vector_size(16)))` or scalar `elem`:
@@ -790,7 +799,7 @@ pub fn lower_vector_binary_op(
                     types.mangle_name(rty)
                 ));
             }
-            // Bitwise ops allow mixing signed/unsigned integer vectors of equal 16-byte width;
+            // Bitwise ops allow mixing signed/unsigned integer vectors of equal width;
             // arithmetic/comparisons require identical lane count (or bitwise cast).
             if lk != rk
                 && !matches!(
@@ -900,33 +909,8 @@ pub fn lower_vector_binary_op(
             if kind.is_float() {
                 return Err("cannot apply `%` modulo to floating-point SIMD vector".to_string());
             }
-            let div_id = HirOpId(ops.len() as u32);
-            ops.push(HirOp {
-                kind: HirOpKind::Simd(HirSimdOp::Binary {
-                    op: SimdBinOp::Div,
-                    lhs,
-                    rhs,
-                    kind,
-                }),
-                ty: vec_ty,
-            });
-            let mul_id = HirOpId(ops.len() as u32);
-            ops.push(HirOp {
-                kind: HirOpKind::Simd(HirSimdOp::Binary {
-                    op: SimdBinOp::Mul,
-                    lhs: div_id,
-                    rhs,
-                    kind,
-                }),
-                ty: vec_ty,
-            });
             Ok((
-                HirOpKind::Simd(HirSimdOp::Binary {
-                    op: SimdBinOp::Sub,
-                    lhs,
-                    rhs: mul_id,
-                    kind,
-                }),
+                HirOpKind::Simd(HirSimdOp::Remainder { lhs, rhs, kind }),
                 vec_ty,
             ))
         }
@@ -987,7 +971,7 @@ pub fn lower_vector_binary_op(
         }
         HirBinOp::Eq | HirBinOp::Ne | HirBinOp::Lt | HirBinOp::Le | HirBinOp::Gt | HirBinOp::Ge => {
             let mask_kind = kind.mask_lane_kind();
-            let mask_ty = intern_hir_type(mask_kind, types);
+            let mask_ty = types.intern_vector(elem_type_id(mask_kind), vector_lanes(vec_ty, types));
             let (cmp_op, eff_lhs, eff_rhs) = match hir_op {
                 HirBinOp::Eq => (SimdBinOp::CmpEq, lhs, rhs),
                 HirBinOp::Ne => (SimdBinOp::CmpNe, lhs, rhs),
@@ -1012,7 +996,14 @@ pub fn lower_vector_binary_op(
     }
 }
 
-/// Pack a list of scalar lane `HirOpId`s (`0..=lanes`) into a 128-bit `HirType::Vector` value,
+fn vector_lanes(ty: TypeId, types: &HirTypeTable) -> u8 {
+    let HirType::Vector { lanes, .. } = *types.get(ty) else {
+        unreachable!("validated SIMD operand")
+    };
+    lanes
+}
+
+/// Pack a list of scalar lane `HirOpId`s (`0..=lanes`) into a `HirType::Vector` value,
 /// zero-filling omitted trailing lanes per C99 / GCC vector initializer rules.
 pub fn build_vector_from_elements(
     vec_ty: TypeId,
@@ -1022,9 +1013,14 @@ pub fn build_vector_from_elements(
     mut coerce_fn: impl FnMut(&mut Vec<HirOp>, &mut HirTypeTable, HirOpId, TypeId) -> HirOpId,
 ) -> Result<HirOpId, String> {
     let kind = simd_lane_kind(vec_ty, types)
-        .ok_or_else(|| "expected 128-bit vector type in vector initializer".to_string())?;
+        .ok_or_else(|| "expected vector type in vector initializer".to_string())?;
     let elem_ty = elem_type_id(kind);
-    let lanes = kind.lanes() as usize;
+    let lanes = vector_lanes(vec_ty, types) as usize;
+    if elem_ops.len() > lanes {
+        return Err(format!(
+            "too many elements in {lanes}-lane vector initializer"
+        ));
+    }
 
     let push = |ops: &mut Vec<HirOp>, k: HirOpKind, t: TypeId| -> HirOpId {
         let id = HirOpId(ops.len() as u32);
@@ -1104,23 +1100,27 @@ pub fn try_lower_simd_builtin_call(
 
     // 1. Clang/GCC `__builtin_shufflevector(v1, v2, idx0, idx1, ...)`
     if name == "__builtin_shufflevector" {
-        if args.len() < 4 {
-            return Err("__builtin_shufflevector requires at least 2 vectors and 2 indices".to_string());
+        if args.len() < 3 {
+            return Err(
+                "__builtin_shufflevector requires 2 vectors and at least one index".to_string(),
+            );
         }
         let v1 = args[0];
         let v2 = args[1];
         let v1_ty = ops[v1.0 as usize].ty;
         let v2_ty = ops[v2.0 as usize].ty;
         let kind = simd_lane_kind(v1_ty, types)
-            .ok_or_else(|| "__builtin_shufflevector first argument must be a 128-bit vector".to_string())?;
-        let kind2 = simd_lane_kind(v2_ty, types)
-            .ok_or_else(|| "__builtin_shufflevector second argument must be a 128-bit vector".to_string())?;
-        if kind != kind2 {
+            .ok_or_else(|| "__builtin_shufflevector first argument must be a vector".to_string())?;
+        let kind2 = simd_lane_kind(v2_ty, types).ok_or_else(|| {
+            "__builtin_shufflevector second argument must be a vector".to_string()
+        })?;
+        if kind != kind2 || types.size_of(v1_ty) != types.size_of(v2_ty) {
             return Err(format!(
                 "__builtin_shufflevector vector arguments must have identical type (`{kind:?}` vs `{kind2:?}`)"
             ));
         }
-        let n_lanes = kind.lanes() as usize;
+        let n_lanes = vector_lanes(v1_ty, types) as usize;
+        let full_width = types.size_of(v1_ty) == 16;
         if args.len() != 2 + n_lanes {
             return Err(format!(
                 "__builtin_shufflevector on {n_lanes}-lane vector expects {n_lanes} mask indices, got {}",
@@ -1140,7 +1140,7 @@ pub fn try_lower_simd_builtin_call(
             let norm = if raw < 0 { 0u8 } else { raw as u8 };
             indices.push(norm);
         }
-        if n_lanes == 4 {
+        if full_width && n_lanes == 4 {
             return Ok(Some(push(
                 ops,
                 HirOpKind::Simd(HirSimdOp::Shuffle32 {
@@ -1151,7 +1151,7 @@ pub fn try_lower_simd_builtin_call(
                 v1_ty,
             )));
         }
-        if n_lanes == 2 {
+        if full_width && n_lanes == 2 {
             let m0 = indices[0] * 2;
             let m2 = indices[1] * 2;
             return Ok(Some(push(
@@ -1183,7 +1183,7 @@ pub fn try_lower_simd_builtin_call(
                 v1_ty,
             )));
         }
-        // General 8-lane (`16b`x8) or 16-lane (`8b`x16) shuffle via lane extract + insert.
+        // General shuffle, including D vectors, via lane extract + insert.
         let elem_ty = elem_type_id(kind);
         let mut acc = push(ops, HirOpKind::Simd(HirSimdOp::Zero), v1_ty);
         for (dst_lane, &src_idx) in indices.iter().enumerate() {
@@ -1223,6 +1223,43 @@ pub fn try_lower_simd_builtin_call(
 
     let suffix = &name["__gpucc_v128_".len()..];
 
+    // Width-changing bit operations: only read the low two words of each
+    // D operand; the high half of an incoming ABI register is unspecified.
+    if matches!(suffix, "low" | "high" | "combine") {
+        let combine = suffix == "combine";
+        let (arity, bytes) = if combine { (2, 8) } else { (1, 16) };
+        if args.len() != arity {
+            return Err(format!("wrong number of arguments to `{name}`"));
+        }
+        let ty = ops[args[0].0 as usize].ty;
+        let kind = expect_vec_kind(name, ty, types)?;
+        if types.size_of(ty) != bytes || (combine && ops[args[1].0 as usize].ty != ty) {
+            return Err(format!("incorrect vector width or type in `{name}`"));
+        }
+        if combine {
+            let dst = intern_hir_type(kind, types);
+            return Ok(Some(push(
+                ops,
+                HirOpKind::Simd(HirSimdOp::Shuffle32 {
+                    lhs: args[0],
+                    rhs: args[1],
+                    lanes: [0, 1, 4, 5],
+                }),
+                dst,
+            )));
+        }
+        let dst = types.intern_vector(elem_type_id(kind), kind.lanes() / 2);
+        return Ok(Some(push(
+            ops,
+            HirOpKind::Simd(HirSimdOp::ExtractLane {
+                vec: args[0],
+                lane: u8::from(suffix == "high"),
+                kind: SimdLaneKind::F64x2,
+            }),
+            dst,
+        )));
+    }
+
     // 2. Zero vectors: `__gpucc_v128_zero_{f32,f64,i64}`
     if let Some(z_suf) = suffix.strip_prefix("zero_") {
         let kind = parse_lane_suffix(z_suf)?;
@@ -1235,8 +1272,8 @@ pub fn try_lower_simd_builtin_call(
         if args.len() != 1 {
             return Err(format!("{name} expects 1 argument"));
         }
-        let kind = parse_lane_suffix(s_suf)?;
-        let vty = intern_hir_type(kind, types);
+        let vty = builtin_vector_type(s_suf, types)?;
+        let kind = expect_vec_kind(name, vty, types)?;
         let sc = coerce_fn(ops, types, args[0], elem_type_id(kind));
         return Ok(Some(push(
             ops,
@@ -1250,8 +1287,7 @@ pub fn try_lower_simd_builtin_call(
         if args.len() != 1 {
             return Err(format!("{name} expects 1 pointer argument"));
         }
-        let kind = parse_lane_suffix(l_suf)?;
-        let vty = intern_hir_type(kind, types);
+        let vty = builtin_vector_type(l_suf, types)?;
         let ptr_vty = types.intern_ptr(vty);
         let cast_ptr = coerce_fn(ops, types, args[0], ptr_vty);
         return Ok(Some(push(
@@ -1272,7 +1308,7 @@ pub fn try_lower_simd_builtin_call(
             let vec_op = args[1];
             let vty = ops[vec_op.0 as usize].ty;
             if simd_lane_kind(vty, types).is_none() {
-                return Err("__gpucc_v128_storeu second argument must be a 128-bit vector".to_string());
+                return Err("__gpucc_v128_storeu second argument must be a vector".to_string());
             }
             let ptr_vty = types.intern_ptr(vty);
             let cast_ptr = coerce_fn(ops, types, args[0], ptr_vty);
@@ -1291,7 +1327,7 @@ pub fn try_lower_simd_builtin_call(
             }
             let vty = ops[args[0].0 as usize].ty;
             let kind = expect_vec_kind(name, vty, types)?;
-            let lane = expect_lane_imm(name, ops, args[1], kind.lanes())?;
+            let lane = expect_lane_imm(name, ops, args[1], vector_lanes(vty, types))?;
             Ok(Some(push(
                 ops,
                 HirOpKind::Simd(HirSimdOp::ExtractLane {
@@ -1308,7 +1344,7 @@ pub fn try_lower_simd_builtin_call(
             }
             let vty = ops[args[0].0 as usize].ty;
             let kind = expect_vec_kind(name, vty, types)?;
-            let lane = expect_lane_imm(name, ops, args[2], kind.lanes())?;
+            let lane = expect_lane_imm(name, ops, args[2], vector_lanes(vty, types))?;
             let sc = coerce_fn(ops, types, args[1], elem_type_id(kind));
             Ok(Some(push(
                 ops,
@@ -1374,8 +1410,13 @@ pub fn try_lower_simd_builtin_call(
             let _ = expect_vec_kind(name, vty, types)?;
             let boff = eval_const_hir_int(ops, args[2])
                 .ok_or_else(|| "vextq immediate must be an integer constant".to_string())?;
-            if !(0..=16).contains(&boff) {
-                return Err(format!("vextq byte offset {boff} out of range 0..=16"));
+            let bytes = i64::from(types.size_of(vty));
+            if !(0..=bytes).contains(&boff)
+                || types.size_of(ops[args[1].0 as usize].ty) != bytes as u32
+            {
+                return Err(format!(
+                    "vext byte offset {boff} out of range or mismatched vector width"
+                ));
             }
             Ok(Some(push(
                 ops,
@@ -1531,7 +1572,11 @@ pub fn try_lower_simd_builtin_call(
                 "cvt_f32_s32" => (SimdUnaryOp::CvtF32ToS32, SimdLaneKind::F32x4, SimdLaneKind::I32x4),
                 _ => (SimdUnaryOp::CvtF32ToU32, SimdLaneKind::F32x4, SimdLaneKind::U32x4),
             };
-            let dst_ty = intern_hir_type(dst_kind, types);
+            let src_ty = ops[args[0].0 as usize].ty;
+            if expect_vec_kind(name, src_ty, types)? != src_kind {
+                return Err(format!("incompatible input vector type in `{name}`"));
+            }
+            let dst_ty = types.intern_vector(elem_type_id(dst_kind), vector_lanes(src_ty, types));
             Ok(Some(push(
                 ops,
                 HirOpKind::Simd(HirSimdOp::Unary {
@@ -1583,12 +1628,27 @@ pub fn try_lower_simd_builtin_call(
     }
 }
 
+/// Infer the width of builtins used by the ACLE lane macros, including in
+/// unevaluated sizeof/typeof expressions. Keep this shared with lowering.
+pub(crate) fn builtin_vector_type(
+    suffix: &str,
+    types: &mut HirTypeTable,
+) -> Result<TypeId, String> {
+    let kind = parse_lane_suffix(suffix.strip_prefix("d_").unwrap_or(suffix))?;
+    let lanes = if suffix.starts_with("d_") {
+        kind.lanes() / 2
+    } else {
+        kind.lanes()
+    };
+    Ok(types.intern_vector(elem_type_id(kind), lanes))
+}
+
 fn parse_lane_suffix(s: &str) -> Result<SimdLaneKind, String> {
     match s {
         "i8" | "s8" => Ok(SimdLaneKind::I8x16),
-        "u8" => Ok(SimdLaneKind::U8x16),
+        "u8" | "p8" => Ok(SimdLaneKind::U8x16),
         "i16" | "s16" => Ok(SimdLaneKind::I16x8),
-        "u16" => Ok(SimdLaneKind::U16x8),
+        "u16" | "p16" => Ok(SimdLaneKind::U16x8),
         "i32" | "s32" => Ok(SimdLaneKind::I32x4),
         "u32" => Ok(SimdLaneKind::U32x4),
         "i64" | "s64" => Ok(SimdLaneKind::I64x2),
@@ -1600,8 +1660,7 @@ fn parse_lane_suffix(s: &str) -> Result<SimdLaneKind, String> {
 }
 
 fn expect_vec_kind(name: &str, ty: TypeId, types: &HirTypeTable) -> Result<SimdLaneKind, String> {
-    simd_lane_kind(ty, types)
-        .ok_or_else(|| format!("`{name}` requires a 128-bit vector operand"))
+    simd_lane_kind(ty, types).ok_or_else(|| format!("`{name}` requires a vector operand"))
 }
 
 fn expect_lane_imm(name: &str, ops: &[HirOp], op: HirOpId, max_lanes: u8) -> Result<u8, String> {
@@ -1620,6 +1679,13 @@ fn expect_lane_imm(name: &str, ops: &[HirOp], op: HirOpId, max_lanes: u8) -> Res
 /// standard NEON translation units (`zstd_compress.c`, `zstd_lazy.c`, ...) work seamlessly
 /// alongside `gpucc-preproc`'s builtin `<arm_neon.h>`.
 pub fn register_builtin_neon_types(types: &mut HirTypeTable) {
+    // The AArch64 C++ frontend enters here only for AArch64. Other targets
+    // still need C header support, without selecting AAPCS64.
+    types.select_aapcs64();
+    register_neon_types(types);
+}
+
+pub(crate) fn register_neon_types(types: &mut HirTypeTable) {
     // 128-bit Q-vector typedefs (if not yet registered by `<arm_neon.h>`):
     let q_specs: &[(&str, SimdLaneKind)] = &[
         ("int8x16_t", SimdLaneKind::I8x16),
@@ -1636,64 +1702,27 @@ pub fn register_builtin_neon_types(types: &mut HirTypeTable) {
         ("float32x4_t", SimdLaneKind::F32x4),
         ("float64x2_t", SimdLaneKind::F64x2),
     ];
-    let mut q_tids: FxHashMap<&str, TypeId> = FxHashMap::default();
-    for &(tname, kind) in q_specs {
-        let vty = intern_hir_type(kind, types);
-        types.typedefs.entry(tname.to_string()).or_insert(vty);
-        q_tids.insert(tname, vty);
-    }
-
-    // 64-bit D-vector typedefs (modeled as 64-bit `U64` SWAR register values: `sizeof == 8`, `alignof == 8`):
-    for dname in [
-        "int8x8_t",
-        "poly8x8_t",
-        "uint8x8_t",
-        "int16x4_t",
-        "poly16x4_t",
-        "uint16x4_t",
-        "int32x2_t",
-        "uint32x2_t",
-        "int64x1_t",
-        "poly64x1_t",
-        "uint64x1_t",
-        "float32x2_t",
-        "float64x1_t",
-    ] {
-        types
-            .typedefs
-            .entry(dname.to_string())
-            .or_insert(HirTypeTable::U64);
-    }
-
-    // Multi-vector Q-tuple structs (`typedef struct { <vec> val[K]; } <vec>x<K>_t;`):
-    let seq_be = SequentialBackend;
-    for &(base_name, base_q) in &[
-        ("int8x16", "int8x16_t"),
-        ("uint8x16", "uint8x16_t"),
-        ("int16x8", "int16x8_t"),
-        ("uint16x8", "uint16x8_t"),
-        ("int32x4", "int32x4_t"),
-        ("uint32x4", "uint32x4_t"),
-        ("int64x2", "int64x2_t"),
-        ("uint64x2", "uint64x2_t"),
-        ("float32x4", "float32x4_t"),
-        ("float64x2", "float64x2_t"),
-    ] {
-        let vty = q_tids[base_q];
-        for count in [2u32, 3, 4] {
-            let tuple_td = format!("{base_name}x{count}_t");
-            if !types.typedefs.contains_key(&tuple_td) {
-                let arr_ty = types.intern_array(vty, count);
-                let struct_tag = format!("__neon_{tuple_td}");
-                let sid_ty = types.register_struct_with_members(
-                    struct_tag,
-                    vec![crate::hir::HirAggMemberSpec::Regular(
-                        "val".to_string(),
-                        arr_ty,
-                    )],
-                    &seq_be,
-                );
-                types.typedefs.insert(tuple_td, sid_ty);
+    for &(qname, kind) in q_specs {
+        let dname = format!(
+            "{}x{}_t",
+            qname.split_once('x').unwrap().0,
+            kind.lanes() / 2
+        );
+        for (name, lanes) in [(qname, kind.lanes()), (dname.as_str(), kind.lanes() / 2)] {
+            let vty = types.intern_vector(elem_type_id(kind), lanes);
+            types.typedefs.entry(name.to_string()).or_insert(vty);
+            let stem = name.strip_suffix("_t").unwrap();
+            for count in [2u32, 3, 4] {
+                let tuple_td = format!("{stem}x{count}_t");
+                if !types.typedefs.contains_key(&tuple_td) {
+                    let arr_ty = types.intern_array(vty, count);
+                    let sid_ty = types.register_struct_with_members(
+                        format!("__neon_{tuple_td}"),
+                        vec![crate::hir::HirAggMemberSpec::Regular("val".into(), arr_ty)],
+                        &SequentialBackend,
+                    );
+                    types.typedefs.insert(tuple_td, sid_ty);
+                }
             }
         }
     }
@@ -1715,21 +1744,6 @@ fn neon_q_suffix_kind(suf: &str) -> Option<SimdLaneKind> {
     }
 }
 
-fn neon_d_suffix_elem(suf: &str) -> Option<(TypeId, u8, u8)> {
-    // Returns `(scalar_TypeId, lane_bits, num_lanes)` for 64-bit D-vectors.
-    match suf {
-        "s8" => Some((HirTypeTable::I8, 8, 8)),
-        "u8" | "p8" => Some((HirTypeTable::U8, 8, 8)),
-        "s16" => Some((HirTypeTable::I16, 16, 4)),
-        "u16" | "p16" => Some((HirTypeTable::U16, 16, 4)),
-        "s32" => Some((HirTypeTable::I32, 32, 2)),
-        "u32" => Some((HirTypeTable::U32, 32, 2)),
-        "s64" => Some((HirTypeTable::I64, 64, 1)),
-        "u64" | "p64" => Some((HirTypeTable::U64, 64, 1)),
-        _ => None,
-    }
-}
-
 fn try_lower_neon_direct_builtin(
     name: &str,
     args: &[HirOpId],
@@ -1746,6 +1760,7 @@ fn try_lower_neon_direct_builtin(
     // 1. `vreinterpretq_<dst>_<src>(v)`: zero-cost 128-bit vector bitcast across all lane kinds!
     if let Some(rest) = name.strip_prefix("vreinterpretq_")
         && let Some((dst_s, src_s)) = rest.split_once('_')
+        && dst_s != src_s
         && let (Some(dst_k), Some(_src_k)) = (neon_q_suffix_kind(dst_s), neon_q_suffix_kind(src_s))
     {
         if args.len() != 1 {
@@ -1755,26 +1770,48 @@ fn try_lower_neon_direct_builtin(
         return Ok(Some(coerce_fn(ops, types, args[0], dst_ty)));
     }
 
-    // 2. `vreinterpret_<dst>_<src>(dvec)`: zero-cost 64-bit D-vector bitcast (`U64`)!
+    // 2. D-vector bitcast. C++ compatibility mode still supplies a packed ULong.
     if let Some(rest) = name.strip_prefix("vreinterpret_")
         && let Some((dst_s, src_s)) = rest.split_once('_')
-        && (neon_d_suffix_elem(dst_s).is_some() || matches!(dst_s, "f32" | "f64"))
-        && (neon_d_suffix_elem(src_s).is_some() || matches!(src_s, "f32" | "f64"))
+        && dst_s != src_s
+        && let (Some(dst), Some(_)) = (neon_q_suffix_kind(dst_s), neon_q_suffix_kind(src_s))
     {
         if args.len() != 1 {
             return Err(format!("`{name}` expects 1 argument"));
         }
-        return Ok(Some(coerce_fn(ops, types, args[0], HirTypeTable::U64)));
+        let ty = if ops[args[0].0 as usize].ty == HirTypeTable::U64 {
+            HirTypeTable::U64
+        } else {
+            types.intern_vector(elem_type_id(dst), dst.lanes() / 2)
+        };
+        return Ok(Some(coerce_fn(ops, types, args[0], ty)));
     }
 
     // 3. `vget_lane_<ty>(dvec, imm_lane)`: extract lane from 64-bit D-vector!
     if let Some(suf) = name.strip_prefix("vget_lane_")
-        && let Some((elem_ty, lane_bits, max_lanes)) = neon_d_suffix_elem(suf)
+        && let Some(kind) = neon_q_suffix_kind(suf)
     {
         if args.len() != 2 {
             return Err(format!("`{name}` expects (vec64, imm_lane)"));
         }
-        let lane = expect_lane_imm(name, ops, args[1], max_lanes)?;
+        let elem_ty = elem_type_id(kind);
+        let lane_bits = kind.lane_bytes() * 8;
+        let lane = expect_lane_imm(name, ops, args[1], kind.lanes() / 2)?;
+        let src_ty = ops[args[0].0 as usize].ty;
+        if simd_lane_kind(src_ty, types).is_some() {
+            if simd_lane_kind(src_ty, types) != Some(kind) || types.size_of(src_ty) != 8 {
+                return Err(format!("`{name}` requires a matching D vector"));
+            }
+            return Ok(Some(push(
+                ops,
+                HirOpKind::Simd(HirSimdOp::ExtractLane {
+                    vec: args[0],
+                    lane,
+                    kind,
+                }),
+                elem_ty,
+            )));
+        }
         let v64 = coerce_fn(ops, types, args[0], HirTypeTable::U64);
         let shifted = if lane == 0 {
             v64
@@ -1806,6 +1843,41 @@ fn try_lower_neon_direct_builtin(
             .ok_or_else(|| format!("`{name}` shift count must be an integer constant"))?;
         if !(1..=7).contains(&n) {
             return Err(format!("`{name}` shift count {n} out of range 1..=7"));
+        }
+        let ty = ops[args[0].0 as usize].ty;
+        if let Some(kind) = simd_lane_kind(ty, types) {
+            if kind.lane_bytes() != 1 || types.size_of(ty) != 8 || ops[args[1].0 as usize].ty != ty
+            {
+                return Err(format!("`{name}` requires two matching D byte vectors"));
+            }
+            let keep = push(ops, HirOpKind::ConstInt((1 << n) - 1), elem_type_id(kind));
+            let mask = push(
+                ops,
+                HirOpKind::Simd(HirSimdOp::Splat { scalar: keep, kind }),
+                ty,
+            );
+            let count = push(ops, HirOpKind::ConstInt(n), HirTypeTable::I32);
+            let shifted = push(
+                ops,
+                HirOpKind::Simd(HirSimdOp::Binary {
+                    op: SimdBinOp::ShlScalar,
+                    lhs: args[1],
+                    rhs: count,
+                    kind,
+                }),
+                ty,
+            );
+            return Ok(Some(push(
+                ops,
+                HirOpKind::Simd(HirSimdOp::Ternary {
+                    op: SimdTernaryOp::BitSelect,
+                    acc_or_mask: mask,
+                    src0: args[0],
+                    src1: shifted,
+                    kind,
+                }),
+                ty,
+            )));
         }
         let dst = coerce_fn(ops, types, args[0], HirTypeTable::U64);
         let src = coerce_fn(ops, types, args[1], HirTypeTable::U64);
