@@ -58,19 +58,19 @@ pub struct InitFiniEntry {
     pub priority: Option<u16>,
 }
 
-/// AAPCS64 register return placement of a `1..=16`-byte trivially-copyable struct.
+/// AAPCS64 register return placement of a trivially-copyable struct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AapcsSmallRet {
     /// General `1..=16`-byte composite returned in `x0` (`1`) or `x0`+`x1` (`2`).
     Gprs(u8),
     /// Homogeneous Floating-Point Aggregate of `1..=4` `float`s returned in `s0..s[n-1]`.
     HfaF32(u8),
-    /// Homogeneous Floating-Point Aggregate of `1..=2` `double`s returned in `d0..d[n-1]`.
+    /// Homogeneous Floating-Point Aggregate of `1..=4` `double`s returned in `d0..d[n-1]`.
     HfaF64(u8),
 }
 
-/// Target-neutral `1..=16`-byte register struct return descriptor, also used
-/// for PTX `.param` returns. Larger PTX values use the extended encoding below.
+/// Register struct return descriptor, also used for PTX `.param` returns.
+/// Larger PTX values and AAPCS64 double HFAs use the extended encoding below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmallStructRetDesc {
     pub byte_size: u8,
@@ -88,16 +88,19 @@ impl SmallStructRetDesc {
 
     #[inline]
     pub fn encode_u16(self) -> u16 {
-        // The host encoding leaves bits 13..15 free. A PTX by-value
-        // `.param` object may be larger than two eightbytes and does not
-        // need the host register classes. Keep the high (slot) u16 intact.
+        // Bit 15 selects extended size, bit 14 distinguishes a 3/4-double
+        // AAPCS64 HFA from PTX .param. Keep the high (slot) u16 intact.
         if self.byte_size > 16 {
-            return 0x8000 | (u16::from(self.align_log2) << 8) | u16::from(self.byte_size);
+            let hfa = matches!(self.aapcs, AapcsSmallRet::HfaF64(3 | 4));
+            return 0x8000
+                | (u16::from(hfa) << 14)
+                | (u16::from(self.align_log2) << 8)
+                | u16::from(self.byte_size);
         }
         debug_assert!(self.byte_size != 0);
         let aapcs_code: u16 = match self.aapcs {
             AapcsSmallRet::Gprs(_) => 0,
-            AapcsSmallRet::HfaF32(n) => n as u16, // 1..=4
+            AapcsSmallRet::HfaF32(n) => n as u16,       // 1..=4
             AapcsSmallRet::HfaF64(n) => 4 + (n as u16), // 5..=6
         };
         (self.byte_size as u16)
@@ -113,7 +116,11 @@ impl SmallStructRetDesc {
             return Self {
                 byte_size: bits as u8,
                 align_log2: ((bits >> 8) & 0x1f) as u8,
-                aapcs: AapcsSmallRet::Gprs(0),
+                aapcs: if bits & 0x4000 != 0 {
+                    AapcsSmallRet::HfaF64((bits as u8) / 8)
+                } else {
+                    AapcsSmallRet::Gprs(0)
+                },
                 sysv_eb0_sse: false,
                 sysv_eb1_sse: false,
             };

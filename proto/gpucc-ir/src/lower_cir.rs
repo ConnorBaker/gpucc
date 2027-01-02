@@ -267,8 +267,18 @@ enum Passing {
     Scalar(MirType),
     // A transparent union or single-vector wrapper with scalar ABI.
     Wrapped(MirType),
-    Aggregate(u32, u32, Option<SmallStructRetDesc>),
-    ByRef { copy: bool },
+    Aggregate {
+        size: u32,
+        align: u32,
+        offset: u32, // leading NO_CLASS eightbyte omitted on SysV
+        desc: Option<SmallStructRetDesc>,
+    },
+    // Codegen's CallArgStruct handles only <=16-byte HFAs. Larger double
+    // HFAs are a contiguous run of d registers or of 8-byte stack slots.
+    Doubles(u8),
+    ByRef {
+        copy: bool,
+    },
     Ignore,
 }
 
@@ -276,11 +286,18 @@ impl Passing {
     fn reg_type(self) -> MirType {
         match self {
             Self::Scalar(t) | Self::Wrapped(t) => t,
-            Self::Aggregate(_, _, d) => MirType::encode_struct_param_abi(d),
+            Self::Aggregate { desc, .. } => MirType::encode_struct_param_abi(desc),
+            Self::Doubles(_) => MirType::F64,
             Self::ByRef { .. } => MirType::Ptr,
             Self::Ignore => MirType::Void,
         }
     }
+}
+
+struct Parameter {
+    ty: Ty,
+    pass: Passing,
+    index: u16, // first physical slot; one source parameter can use 0..4 slots
 }
 
 struct Signature {
@@ -288,30 +305,94 @@ struct Signature {
     ret: MirType,
     sret: bool,
     desc: Option<SmallStructRetDesc>,
-    params: Vec<(Ty, Passing)>,
+    ret_offset: u32,
+    params: Vec<Parameter>,
+    // Both the caller and callee must account for skipped ABI registers
+    // and alignment holes, not just the logical parameters.
+    slots: Vec<Passing>,
 }
 
 impl Signature {
-    fn incoming(&self) -> impl Iterator<Item = Passing> + '_ {
-        self.sret
-            .then_some(Passing::Scalar(MirType::Ptr))
-            .into_iter()
-            .chain(
-                self.params
-                    .iter()
-                    .filter_map(|&(_, p)| (!matches!(p, Passing::Ignore)).then_some(p)),
-            )
-    }
     fn param_types(&self) -> Vec<MirType> {
-        self.incoming().map(Passing::reg_type).collect()
+        self.slots.iter().map(|p| p.reg_type()).collect()
     }
     fn layouts(&self) -> Vec<Option<(u32, u32)>> {
-        self.incoming()
-            .map(|p| match p {
-                Passing::Aggregate(s, a, _) => Some((s, a)),
+        self.slots
+            .iter()
+            .map(|&p| match p {
+                Passing::Aggregate { size, align, .. } => Some((size, align)),
                 _ => None,
             })
             .collect()
+    }
+}
+
+// The AArch64 emitter walks MIR slots consecutively. Materialize only the
+// gaps it doesn't already account for, using TargetAbi's exact locations.
+// In particular, x8 (sret) never contributes to the integer bank cursor.
+#[derive(Default)]
+struct ArmSlots {
+    gpr: u8,
+    fpr: u8,
+    stack: u64,
+}
+
+impl ArmSlots {
+    fn advance(
+        &mut self,
+        plan: &gpucc_cir::AbiFunctionPlan,
+        i: usize,
+        pass: Passing,
+        slots: &mut Vec<Passing>,
+    ) {
+        let (fp, count) = match pass {
+            Passing::Aggregate { desc: Some(d), .. } => match d.aapcs {
+                AapcsSmallRet::Gprs(n) => (false, n),
+                AapcsSmallRet::HfaF32(n) | AapcsSmallRet::HfaF64(n) => (true, n),
+            },
+            Passing::Doubles(n) => (true, n),
+            Passing::Ignore => return,
+            _ => (pass.reg_type().is_fp_or_simd(), 1),
+        };
+        if let Some(first) = plan.arg_reg_indices[i] {
+            let cursor = if fp { &mut self.fpr } else { &mut self.gpr };
+            // Stage C.8: a naturally 16-byte aligned composite starts at
+            // an even GPR number. No corresponding skip for an HFA.
+            for _ in *cursor..first {
+                slots.push(Passing::Scalar(MirType::U64));
+            }
+            *cursor = first + count;
+        } else if let Some(off) = plan.stack_arg_offsets[i] {
+            // The first spilled word implies at least one exhausted bank.
+            // Use that bank to reserve stack padding, not a live register.
+            // V128 already receives implicit stack alignment in codegen.
+            if off > self.stack && pass.reg_type() != MirType::V128 {
+                let word = if self.gpr == 8 {
+                    MirType::U64
+                } else {
+                    MirType::F64
+                };
+                for _ in 0..(off - self.stack) / 8 {
+                    slots.push(Passing::Scalar(word));
+                }
+            }
+            if matches!(pass, Passing::Doubles(_)) {
+                // Stage C.3: never split an HFA between registers and stack.
+                for _ in self.fpr..8 {
+                    slots.push(Passing::Scalar(MirType::F64));
+                }
+            }
+            if fp {
+                self.fpr = 8;
+            } else {
+                self.gpr = 8;
+            }
+            self.stack = off
+                + match plan.args[i] {
+                    AbiArgPlan::StackMemory { size, .. } => size.next_multiple_of(8),
+                    _ => 8, // spilled by-reference pointer
+                };
+        }
     }
 }
 
@@ -468,81 +549,115 @@ impl<'a> Context<'a> {
     // MIR carries both host classifications. Ask the classifiers about the
     // value in isolation so a register-bank spill at this call site doesn't
     // change the descriptor seen by the callee.
-    fn aggregate_abi(self, ty: Ty) -> Result<Passing> {
-        let size = self.size(ty)?;
-        let align = self.types.align_of(ty);
+    fn aggregate_abi(self, ty: Ty, transparent_member: Option<Ty>) -> Result<Passing> {
+        let storage = transparent_member.unwrap_or(ty);
+        let size = self.size(storage)?;
+        let align = self.types.align_of(storage);
+        use AbiRegClass::*;
+        // Only parameters of a transparent union use the first member's
+        // convention. Classifying that member as a new parameter would decay
+        // arrays and recursively apply transparency to nested unions.
         let sig = FuncSig {
-            ret_ty: ty,
-            params: Vec::new(),
+            ret_ty: if transparent_member.is_some() {
+                Types::VOID
+            } else {
+                ty
+            },
+            params: transparent_member.map_or_else(Vec::new, |_| vec![ty]),
             is_variadic: false,
         };
-        let arm = Aapcs64Abi.classify_function(self.types, &sig).ret;
-        let sysv = SysvAmd64Abi.classify_function(self.types, &sig).ret;
-        use AbiRegClass::*;
-        use AbiReturnPlan::DirectReg;
+        let classify = |abi: &dyn TargetAbi| {
+            let value = abi.classify_function(self.types, &sig);
+            match (value.args.first(), value.ret) {
+                (None, AbiReturnPlan::DirectReg(class)) => Some(class),
+                (Some(AbiArgPlan::DirectReg(class)), _) => Some(*class),
+                _ => None,
+            }
+        };
+        let arm = classify(&Aapcs64Abi);
+        let sysv = classify(&SysvAmd64Abi);
         if size == 0
             || (self.target == TargetArch::X86_64
-                && matches!(sysv, DirectReg(SysvEightbytes([Eb::NoClass, Eb::NoClass]))))
+                && matches!(sysv, Some(SysvEightbytes([Eb::NoClass, Eb::NoClass]))))
         {
             return Ok(Passing::Ignore);
         }
-        if (self.target == TargetArch::AArch64
-            && matches!(
-                arm,
-                DirectReg(Hva {
+        let arm_fp = match arm {
+            Some(Hfa {
+                elem_bits: 32,
+                count,
+            }) => Some(AapcsSmallRet::HfaF32(count)),
+            // A 64-bit short vector also occupies one d register per member.
+            Some(
+                Hfa {
+                    elem_bits: 64,
+                    count,
+                }
+                | Hva {
+                    elem_bits: 64,
+                    count,
+                },
+            ) => Some(AapcsSmallRet::HfaF64(count)),
+            Some(
+                Hva {
                     elem_bits: 128,
-                    count: 1
-                })
-            ))
-            || (self.target == TargetArch::X86_64
-                && matches!(sysv, DirectReg(SysvEightbytes([Eb::Sse, Eb::SseUp]))))
+                    count: 1,
+                }
+                | Hfa {
+                    elem_bits: 128,
+                    count: 1,
+                },
+            ) if self.target == TargetArch::AArch64 => return Ok(Passing::Wrapped(MirType::V128)),
+            Some(Hfa { .. } | Hva { .. }) if self.target == TargetArch::AArch64 => {
+                return Err("unsupported homogeneous aggregate register class".into());
+            }
+            _ => None,
+        };
+        if self.target == TargetArch::X86_64
+            && matches!(sysv, Some(SysvEightbytes([Eb::Sse, Eb::SseUp])))
         {
             return Ok(Passing::Wrapped(MirType::V128));
         }
-        if size > 16
-            || (self.target == TargetArch::X86_64
-                && matches!(sysv, AbiReturnPlan::IndirectSret { .. }))
+        if (size > 16 && !(self.target == TargetArch::AArch64 && arm_fp.is_some()))
+            || (self.target == TargetArch::X86_64 && sysv.is_none())
         {
-            if self.target == TargetArch::AArch64
-                && matches!(arm, DirectReg(Hfa { .. } | Hva { .. }))
-            {
-                return Err(
-                    "MIR cannot encode a homogeneous aggregate larger than 16 bytes".into(),
-                );
-            }
-            return Ok(Passing::Aggregate(size, align, None));
+            return Ok(Passing::Aggregate {
+                size,
+                align,
+                offset: 0,
+                desc: None,
+            });
         }
-        let aapcs = match arm {
-            DirectReg(Hfa {
-                elem_bits: 32,
-                count,
-            }) => AapcsSmallRet::HfaF32(count),
-            DirectReg(Hfa {
-                elem_bits: 64,
-                count,
-            }) => AapcsSmallRet::HfaF64(count),
-            _ => AapcsSmallRet::Gprs(size.div_ceil(8) as u8),
-        };
-        let eb = match sysv {
-            DirectReg(SysvEightbytes(eb)) => eb,
+        let mut eb = match sysv {
+            Some(SysvEightbytes(eb)) => eb,
             _ => [Eb::Integer; 2],
         };
-        let bytes = if self.target == TargetArch::X86_64 && eb[1] == Eb::NoClass {
-            size.min(8)
-        } else {
-            size
-        };
-        Ok(Passing::Aggregate(
-            bytes,
+        // NO_CLASS padding consumes no register. Marshal just the live
+        // eightbyte in that case, but preserve its position in the object.
+        let mut offset = 0;
+        let mut bytes = size;
+        if self.target == TargetArch::X86_64 {
+            if eb[0] == Eb::NoClass {
+                offset = 8;
+                bytes -= 8;
+                eb = [eb[1], Eb::NoClass];
+            } else if eb[1] == Eb::NoClass {
+                bytes = size.min(8);
+            }
+        }
+        let aapcs = arm_fp.unwrap_or(AapcsSmallRet::Gprs(bytes.div_ceil(8) as u8));
+        Ok(Passing::Aggregate {
+            size: bytes,
             align,
-            Some(SmallStructRetDesc {
+            offset,
+            desc: Some(SmallStructRetDesc {
                 byte_size: bytes as u8,
                 align_log2: align.trailing_zeros().min(7) as u8,
                 aapcs,
                 sysv_eb0_sse: eb[0] == Eb::Sse,
                 sysv_eb1_sse: eb[1] == Eb::Sse,
             }),
-        ))
+        })
     }
     fn signature(self, sig: &FuncSig, extras: &[Ty]) -> Result<Signature> {
         let abi: &dyn TargetAbi = match self.target {
@@ -556,6 +671,7 @@ impl<'a> Context<'a> {
         let result = sig.ret_ty;
         let mut ret = self.reg(result)?;
         let mut desc = None;
+        let mut ret_offset = 0;
         let sret = matches!(plan.ret, AbiReturnPlan::IndirectSret { .. });
         if sret {
             ret = MirType::Ptr;
@@ -575,16 +691,29 @@ impl<'a> Context<'a> {
                 sysv_eb1_sse: false,
             });
         } else if self.aggregate(result) {
-            match self.aggregate_abi(result)? {
+            match self.aggregate_abi(result, None)? {
                 Passing::Ignore => ret = MirType::Void,
                 Passing::Wrapped(t) => ret = t,
-                Passing::Aggregate(_, _, Some(d)) => desc = Some(d),
+                Passing::Aggregate {
+                    desc: Some(d),
+                    offset,
+                    ..
+                } => {
+                    desc = Some(d);
+                    ret_offset = offset;
+                }
                 _ => return Err(format!("MIR cannot encode direct return {:?}", plan.ret)),
             }
         }
         let mut params = Vec::with_capacity(plan.args.len());
-        for (&ty, p) in sig.params.iter().chain(extras).zip(plan.args) {
-            let arg = if matches!(self.kind(ty), CirType::Array { .. } | CirType::Func(_)) {
+        let mut slots = Vec::with_capacity(plan.args.len() + usize::from(sret));
+        if sret {
+            slots.push(Passing::Scalar(MirType::Ptr));
+        }
+        let mut arm = ArmSlots::default();
+        for (i, &ty) in sig.params.iter().chain(extras).enumerate() {
+            let p = plan.args[i];
+            let mut pass = if matches!(self.kind(ty), CirType::Array { .. } | CirType::Func(_)) {
                 Passing::Scalar(MirType::Ptr)
             } else if let AbiArgPlan::IndirectByRef { caller_copy } = p {
                 Passing::ByRef { copy: caller_copy }
@@ -594,25 +723,67 @@ impl<'a> Context<'a> {
                 .and_then(|l| l.member_type(0))
             {
                 if self.aggregate(member) {
-                    self.aggregate_abi(member)?
+                    self.aggregate_abi(ty, Some(member))?
                 } else {
                     Passing::Wrapped(self.reg(member)?)
                 }
             } else if self.target == TargetArch::Ptx && self.aggregate(ty) && self.size(ty)? == 0 {
-                Passing::Aggregate(1, self.types.align_of(ty), None)
+                Passing::Aggregate {
+                    size: 1,
+                    align: self.types.align_of(ty),
+                    offset: 0,
+                    desc: None,
+                }
             } else if self.aggregate(ty) {
-                self.aggregate_abi(ty)?
+                self.aggregate_abi(ty, None)?
             } else {
                 Passing::Scalar(self.reg(ty)?)
             };
-            params.push((ty, arg));
+            if self.target == TargetArch::AArch64 {
+                if let Passing::Aggregate { desc: Some(d), .. } = pass
+                    && let AapcsSmallRet::HfaF64(count @ (3 | 4)) = d.aapcs
+                {
+                    pass = Passing::Doubles(count);
+                }
+                arm.advance(&plan, i, pass, &mut slots);
+            } else if self.target == TargetArch::X86_64
+                && let AbiArgPlan::StackMemory { size, .. } = p
+                && let Passing::Aggregate {
+                    size: bytes, align, ..
+                } = pass
+                && u64::from(bytes) != size
+            {
+                // NO_CLASS padding *does* occupy bytes on the stack. A
+                // register spill has to copy the entire original object.
+                pass = Passing::Aggregate {
+                    size: size as u32,
+                    align,
+                    offset: 0,
+                    desc: None,
+                };
+            }
+            params.push(Parameter {
+                ty,
+                pass,
+                index: narrow_index(slots.len())?,
+            });
+            match pass {
+                Passing::Ignore => (),
+                Passing::Doubles(n) => {
+                    slots.extend(std::iter::repeat_n(Passing::Scalar(MirType::F64), n.into()))
+                }
+                _ => slots.push(pass),
+            }
         }
+        narrow_index(slots.len())?;
         Ok(Signature {
             result,
             ret,
             sret,
             desc,
+            ret_offset,
             params,
+            slots,
         })
     }
 }
@@ -648,6 +819,7 @@ struct Builder<'a, 'm> {
     f: MirFunc,
     result: Ty,
     sret: Option<Reg>,
+    ret_offset: u32,
     symbols: FxHashMap<&'a str, u32>,
     vars: FxHashMap<VarId, Storage>,
     // An initializer may contain a statement expression with a nonlocal
@@ -678,6 +850,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             literals,
             result: abi.result,
             sret: None,
+            ret_offset: abi.ret_offset,
             f: MirFunc {
                 name,
                 exec_space,
@@ -713,14 +886,12 @@ impl<'a, 'm> Builder<'a, 'm> {
         if params.len() != abi.params.len() {
             return Err("parameter count does not match signature".into());
         }
-        narrow_index(self.f.param_tys.len())?;
-        let mut index = 0;
         if abi.sret {
             self.sret = Some(self.op(MirOp::Param, MirType::Ptr, 0, 0));
-            index += 1;
         }
-        for (&var, &(ty, pass)) in params.iter().zip(&abi.params) {
+        for (&var, &Parameter { ty, pass, index }) in params.iter().zip(&abi.params) {
             let reg = pass.reg_type();
+            let index = u32::from(index);
             if matches!(pass, Passing::ByRef { .. }) {
                 let p = self.op(MirOp::Param, MirType::Ptr, index, 0);
                 self.vars.insert(var, Storage::Indirect(p));
@@ -735,14 +906,20 @@ impl<'a, 'm> Builder<'a, 'm> {
                 let storage = self.stack(
                     size,
                     align.max(v.align_override.unwrap_or(1)),
-                    matches!(pass, Passing::Aggregate(..)),
+                    matches!(pass, Passing::Aggregate { .. }),
                 )?;
                 self.vars.insert(var, storage);
                 if matches!(pass, Passing::Ignore) {
                     continue;
                 }
                 let dest = self.addr(storage);
-                if let Passing::Aggregate(bytes, _, _) = pass {
+                if let Passing::Aggregate {
+                    size: bytes,
+                    offset,
+                    ..
+                } = pass
+                {
+                    let dest = self.offset(dest, offset.into());
                     self.effect(
                         MirOp::ParamStructCopy,
                         MirType::Ptr,
@@ -750,12 +927,17 @@ impl<'a, 'm> Builder<'a, 'm> {
                         bytes,
                         index as u16,
                     );
+                } else if let Passing::Doubles(count) = pass {
+                    for k in 0..u32::from(count) {
+                        let p = self.offset(dest, u64::from(k) * 8);
+                        let arg = self.op(MirOp::Param, reg, index + k, 0);
+                        self.store(p, arg, reg);
+                    }
                 } else {
                     let arg = self.op(MirOp::Param, reg, index, 0);
                     self.store(dest, arg, reg);
                 }
             }
-            index += 1;
         }
         self.stmt(body)?;
         if !self.terminated() {
@@ -1205,6 +1387,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         } else {
             self.zero(t)
         };
+        let rv = self.offset(rv, self.ret_offset.into());
         self.cleanup(&self.active(0))?;
         let pack = self.f.ret_struct_desc.map_or(0, |d| d.encode_u16().into());
         self.effect(MirOp::Ret, t, rv, pack, 0);
@@ -2223,7 +2406,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             })
             .collect();
         let abi = cx.signature(sig, &extras)?;
-        let mut staged = Vec::with_capacity(args.len() + 1);
+        let mut staged = Vec::with_capacity(abi.slots.len());
         let mut sret = None;
         if abi.sret {
             let buffer = self.temp(abi.result)?;
@@ -2232,18 +2415,29 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
         // Capture all argument values first. In particular a nested Call
         // must not overwrite an earlier argument's physical register.
-        for (&expr, &(ty, pass)) in args.iter().zip(&abi.params) {
-            let i = narrow_index(staged.len())?;
+        for (&expr, &Parameter { ty, pass, index: i }) in args.iter().zip(&abi.params) {
+            for slot in &abi.slots[staged.len()..usize::from(i)] {
+                let mt = slot.reg_type();
+                let pad = self.zero(mt);
+                staged.push(Self::argument(pad, mt, staged.len() as u16, false));
+            }
             let mut v = if matches!(cx.kind(ty), CirType::Ref { .. }) {
                 self.reference(expr)?
             } else {
                 self.expr(expr)?
             };
-            if let Passing::Aggregate(size, align, desc) = pass {
+            if let Passing::Aggregate {
+                size,
+                align,
+                offset,
+                desc,
+            } = pass
+            {
                 if size > MirInst::MAX_CALL_ARG_STRUCT_BYTES {
                     return Err("oversize by-value call argument".into());
                 }
                 let ptr = self.snapshot(v, ty)?;
+                let ptr = self.offset(ptr, offset.into());
                 staged.push(MirInst::call_arg_struct_with_abi(ptr, i, size, align, desc));
                 continue;
             }
@@ -2253,7 +2447,15 @@ impl<'a, 'm> Builder<'a, 'm> {
                 Passing::ByRef { copy: true } => self.snapshot(v, ty)?,
                 Passing::ByRef { copy: false } => v,
                 Passing::Wrapped(_) => self.op(MirOp::Load, mt, v, 0),
-                Passing::Aggregate(..) => unreachable!(),
+                Passing::Doubles(count) => {
+                    for k in 0..u16::from(count) {
+                        let p = self.offset(v, u64::from(k) * 8);
+                        let value = self.op(MirOp::Load, mt, p, 0);
+                        staged.push(Self::argument(value, mt, i + k, false));
+                    }
+                    continue;
+                }
+                Passing::Aggregate { .. } => unreachable!(),
                 Passing::Ignore => continue,
             };
             staged.push(Self::argument(v, mt, i, false));
@@ -2265,12 +2467,24 @@ impl<'a, 'm> Builder<'a, 'm> {
             self.stack(cx.size(abi.result)?, d.align(), true)?;
             packed = (u32::from(slot) << 16) | u32::from(d.encode_u16());
         }
+        debug_assert_eq!(staged.len(), abi.slots.len());
         let count = narrow_index(staged.len())?;
         for inst in staged {
             self.emit(inst);
         }
         let dst = self.value(op, abi.ret, fn_reg, packed, count);
         if let Some(p) = sret {
+            return Ok(p);
+        }
+        if abi.ret_offset != 0 {
+            let p = self.temp(abi.result)?;
+            let tail = self.offset(p, abi.ret_offset.into());
+            self.memory(
+                tail,
+                Some(dst),
+                cx.size(abi.result)? - abi.ret_offset,
+                false,
+            )?;
             return Ok(p);
         }
         if cx.aggregate(abi.result) && abi.desc.is_none() {

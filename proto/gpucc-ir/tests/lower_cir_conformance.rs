@@ -1862,3 +1862,292 @@ fn constant_short_circuit_and_dynamic_void_and_record_conditionals() {
         assert_eq!(execute(&fs[3], &[c], &mut vec![]), n);
     }
 }
+
+// By-value arguments enter via a definition and leave via a call to a
+// declaration with the same signature. This exercises both encoder paths.
+fn forward(p: &mut Program, name: &str, ty: Ty, params: &[Ty]) -> FuncSig {
+    let (vars, args): (Vec<_>, Vec<_>) = params
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| p.var(&format!("p{i}"), ty, true))
+        .unzip();
+    let ext = p.func(&format!("c_{name}"), ty, &vars, None, ExecSpace::Host);
+    let f = p.e(E::GlobalRef(ext));
+    let v = p.call(f, &args);
+    let ret = p.s(S::Return(Some(v)));
+    p.host(name, ty, &vars, ret);
+    FuncSig {
+        ret_ty: ty,
+        params: params.to_vec(),
+        is_variadic: false,
+    }
+}
+
+fn check_forward(f: &MirFunc, ext: &gpucc_ir::mir::MirExtern) {
+    assert_eq!(f.param_tys, ext.param_tys);
+    assert_eq!(f.param_struct_layouts, ext.param_struct_layouts);
+    assert_eq!(f.ret_ty, ext.ret_ty);
+    assert_eq!(f.ret_struct_desc, ext.ret_struct_desc);
+    let pos = f.insts.iter().position(|i| i.op == Op::Call).unwrap();
+    let call = f.insts[pos];
+    assert_eq!(call.aux as usize, f.param_tys.len());
+    assert_eq!(call.ty, f.ret_ty);
+    if let Some(d) = f.ret_struct_desc {
+        assert_eq!(SmallStructRetDesc::decode_u16(call.src1 as u16), d);
+        assert_eq!(f.insts.last().unwrap().src1, u32::from(d.encode_u16()));
+        let slot = f.stack_slots[(call.src1 >> 16) as usize];
+        assert!(slot.size >= u32::from(d.byte_size).next_multiple_of(8));
+    } else {
+        assert_eq!(call.src1, 0);
+    }
+    for (i, arg) in f.insts[pos - f.param_tys.len()..pos].iter().enumerate() {
+        assert_eq!(arg.aux as usize, i);
+        if let Some((sz, al)) = f.param_struct_layouts[i] {
+            assert_eq!(arg.op, Op::CallArgStruct);
+            assert_eq!(
+                arg.call_arg_struct_abi(),
+                (sz, al, f.param_tys[i].decode_struct_param_abi(sz))
+            );
+            assert!(f.insts.iter().any(|inst| inst.op == Op::ParamStructCopy
+                && inst.aux as usize == i
+                && inst.src1 == sz));
+        } else {
+            assert_eq!((arg.op, arg.ty), (Op::CallArg, f.param_tys[i]));
+            assert_eq!(arg.src1, u32::from(i == 0 && f.has_sret));
+        }
+    }
+}
+
+fn record(p: &mut Program, types: &[Ty]) -> Ty {
+    let fields = types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| M::field(format!("m{i}"), ty))
+        .collect();
+    p.t.register_record(RecordSpec::c_struct(None, fields))
+        .unwrap()
+        .1
+}
+
+#[test]
+fn aggregate_spills_preserve_hfa_and_mixed_bank_descriptors_with_and_without_sret() {
+    for (target, abi) in [
+        (TargetArch::AArch64, &Aapcs64Abi as &dyn TargetAbi),
+        (TargetArch::X86_64, &SysvAmd64Abi),
+    ] {
+        let mut p = Program::for_target(target);
+        let hfa = record(&mut p, &[T::F32; 3]);
+        let pair = record(&mut p, &[T::I64; 2]);
+        let big = record(&mut p, &[T::I64; 3]);
+        let mixed = record(&mut p, &[T::F64, T::I64]);
+        let mut params = vec![T::F64; 7];
+        params.extend([hfa, T::F64]);
+        let sig = forward(&mut p, "spill_fp", hfa, &params);
+        let plan = abi.classify_function(&p.t, &sig);
+        assert_eq!(plan.stack_arg_offsets[7], Some(0));
+        // AAPCS exhausts the entire FP bank; SysV rolls back an unsuccessful
+        // two-XMM allocation and still uses xmm7 for the last double.
+        assert_eq!(
+            plan.stack_arg_offsets[8],
+            (target == TargetArch::AArch64).then_some(16)
+        );
+        let mut params = vec![T::I64; 7];
+        params.extend([pair, mixed, big, T::I64]);
+        let sig = forward(&mut p, "spill_int", big, &params);
+        let plan = abi.classify_function(&p.t, &sig);
+        assert_eq!(
+            plan.ret,
+            AbiReturnPlan::IndirectSret {
+                via_x8: target == TargetArch::AArch64
+            }
+        );
+        if target == TargetArch::AArch64 {
+            assert_eq!(
+                plan.stack_arg_offsets[7..],
+                [Some(0), Some(16), Some(32), Some(40)]
+            );
+        } else {
+            assert_eq!(
+                plan.stack_arg_offsets[7..],
+                [Some(16), Some(32), Some(48), Some(72)]
+            );
+        }
+        forward(&mut p, "mixed", mixed, &[mixed]);
+        let mut spec =
+            RecordSpec::c_struct(None, vec![M::field("a", T::U8), M::field("b", T::U64)]);
+        spec.packed = true;
+        let (_, packed) = p.t.register_record(spec).unwrap();
+        forward(&mut p, "packed", packed, &[packed]);
+        let out = p.lower(target);
+        for (f, ext) in out.mir.funcs.iter().zip(&out.mir.externs) {
+            check_forward(f, ext);
+        }
+        let fs = &out.mir.funcs;
+        let d = fs[0].ret_struct_desc.unwrap();
+        assert_eq!(d.aapcs, AapcsSmallRet::HfaF32(3));
+        assert!(d.sysv_eb0_sse && d.sysv_eb1_sse);
+        assert_eq!(fs[0].param_struct_layouts[7], Some((12, 4)));
+        assert_eq!(
+            fs[0].param_tys[7].decode_struct_param_abi(12).aapcs,
+            d.aapcs
+        );
+        assert!(fs[1].has_sret);
+        assert_eq!(
+            fs[1].param_struct_layouts[8..],
+            [
+                Some((16, 8)),
+                Some((16, 8)),
+                (target == TargetArch::X86_64).then_some((24, 8)),
+                None
+            ]
+        );
+        let d = fs[2].ret_struct_desc.unwrap();
+        assert!(d.sysv_eb0_sse && !d.sysv_eb1_sse);
+        assert_eq!(d.aapcs, AapcsSmallRet::Gprs(2));
+        assert_eq!(fs[3].has_sret, target == TargetArch::X86_64);
+        let ty = *fs[3].param_tys.last().unwrap();
+        assert_eq!(
+            ty.decode_struct_param_abi(9).sysv_memory,
+            target == TargetArch::X86_64
+        );
+    }
+}
+
+#[test]
+fn transparent_union_array_member_passed_as_stored_not_decayed_or_returned() {
+    for target in TARGETS {
+        let mut p = Program::for_target(target);
+        let floats = p.t.intern_array(T::F64, Some(2));
+        let ints = p.t.intern_array(T::I64, Some(2));
+        let mut spec = RecordSpec::c_union(None, vec![M::field("a", floats), M::field("b", ints)]);
+        spec.is_transparent_union = true;
+        let (_, union) = p.t.register_record(spec).unwrap();
+        forward(&mut p, "arrays", union, &[union]);
+        let out = p.lower(target);
+        let f = &out.mir.funcs[0];
+        check_forward(f, &out.mir.externs[0]);
+        assert_eq!(f.param_struct_layouts, [Some((16, 8))]);
+        let d = f.ret_struct_desc.unwrap();
+        assert_eq!(d.aapcs, AapcsSmallRet::Gprs(2));
+        assert!(!d.sysv_eb0_sse && !d.sysv_eb1_sse);
+        if target != TargetArch::Ptx {
+            let arg = f.param_tys[0].decode_struct_param_abi(16);
+            assert_eq!(arg.aapcs, AapcsSmallRet::HfaF64(2));
+            assert!(arg.sysv_eb0_sse && arg.sysv_eb1_sse);
+        }
+    }
+}
+
+#[test]
+fn aligned_aapcs_composites_use_even_gpr_pairs_and_stack_slots() {
+    let mut p = Program::for_target(TargetArch::AArch64);
+    let mut first = M::field("x", T::I64);
+    let M::Field { ref mut align, .. } = first else {
+        unreachable!()
+    };
+    *align = Some(AlignSpec::IsoAlignas(16));
+    let (_, pair) =
+        p.t.register_record(RecordSpec::c_struct(
+            None,
+            vec![first, M::field("y", T::I64)],
+        ))
+        .unwrap();
+    let mut params = vec![T::I64, pair];
+    params.extend([T::I64; 5]);
+    params.extend([pair, T::I64]);
+    let sig = forward(&mut p, "aligned", pair, &params);
+    let plan = Aapcs64Abi.classify_function(&p.t, &sig);
+    assert_eq!(plan.arg_reg_indices[..3], [Some(0), Some(2), Some(4)]);
+    assert_eq!(plan.stack_arg_offsets[6..], [Some(0), Some(16), Some(32)]);
+    let out = p.lower(TargetArch::AArch64);
+    let f = &out.mir.funcs[0];
+    check_forward(f, &out.mir.externs[0]);
+    // Current codegen advances by argument words with no implicit integer
+    // alignment. Both register and stack gaps must be represented explicitly.
+    assert_eq!(f.param_tys.len(), params.len() + 2);
+    assert_eq!(f.param_struct_layouts[2], Some((16, 16)));
+    assert_eq!(f.param_struct_layouts[9], Some((16, 16)));
+}
+
+#[test]
+fn sysv_stack_spill_keeps_padding_that_does_not_consume_a_register() {
+    let mut p = Program::for_target(TargetArch::X86_64);
+    let mut spec = RecordSpec::c_struct(None, vec![M::field("value", T::I64)]);
+    spec.align = Some(AlignSpec::GnuAligned(16));
+    let (_, ty) = p.t.register_record(spec).unwrap();
+    let mut params = vec![T::I64; 5];
+    params.extend([ty, ty, T::I64]);
+    let sig = forward(&mut p, "padded", ty, &params);
+    let plan = SysvAmd64Abi.classify_function(&p.t, &sig);
+    assert_eq!(plan.stack_arg_offsets[5..], [None, Some(0), Some(16)]);
+    let out = p.lower(TargetArch::X86_64);
+    let f = &out.mir.funcs[0];
+    check_forward(f, &out.mir.externs[0]);
+    assert_eq!(
+        f.param_struct_layouts[5..],
+        [Some((8, 16)), Some((16, 16)), None]
+    );
+}
+
+#[test]
+fn three_and_four_double_hfas_return_in_fp_registers_even_above_sixteen_bytes() {
+    for count in [3, 4] {
+        let mut p = Program::for_target(TargetArch::AArch64);
+        let hfa = record(&mut p, &vec![T::F64; count]);
+        let mut params = vec![hfa];
+        params.extend(vec![T::F64; 6 - count]);
+        params.extend([hfa, T::F64]);
+        let sig = forward(&mut p, "doubles", hfa, &params);
+        let plan = Aapcs64Abi.classify_function(&p.t, &sig);
+        assert_eq!(
+            plan.ret,
+            AbiReturnPlan::DirectReg(AbiRegClass::Hfa {
+                elem_bits: 64,
+                count: count as u8
+            })
+        );
+        assert_eq!(
+            plan.stack_arg_offsets[params.len() - 2..],
+            [Some(0), Some(count as u64 * 8)]
+        );
+        let out = p.lower(TargetArch::AArch64);
+        let f = &out.mir.funcs[0];
+        check_forward(f, &out.mir.externs[0]);
+        assert!(!f.has_sret);
+        let desc = f.ret_struct_desc.unwrap();
+        assert_eq!(desc.aapcs, AapcsSmallRet::HfaF64(count as u8));
+        assert_eq!(desc.byte_size as usize, count * 8);
+        assert_eq!(f.param_tys.len(), 8 + count + 1);
+        assert!(f.param_tys.iter().all(|&t| t == Mt::F64));
+    }
+}
+
+#[test]
+fn sysv_leading_no_class_marshals_the_second_eightbyte_only() {
+    let mut p = Program::for_target(TargetArch::X86_64);
+    let (_, ty) =
+        p.t.register_record(RecordSpec::c_struct(
+            None,
+            vec![M::bitfield(None, T::I64, 64), M::field("value", T::F64)],
+        ))
+        .unwrap();
+    let sig = forward(&mut p, "leading", ty, &[ty]);
+    let plan = SysvAmd64Abi.classify_function(&p.t, &sig);
+    assert_eq!(plan.sysv_eightbyte_reg_indices, [[None, Some(0)]]);
+    let out = p.lower(TargetArch::X86_64);
+    let f = &out.mir.funcs[0];
+    check_forward(f, &out.mir.externs[0]);
+    let d = f.ret_struct_desc.unwrap();
+    assert_eq!(d.byte_size, 8);
+    assert!(d.sysv_eb0_sse && !d.sysv_eb1_sse);
+    assert_eq!(f.param_struct_layouts, [Some((8, 8))]);
+    assert!(f.param_tys[0].decode_struct_param_abi(8).sysv_eb0_sse);
+    // The SSE word resides at +8 within the actual C object, not +0.
+    for op in [Op::ParamStructCopy, Op::CallArgStruct, Op::Ret] {
+        let ptr = f.insts.iter().find(|i| i.op == op).unwrap().src0;
+        let add = f.insts.iter().find(|i| i.dst == ptr).unwrap();
+        assert_eq!(add.op, Op::PtrAdd);
+        let off = f.insts.iter().find(|i| i.dst == add.src1).unwrap();
+        assert_eq!((off.op, off.const_int_val()), (Op::ConstInt, 8));
+    }
+}
