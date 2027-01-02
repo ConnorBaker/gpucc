@@ -1,6 +1,6 @@
 //! Zero-copy `TypeId` GPU kernel dispatch and thin algebraic embeddings for `gpucc-hal`.
 //!
-//! `gpucc-vk` uses `gpucc-algebra`'s canonical `#[repr(C)]` monoids directly, so the four
+//! `gpucc-vk` uses `gpucc-algebra`'s canonical `#[repr(C)]` monoids directly, so the six
 //! SPIR-V 1.6 kernel monoids require **zero element-by-element repacking**:
 //!
 //! | Monoid | gpucc-vk kernel | Transfer into `UnifiedBuffer` | Domain check |
@@ -10,8 +10,9 @@
 //! | `BicyclicDyck` / `Bicyclic` (`(u32, u32)`, 8 B) | `BicyclicDyck` | Direct `copy_from_slice` (`memcpy`) | `sum(closes) <= u32::MAX && sum(opens) <= u32::MAX` |
 //! | `PolyHashEndo64` (`(u64, u64)`, 16 B) | `PolyHashEndo64` | Direct `copy_from_slice` (`memcpy`) | Unconditional (`2^128`) |
 //!
-//! Only `ProductBicyclic` (3-lane slab) and `EulerMonoid` (`(i32, u32)` ->
-//! `PolyHashEndo64 { mul: 1, .. }`) need a change of layout.
+//! `ProductBicyclic` and `EulerMonoid` now have direct native kernels too.
+//! `ProductLayout` and `KernelMonoid` are retained for users of the old embeddings;
+//! the runtime no longer converts a single element through these codecs.
 
 use gpucc_algebra::{
     AffineAlign, BicyclicDyck, EulerMonoid, LexEndo16, Monoid, PolyHashEndo64, ProductBicyclic,
@@ -20,21 +21,25 @@ use gpucc_vk::GpuMonoid;
 use std::any::TypeId;
 use std::ops::Range;
 
-/// The four gpucc-vk SPIR-V scan kernels.
+/// The six gpucc-vk SPIR-V scan kernels.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Kernel {
     LexEndo16,
     AffineAlign,
     BicyclicDyck,
     PolyHashEndo64,
+    ProductBicyclic,
+    Euler,
 }
 
 impl Kernel {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::LexEndo16,
         Self::AffineAlign,
         Self::BicyclicDyck,
         Self::PolyHashEndo64,
+        Self::ProductBicyclic,
+        Self::Euler,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -43,6 +48,8 @@ impl Kernel {
             Self::AffineAlign => "AffineAlign",
             Self::BicyclicDyck => "BicyclicDyck",
             Self::PolyHashEndo64 => "PolyHashEndo64",
+            Self::Euler => "Euler",
+            Self::ProductBicyclic => "ProductBicyclic",
         }
     }
 }
@@ -56,11 +63,11 @@ pub enum KernelDispatch {
     AffineAlign,
     /// Zero-copy `BicyclicDyck` / `Bicyclic` (`8 B` `#[repr(C, align(8))]`).
     Bicyclic,
-    /// `ProductBicyclic` (`[BicyclicDyck; 3]`), 3 lanes in one `BicyclicDyck` slab.
+    /// `ProductBicyclic` (`[BicyclicDyck; 3]`), three independent lanes.
     ProductBicyclic,
     /// Zero-copy `PolyHashEndo64` (`16 B` `#[repr(C, align(16))]`).
     PolyHashEndo64,
-    /// `EulerMonoid` (`(i32, u32)`) embedded into `PolyHashEndo64 { mul: 1, .. }`.
+    /// Native `EulerMonoid` (`(i32, u32)`) wrapping addition.
     Euler,
 }
 
@@ -91,8 +98,10 @@ impl KernelDispatch {
         match self {
             Self::LexEndo16 => Kernel::LexEndo16,
             Self::AffineAlign => Kernel::AffineAlign,
-            Self::Bicyclic | Self::ProductBicyclic => Kernel::BicyclicDyck,
-            Self::PolyHashEndo64 | Self::Euler => Kernel::PolyHashEndo64,
+            Self::Bicyclic => Kernel::BicyclicDyck,
+            Self::ProductBicyclic => Kernel::ProductBicyclic,
+            Self::PolyHashEndo64 => Kernel::PolyHashEndo64,
+            Self::Euler => Kernel::Euler,
         }
     }
 }

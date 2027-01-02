@@ -9,6 +9,7 @@
 
 pub mod ansv;
 pub mod dyck;
+pub mod frontend;
 pub mod hash;
 pub mod layout;
 pub mod lex;
@@ -16,11 +17,12 @@ pub mod liveness;
 pub mod semiring;
 pub mod tree_hom;
 
-pub use ansv::{AnsvKey, MinAnsvKey};
+pub use ansv::{AnsvKey, GpuMinAnsvKey, MinAnsvKey};
 pub use dyck::{
     Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, DelimKind, DyckMonoid,
     ProductBicyclic, TagSeq,
 };
+pub use frontend::{GpuExprNode, GpuToken, token_kind};
 pub use hash::{PolyHashEndo64, invert_odd_u64};
 pub use layout::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
 pub use lex::{

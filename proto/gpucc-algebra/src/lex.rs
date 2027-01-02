@@ -350,7 +350,7 @@ impl EndoSegTree {
 fn is_valid_raw_dchar(b: u8) -> bool {
     !matches!(
         b,
-        b' ' | b'(' | b')' | b'\\' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r'
+        0 | b' ' | b'(' | b')' | b'\\' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r'
     )
 }
 
@@ -633,4 +633,13 @@ pub fn extract_cpp20_raw_string_spans(raw: &[u8]) -> Vec<(u32, u32)> {
     }
 
     spans
+}
+
+#[test]
+fn raw_delimiter_rejects_nul_without_losing_nul_in_payload() {
+    let invalid = b"R\"d\0(\" x )d\0\"";
+    assert!(!has_cpp20_raw_string_candidate(invalid));
+    assert!(extract_cpp20_raw_string_spans(invalid).is_empty());
+    let valid = b"R\"d(\0\" x )d\"";
+    assert_eq!(extract_cpp20_raw_string_spans(valid), [(1, valid.len() as u32 - 1)]);
 }

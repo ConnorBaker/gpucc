@@ -1,7 +1,7 @@
 //! End-to-End & Adversarial Hardware Validation Suite for Vulkan 1.4 `gpucc-vk`.
 //!
 //! Validates:
-//!   1. `spirv-val --target-env vulkan1.4` on all 12 emitted SPIR-V 1.6 kernels (`4 monoids x 3 stages`)
+//!   1. `spirv-val --target-env vulkan1.4` on all 21 emitted SPIR-V 1.6 kernels (`7 monoids x 3 stages`)
 //!      with zero warnings.
 //!   2. Strict Vulkan 1.4 floor: synthetic `Vulkan 1.3` `PhysicalDeviceProbe` and missing `maintenance5` /
 //!      `synchronization2` / `maintenance4` probes are rejected by `supports_gpucc_bda_compute()` & `VulkanComputeEngine::new`.
@@ -99,7 +99,7 @@ fn open_live_instance_and_devices(
 }
 
 #[test]
-fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
+fn spirv_val_vulkan14_accepts_all_21_emitted_bda_compute_kernels() {
     // `spirv-val` is an external tool: without it (e.g. a pure-sandbox simulation whose `PATH`
     // holds only `cargo` and `rustc`) only the SPIR-V header checks below run.
     let have_spirv_val = std::process::Command::new("spirv-val")
@@ -108,7 +108,7 @@ fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
         .is_ok_and(|o| o.status.success());
     if !have_spirv_val {
         eprintln!(
-            "[SKIP] spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels: `spirv-val` is not runnable from $PATH (pure sandbox?) - header checks only"
+            "[SKIP] spirv_val_vulkan14_accepts_all_21_emitted_bda_compute_kernels: `spirv-val` is not runnable from $PATH (pure sandbox?) - header checks only"
         );
     }
     let mut validated_count = 0usize;
@@ -130,7 +130,7 @@ fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
         }
     }
     if have_spirv_val {
-        assert_eq!(validated_count, 12);
+        assert_eq!(validated_count, 21);
     }
 }
 
