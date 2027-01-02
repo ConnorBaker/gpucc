@@ -1,6 +1,26 @@
 # `gpucc` Agent Instructions (`AGENTS.md` / `CLAUDE.md`)
 
-Read [`docs/work_ledger.md`](docs/work_ledger.md) and [`docs/roadmap_and_status.md`](docs/roadmap_and_status.md) before making architectural or cross-crate edits. Every session and merge MUST obey the invariants below.
+Read [`docs/work_ledger.md`](docs/work_ledger.md) and [`docs/roadmap_and_status.md`](docs/roadmap_and_status.md) before making architectural or cross-crate edits. Every session and merge MUST advance and obey the enshrined end state and invariants below.
+
+---
+
+## 0. Enshrined Canonical End State (North Star)
+
+`gpucc` rewrites upstream `v1`'s breakthrough (**ultra-fast batch compilation executing on the GPU**) from a `55.3K`-LOC CUDA-only / C99-only / `x86_64`-only prototype without a linker into a **concise, generic, portable, algebraic GPU compiler and linker toolchain** packaged natively for Nixpkgs:
+
+1. **GPU-Resident Algebraic Compilation *and* Linking Across Vendor GPUs (Discrete PCIe + Unified Memory)**:
+   - Execute lexing (`LexEndo16`), token compaction (`GpuToken`), full `()[]{}<<<>>>` & C++/CUDA `< ... >` delimiter forests, stackless `MinAnsvKey` ANSV expression-tree construction, Euler-tour scopes, affine struct layout (`AffineAlign`), semiring CFG/known-bits dataflow, per-function machine emission, and parallel ELF64 linking (`gpucc-ld` symbol hashing, section GC/ICF, prefix-sum relocation scatter, zero-`.o` `SealedMemfd` fusion) **as chained pure-Rust binary SPIR-V 1.6 compute shaders on Vulkan 1.4 (`VK_API_VERSION_1_4`, `PhysicalStorageBuffer64` BDA)**.
+   - Work out of the box on **standard discrete PCIe GPUs** (`StagedDeviceLocal`: NVIDIA RTX/datacenter, AMD RDNA, Intel Arc — uploading inputs once into pure `DEVICE_LOCAL` VRAM via `vkCmdCopyBuffer2`, keeping all intermediate passes in VRAM across `vkCmdPipelineBarrier2`, and copying back only compact final outputs to `HOST_CACHED` memory), while opportunistically using **zero-copy (`ZeroCopyUma`, `UnifiedBuffer<T>`)** on coherent cached unified-memory hosts (Grace-Blackwell GB10, Apple Silicon `KosmicKrisp`, APUs/iGPUs) and falling back deterministically (`rayon`, bit-identical output) only when no Vulkan 1.4 GPU exists.
+
+2. **Concise, Non-Duplicated `$M + N$` Flat-Columnar Multi-Level Architecture (1 Frontend, 2 Flat IRs, 4 Target ISAs)**:
+   - **$M = 3$ source language families in one unified `LangOpts`-parameterized flat-array frontend** (`C89..GNU23`, `C++11..GNU++23`, and single-source CUDA `.cu`) — no duplicated `cc1`/`cc1plus` parsers and no recursive heap ASTs (`Box<CxxExpr>`).
+   - **Strictly 2 fixed-width unboxed flat IRs**:
+     - **24-byte `CirNode` (`gpucc-cir`)**: typed nested tree IR for `CirConstEval`, LIFO RAII/`goto`/EH cleanup scopes, bitfields, `CIR -> CIR` single-source CUDA host/device outlining (`.nv_fatbin` + `-fgpu-rdc`), and `TargetAbi` aggregate dissolution.
+     - **16-byte `#[repr(C)]` `MirInst` (`gpucc-ir`)**: flat basic-block CFG for semiring dataflow, fast linear-scan register allocation (prioritizing **compiler/linker speed** while eliminating `v1`'s `%rax`-accumulator stack-spill penalty), and codegen.
+   - **$N = 4$ target ISAs** behind `MIR` (`aarch64`, `x86_64`, `NVPTX` through Blackwell `sm_121`, and `SPIR-V 1.6`), paired with our `#![forbid(unsafe_code)]` GNU-compatible `aarch64`/`x86_64` assembler (`gpucc-as`) and DWARF unwind builder (`gpucc-ehframe`).
+
+3. **Drop-In, 100% Clang/LLVM-Free Nixpkgs `stdenv` Alternative (`gpuccNgStdenv`) Up to PyTorch**:
+   - Hermetically packaged via `flake.nix` (both in GPU-enabled Nix sandboxes via `extra-sandbox-paths` / resident `GPUCC_SOCKET` micro-batch coalescing daemon and in GPU-less fallback sandboxes), climbing the unmodified Nixpkgs graduation ladder from C systems libraries (`zlib`, `lz4`, `bzip2`, `numactl`, `xz`, `zstd`, `ucc`, `ucx`) through heavy C++/CUDA stacks (`ucc-cuda`, `cudaPackages.cutlass`, `cudaPackages.nccl`, `opencv4`, and ultimately `python3Packages.torch`).
 
 ---
 

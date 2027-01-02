@@ -2,7 +2,27 @@
 
 - **Branch**: `wip/next-gen-algebraic-nix` (base `master` untouched at upstream `15c7fcf`)
 - **Last Verified Code Snapshot**: `3877fc0` (2027-01-01)
-- **Purpose**: Single authoritative in-repository ledger of non-negotiable architectural invariants, root-cause post-mortems of architectural drift, live metrics, and ordered work index. **Every contributor and delegated agent MUST read and enforce this ledger before editing any file.**
+- **Purpose**: Single authoritative in-repository ledger of our enshrined target end state, non-negotiable architectural invariants, root-cause post-mortems of architectural drift, live metrics, and ordered work index. **Every contributor and delegated agent MUST read and enforce this ledger before editing any file.**
+
+---
+
+## 0. Canonical Enshrined End State (Confirmed Project North Star)
+
+The end goal of the `gpucc` rewrite is to take `gpucc` v1's core breakthrough — **ultra-fast batch compilation running on the GPU** — and turn it from a `55.3K`-LOC CUDA-only / C99-only / `x86_64`-only prototype with no linker into a **concise, generic, portable, algebraic GPU compiler and linker toolchain** packaged natively for Nixpkgs:
+
+1. **GPU-Resident Algebraic Compilation *and* Linking Across Vendor GPUs (Discrete PCIe + Unified Memory)**:
+   - Push algebraic data-parallel execution on the GPU far beyond `v1`'s 9-state lexer and `{}` brace counter: run lexing (`LexEndo16`), token compaction (`GpuToken`), full `()[]{}<<<>>>` & C++/CUDA `< ... >` delimiter forests, stackless `MinAnsvKey` ANSV expression-tree construction, Euler-tour scopes, affine struct layout (`AffineAlign`), semiring CFG/known-bits dataflow, per-function machine emission, and parallel ELF64 linking (`gpucc-ld` symbol hashing, section GC/ICF, prefix-sum relocation scatter, zero-`.o` `SealedMemfd` fusion) **as chained pure-Rust binary SPIR-V 1.6 compute shaders on Vulkan 1.4 (`VK_API_VERSION_1_4`, `PhysicalStorageBuffer64` BDA)**.
+   - Work out of the box on **standard discrete PCIe GPUs** (`StagedDeviceLocal`: NVIDIA RTX/datacenter, AMD RDNA, Intel Arc — uploading inputs once into `DEVICE_LOCAL` VRAM via `vkCmdCopyBuffer2`, keeping all intermediate passes in VRAM across `vkCmdPipelineBarrier2`, and copying back only compact final outputs to `HOST_CACHED` memory), while opportunistically taking **zero-copy (`ZeroCopyUma`, `UnifiedBuffer<T>`)** on coherent cached unified-memory systems (Grace-Blackwell GB10, Apple Silicon `KosmicKrisp`, APUs/iGPUs) and falling back deterministically (`rayon`, bit-identical output) only when no Vulkan 1.4 GPU exists.
+
+2. **Concise, Non-Duplicated `$M + N$` Flat-Columnar Multi-Level Architecture (1 Frontend, 2 Flat IRs, 4 Target ISAs)**:
+   - **$M = 3$ source language families in one unified `LangOpts`-parameterized flat-array frontend** (`C89..GNU23`, `C++11..GNU++23`, and single-source CUDA `.cu`) — no duplicated `cc1`/`cc1plus` parsers and no recursive heap ASTs (`Box<CxxExpr>`).
+   - **Strictly 2 fixed-width unboxed flat IRs**:
+     - **24-byte `CirNode` (`gpucc-cir`)**: typed nested tree IR for `CirConstEval`, LIFO RAII/`goto`/EH cleanup scopes, bitfields, `CIR -> CIR` single-source CUDA host/device outlining (`.nv_fatbin` + `-fgpu-rdc`), and `TargetAbi` aggregate dissolution.
+     - **16-byte `#[repr(C)]` `MirInst` (`gpucc-ir`)**: flat basic-block CFG for semiring dataflow, fast linear-scan register allocation (eliminating `v1`'s `%rax`-accumulator `2.5×–7.25×` stack-spill slowdowns while prioritizing **compiler/linker speed** over heavy `-O3` passes), and codegen.
+   - **$N = 4$ target ISAs** behind `MIR` (`aarch64`, `x86_64`, `NVPTX` through Blackwell `sm_121`, and `SPIR-V 1.6`), plus our `#![forbid(unsafe_code)]` GNU-compatible `aarch64`/`x86_64` assembler (`gpucc-as`) and DWARF unwind builder (`gpucc-ehframe`).
+
+3. **Drop-In, 100% Clang/LLVM-Free Nixpkgs `stdenv` Alternative (`gpuccNgStdenv`) Capable of Building Real C/C++/CUDA Packages Up to PyTorch**:
+   - Hermetically packaged via `flake.nix` (both in GPU-enabled Nix sandboxes via `extra-sandbox-paths` / resident `GPUCC_SOCKET` micro-batch coalescing daemon and in GPU-less fallback sandboxes), climbing the unmodified Nixpkgs graduation ladder from C systems libraries (`zlib`, `lz4`, `bzip2`, `numactl`, `xz`, `zstd`, `ucc`, `ucx`) through heavy C++/CUDA stacks (`ucc-cuda`, `cudaPackages.cutlass`, `cudaPackages.nccl`, `opencv4`, and ultimately `python3Packages.torch`).
 
 ---
 
