@@ -1781,7 +1781,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn ensure_dw_ref_slot(&mut self, target_sym: &str) -> String {
         let slot_name = format!("DW.ref.{target_sym}");
         if !self.globals.iter().any(|g| g.name == slot_name) {
-            let void_ptr = self.types.intern_ptr(HirTypeTable::I8);
+            let void_ptr = self.intern_hir_ptr(HirTypeTable::I8);
             self.globals.push(HirGlobalVar {
                 name: slot_name.clone(),
                 ty: void_ptr,
@@ -1833,6 +1833,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         zts_bytes.extend_from_slice(type_code.as_bytes());
         zts_bytes.push(0);
         let zts_len = zts_bytes.len() as u32;
+        self.before_declaration();
         let zts_ty = self.types.intern_array(HirTypeTable::I8, zts_len);
         self.globals.push(HirGlobalVar {
             name: zts_sym.clone(),

@@ -1,5 +1,6 @@
 //! C++17 wall-clock benchmarks. Run with `-- --test-threads=1 --nocapture` on
 //! each revision; compare the same workload, not the cost of the control TU.
+//! Use a fresh Cargo target per revision so the two builds cannot reuse artifacts.
 //! Set `GPUCC_CXX_BENCH_DIR` to an existing directory on each run to also
 //! compare the actual objects across revisions with `cmp`.
 //! Don't assert on timing: the byte comparisons are the regression tests.
@@ -134,4 +135,34 @@ fn vector_and_tuple() {
         first == timed("repeat", compile),
         "nondeterministic container object"
     );
+}
+
+#[test]
+fn constexpr_local_insertion_order_preserves_elf64() {
+    let compile = |locals: &str| {
+        // Aggregates are stored in the local constexpr map, not the integral
+        // template environment. The cached body of step must bind its own
+        // parameter on both calls, not the caller's local of the same name.
+        let src = r#"
+            struct Pair { int z; int a = 9; };
+            constexpr int step(int left) { return left + 1; }
+            extern "C" int answer() {
+                LOCALS
+                constexpr Pair combined{step(left.a), step(right.z)};
+                constexpr int result = combined.z * 10 + combined.a;
+                static_assert(result == 105);
+                return result;
+            }
+        "#
+        .replace("LOCALS", locals);
+        gpucc_compile("locals.cpp", &src, TargetArch::AArch64)
+    };
+    let forward = compile("constexpr Pair left{2}; constexpr Pair right{4, 6};");
+    let reverse = compile("constexpr Pair right{4, 6}; constexpr Pair left{2};");
+    assert!(
+        common::parse_elf64(&forward)
+            .defined_symbol("answer")
+            .is_some()
+    );
+    assert!(forward == reverse, "constexpr map order changed the object");
 }

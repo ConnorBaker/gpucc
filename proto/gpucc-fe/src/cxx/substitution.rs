@@ -19,6 +19,9 @@ type Global = (String, CxxType, TypeId);
 
 /// Take the watermarks at probe entry: even substitutions that don't declare
 /// anything can populate a cache or increment the template call count.
+/// Probes append to `pending_func_queue`; only the outer body-lowering loop
+/// takes a batch. Likewise new extern names are paired with `extern_funcs`
+/// pushes. Neither worklist can be consumed until all probes have returned.
 pub(super) struct Checkpoint {
     trail: usize,
     class_asts: usize,

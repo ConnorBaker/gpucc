@@ -1926,6 +1926,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         None
     }
 
+    /// ABI classification and EH helpers may need to intern a pointer to an
+    /// existing HIR type without instantiating a new class or function.
+    pub(super) fn intern_hir_ptr(&mut self, inner: TypeId) -> TypeId {
+        self.before_declaration();
+        self.types.intern_ptr(inner)
+    }
+
     /// Even a sizeof/alignof query during deduction can intern a pointer,
     /// array or function signature without declaring a class or function.
     pub(super) fn query_hir_type(&mut self, ty: &CxxType) -> TypeId {
