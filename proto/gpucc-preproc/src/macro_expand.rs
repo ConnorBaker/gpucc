@@ -695,6 +695,35 @@ impl<'a> Phase2Cursor<'a> {
         self.col = c;
     }
 
+    /// Commit a contiguous run with no CR, LF or splice. Columns count physical bytes.
+    #[inline]
+    fn advance_run(&mut self, len: usize) {
+        self.pos += len;
+        self.col += len as u32;
+    }
+
+    #[inline]
+    fn take_ascii(&mut self, len: usize) -> String {
+        let run = &self.bytes[self.pos..self.pos + len];
+        self.advance_run(len);
+        std::str::from_utf8(run).unwrap().to_owned()
+    }
+
+    /// Called after `peek` found horizontal whitespace.
+    #[inline]
+    fn skip_horizontal_ws(&mut self) {
+        let len = self.bytes[self.pos..]
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+        if len != 0 {
+            self.advance_run(len);
+        } else {
+            // CR, VT, FF, or a pending splice before the byte returned by `peek`.
+            let _ = self.advance();
+        }
+    }
+
     #[inline]
     fn peek(&self) -> Option<(u8, u32, u32)> {
         let (p, l, c) = self.resolve_splices(self.pos, self.line, self.col);
@@ -763,24 +792,22 @@ enum LiteralPrefix {
     NormalChar(&'static str),
 }
 
-fn check_literal_prefix(cur: &Phase2Cursor<'_>) -> Option<LiteralPrefix> {
-    let b0 = cur.peek_nth(0)?;
-    let b1 = cur.peek_nth(1)?;
-    match b0 {
-        b'R' if b1 == b'"' => Some(LiteralPrefix::RawString("R")),
-        b'L' => match b1 {
+fn check_literal_prefix(cur: &Phase2Cursor<'_>, first: u8) -> Option<LiteralPrefix> {
+    match first {
+        b'R' if cur.peek_nth(1)? == b'"' => Some(LiteralPrefix::RawString("R")),
+        b'L' => match cur.peek_nth(1)? {
             b'"' => Some(LiteralPrefix::NormalString("L")),
             b'\'' => Some(LiteralPrefix::NormalChar("L")),
             b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("LR")),
             _ => None,
         },
-        b'U' => match b1 {
+        b'U' => match cur.peek_nth(1)? {
             b'"' => Some(LiteralPrefix::NormalString("U")),
             b'\'' => Some(LiteralPrefix::NormalChar("U")),
             b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("UR")),
             _ => None,
         },
-        b'u' => match b1 {
+        b'u' => match cur.peek_nth(1)? {
             b'"' => Some(LiteralPrefix::NormalString("u")),
             b'\'' => Some(LiteralPrefix::NormalChar("u")),
             b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("uR")),
@@ -974,6 +1001,14 @@ fn skip_block_comment(
 
 /// Skip a `// ...` line comment up to (but NOT consuming!) the terminating unescaped `\n`.
 fn skip_line_comment(cur: &mut Phase2Cursor<'_>) {
+    let rest = &cur.bytes[cur.pos..];
+    let len = rest
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\\' | b'\r'))
+        .unwrap_or(rest.len());
+    cur.advance_run(len);
+
+    // At LF or EOF this stops immediately. Otherwise let Phase 2 handle the suffix.
     while let Some((b, _, _)) = cur.peek() {
         if b == b'\n' {
             break;
@@ -982,8 +1017,49 @@ fn skip_line_comment(cur: &mut Phase2Cursor<'_>) {
     }
 }
 
-/// Scan a C11 / C++20 `pp-number` starting with `first_byte` (either `[0-9]` or `.` before `[0-9]`).
-fn scan_pp_number(cur: &mut Phase2Cursor<'_>, first_byte: u8) -> String {
+fn scan_identifier(cur: &mut Phase2Cursor<'_>) -> String {
+    let rest = &cur.bytes[cur.pos..];
+    let len = rest.iter().take_while(|&&b| is_ident_continue(b)).count();
+    if !matches!(rest.get(len), Some(b'\\' | 0x80..=0xff)) {
+        return cur.take_ascii(len);
+    }
+
+    // `peek` can see past a splice even before the first byte. Restart at the
+    // unchanged cursor for splices and non-ASCII boundaries.
+    let mut ident = Vec::with_capacity(16);
+    while let Some((b, _, _)) = cur.peek() {
+        if !is_ident_continue(b) {
+            break;
+        }
+        let _ = cur.advance();
+        ident.push(b);
+    }
+    String::from_utf8_lossy(&ident).into_owned()
+}
+
+/// Scan a C11 / C++20 `pp-number` starting with `[0-9]` or `.` before `[0-9]`.
+fn scan_pp_number(cur: &mut Phase2Cursor<'_>) -> String {
+    let rest = &cur.bytes[cur.pos..];
+    let mut len = 0;
+    while let Some(&b) = rest.get(len) {
+        match b {
+            b'\\' => return scan_spliced_pp_number(cur),
+            // A separator consumes the next byte as a pair, even if it's `e` or `p`.
+            b'\'' => match rest.get(len + 1) {
+                Some(b'\\') => return scan_spliced_pp_number(cur),
+                Some(&n) if n.is_ascii_alphanumeric() || n == b'_' => len += 2,
+                _ => break,
+            },
+            b'e' | b'E' | b'p' | b'P' if matches!(rest.get(len + 1), Some(b'+' | b'-')) => len += 2,
+            _ if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') => len += 1,
+            _ => break,
+        }
+    }
+    cur.take_ascii(len)
+}
+
+fn scan_spliced_pp_number(cur: &mut Phase2Cursor<'_>) -> String {
+    let (first_byte, _, _) = cur.advance().unwrap();
     let mut buf = Vec::with_capacity(16);
     buf.push(first_byte);
 
@@ -1166,7 +1242,7 @@ fn next_pp_token(
         }
 
         if is_horizontal_ws(b) {
-            let _ = cur.advance();
+            cur.skip_horizontal_ws();
             *had_space = true;
             continue;
         }
@@ -1198,7 +1274,7 @@ fn next_pp_token(
         *had_newline = false;
 
         // Check literal prefixes (`R"`, `u8R"`, `L"`, `u8'`, etc.) before generic identifiers.
-        if let Some(prefix_kind) = check_literal_prefix(cur) {
+        if let Some(prefix_kind) = check_literal_prefix(cur, b) {
             match prefix_kind {
                 LiteralPrefix::RawString(pfx) => {
                     for _ in 0..pfx.len() {
@@ -1291,19 +1367,8 @@ fn next_pp_token(
         }
 
         if is_ident_start(b) {
-            let _ = cur.advance();
-            let mut ident = Vec::with_capacity(16);
-            ident.push(b);
-            while let Some((c, _, _)) = cur.peek() {
-                if is_ident_continue(c) {
-                    let _ = cur.advance();
-                    ident.push(c);
-                } else {
-                    break;
-                }
-            }
             return Ok(Some(PpToken::new_at(
-                PpTokenKind::Ident(String::from_utf8_lossy(&ident).into_owned()),
+                PpTokenKind::Ident(scan_identifier(cur)),
                 leading_space,
                 starts_line,
                 b_line,
@@ -1313,10 +1378,8 @@ fn next_pp_token(
 
         if b.is_ascii_digit() || (b == b'.' && cur.peek_nth(1).is_some_and(|n| n.is_ascii_digit()))
         {
-            let _ = cur.advance();
-            let num = scan_pp_number(cur, b);
             return Ok(Some(PpToken::new_at(
-                PpTokenKind::PpNumber(num),
+                PpTokenKind::PpNumber(scan_pp_number(cur)),
                 leading_space,
                 starts_line,
                 b_line,
@@ -1355,7 +1418,7 @@ fn skip_directive_inline_ws(cur: &mut Phase2Cursor<'_>, file: &str) -> Result<()
             return Ok(());
         };
         if is_horizontal_ws(b) {
-            let _ = cur.advance();
+            cur.skip_horizontal_ws();
             continue;
         }
         if b == b'/' {
